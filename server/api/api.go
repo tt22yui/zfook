@@ -42,6 +42,7 @@ func New(s *store.Store, dist fs.FS) http.Handler {
 		r.Post("/dirs", h.createDir)
 		r.Post("/dirs/move", h.moveDir)
 		r.Put("/dirs/*", h.renameDir)
+		r.Delete("/dirs/*", h.deleteDir)
 		r.Get("/trash", h.listTrash)
 		r.Post("/trash/restore", h.restoreTrash)
 		r.Delete("/trash/*", h.destroyTrash)
@@ -147,6 +148,8 @@ func storeErr(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusBadRequest, "empty_note", "空笔记不会保存")
 	case errors.Is(err, store.ErrConflict):
 		writeErr(w, http.StatusConflict, "conflict", "目标已存在")
+	case errors.Is(err, store.ErrDirNotEmpty):
+		writeErr(w, http.StatusConflict, "dir_not_empty", "目录非空，请先移走或删除其中的内容")
 	case errors.Is(err, store.ErrUnsupportedUpload):
 		writeErr(w, http.StatusBadRequest, "unsupported_file", "只支持 png / jpg / gif / webp 图片")
 	case errors.Is(err, store.ErrEmptyUpload):
@@ -241,6 +244,7 @@ func (h *handler) listNotes(w http.ResponseWriter, r *http.Request) {
 
 type createReq struct {
 	Dir     string   `json:"dir"`
+	Title   string   `json:"title"`
 	Content string   `json:"content"`
 	Tags    []string `json:"tags"`
 }
@@ -251,7 +255,7 @@ func (h *handler) createNote(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
-	n, err := h.s.CreateNote(req.Dir, req.Content, req.Tags)
+	n, err := h.s.CreateNote(req.Dir, req.Content, req.Tags, req.Title)
 	if err != nil {
 		storeErr(w, err)
 		return
@@ -269,6 +273,7 @@ func (h *handler) getNote(w http.ResponseWriter, r *http.Request) {
 }
 
 type updateReq struct {
+	Title   *string   `json:"title"`
 	Content string    `json:"content"`
 	Tags    *[]string `json:"tags"`
 }
@@ -285,7 +290,7 @@ func (h *handler) updateNote(w http.ResponseWriter, r *http.Request) {
 	} else {
 		tags = nil // 保留原标签
 	}
-	n, err := h.s.UpdateNote(wildcardID(r), req.Content, tags)
+	n, err := h.s.UpdateNote(wildcardID(r), req.Content, tags, req.Title)
 	if err != nil {
 		storeErr(w, err)
 		return
@@ -352,6 +357,14 @@ func (h *handler) createDir(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"path": clean})
+}
+
+func (h *handler) deleteDir(w http.ResponseWriter, r *http.Request) {
+	if err := h.s.DeleteDir(wildcardID(r)); err != nil {
+		storeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (h *handler) renameDir(w http.ResponseWriter, r *http.Request) {

@@ -19,6 +19,8 @@ var (
 	ErrNotFound   = errors.New("not found")
 	ErrEmptyNote  = errors.New("empty note")
 	ErrConflict   = errors.New("already exists")
+	// ErrDirNotEmpty 删除目录要求目录完全为空（没有笔记也没有子目录）。
+	ErrDirNotEmpty = errors.New("directory not empty")
 )
 
 // Store 是数据目录的唯一读写入口。所有磁盘操作都经过它。
@@ -215,6 +217,7 @@ func parseFile(id string, raw []byte, modTime time.Time) *Note {
 	}
 	return &Note{
 		ID:        id,
+		Title:     fm.Title,
 		Content:   body,
 		Tags:      ExtractTags(body, fm.Tags),
 		Created:   created,
@@ -226,6 +229,7 @@ func parseFile(id string, raw []byte, modTime time.Time) *Note {
 func renderNote(n *Note) []byte {
 	fm := frontMatter{
 		Tags:      n.Tags,
+		Title:     n.Title,
 		Created:   n.Created,
 		Updated:   n.Updated,
 		DeletedAt: n.DeletedAt,
@@ -251,6 +255,8 @@ func (s *Store) readNoteUnlocked(clean string) (*Note, error) {
 		return nil, err
 	}
 	n := parseFile(clean, raw, info.ModTime())
+	// 旧笔记 front matter 没有 title：读取时按正文首行回退，保持与列表 / 导出标题一致
+	n.Title = EffectiveTitle(n.Title, n.Content)
 	if s.mf != nil {
 		n.Dir = s.mf.folderFor(clean)
 	}
@@ -269,7 +275,8 @@ func (s *Store) ReadNote(id string) (*Note, error) {
 }
 
 // CreateNote 在指定目录下新建一篇落盘笔记（雪花 ID 文件名，落到目录顶部）。空内容拒绝落盘。
-func (s *Store) CreateNote(dir, content string, tags []string) (*Note, error) {
+// title 可选：给了非空标题就用它，为空 / 未给时按正文首行前 30 字符回填。
+func (s *Store) CreateNote(dir, content string, tags []string, titleOpt ...string) (*Note, error) {
 	dir = strings.Trim(strings.ReplaceAll(strings.TrimSpace(dir), "\\", "/"), "/")
 	if dir == "" {
 		dir = "inbox"
@@ -280,6 +287,13 @@ func (s *Store) CreateNote(dir, content string, tags []string) (*Note, error) {
 	}
 	if strings.TrimSpace(content) == "" {
 		return nil, ErrEmptyNote
+	}
+	title := ""
+	if len(titleOpt) > 0 {
+		title = cleanTitle(titleOpt[0])
+	}
+	if title == "" {
+		title = DeriveTitle(content)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -294,6 +308,7 @@ func (s *Store) CreateNote(dir, content string, tags []string) (*Note, error) {
 	n := &Note{
 		ID:      id,
 		Dir:     dirC,
+		Title:   title,
 		Content: strings.ReplaceAll(content, "\r\n", "\n"),
 		Tags:    ExtractTags(content, tags),
 		Created: now,
@@ -354,7 +369,8 @@ func dropRemovedInlineTags(tags []string, oldContent, newContent string) []strin
 }
 
 // UpdateNote 覆盖保存正文与标签；updated 刷新，created 与目录归属保留。
-func (s *Store) UpdateNote(id, content string, tags []string) (*Note, error) {
+// title 为 nil 或清理后为空时按新正文首行前 30 字符回填；给了标题就保留标题不动。
+func (s *Store) UpdateNote(id, content string, tags []string, title *string) (*Note, error) {
 	clean, err := CleanID(id)
 	if err != nil {
 		return nil, err
@@ -382,9 +398,17 @@ func (s *Store) UpdateNote(id, content string, tags []string) (*Note, error) {
 	// 旧正文里由 #标签 自动提取、新正文里已删掉的标签同步移除；
 	// 手动添加（没在正文里出现过）的标签不受影响。
 	tags = dropRemovedInlineTags(tags, old.Content, content)
+	titleVal := ""
+	if title != nil {
+		titleVal = cleanTitle(*title)
+	}
+	if titleVal == "" {
+		titleVal = DeriveTitle(content)
+	}
 	n := &Note{
 		ID:      clean,
 		Dir:     s.mf.folderFor(clean),
+		Title:   titleVal,
 		Content: content,
 		Tags:    ExtractTags(content, tags),
 		Created: old.Created,
@@ -477,6 +501,7 @@ func (s *Store) RestoreTrash(id string) (*Note, error) {
 		return nil, err
 	}
 	n := parseFile(clean, raw, info.ModTime())
+	n.Title = EffectiveTitle(n.Title, n.Content)
 	n.DeletedAt = nil
 	n.Updated = time.Now()
 	if err := writeAtomic(dst, renderNote(n)); err != nil {

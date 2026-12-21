@@ -22,6 +22,7 @@ type NoteMeta struct {
 type Note struct {
 	ID        string     `json:"id"`
 	Dir       string     `json:"dir"`
+	Title     string     `json:"title"`
 	Content   string     `json:"content"`
 	Tags      []string   `json:"tags"`
 	Created   time.Time  `json:"created"`
@@ -34,7 +35,7 @@ func (n *Note) Meta() NoteMeta {
 	return NoteMeta{
 		ID:        n.ID,
 		Dir:       n.Dir,
-		Title:     TitleOf(n.Content),
+		Title:     EffectiveTitle(n.Title, n.Content),
 		Tags:      n.Tags,
 		Created:   n.Created,
 		Updated:   n.Updated,
@@ -46,7 +47,7 @@ func (n *Note) Meta() NoteMeta {
 var (
 	reHeadMark  = regexp.MustCompile(`^#{1,6}\s+`)
 	reQuoteMark = regexp.MustCompile(`^>\s?`)
-	reListMark  = regexp.MustCompile(`^([-*+]|\d+\.)\s+`)
+	reListMark  = regexp.MustCompile(`^([-*+]|\d+\.)\s+(?:\[[ xX]\]\s*)?`)
 	reLink      = regexp.MustCompile(`\[([^\]]*)\]\([^)]*\)`)
 	reBold      = regexp.MustCompile(`\*\*([^*]*)\*\*`)
 	reItalic    = regexp.MustCompile(`\*([^*]*)\*`)
@@ -82,6 +83,38 @@ func TitleOf(content string) string {
 		return "无标题"
 	}
 	return p
+}
+
+// TitleMaxRunes 标题为空时从正文首行回填的最大字符数。
+const TitleMaxRunes = 30
+
+// cleanTitle 把标题归一为单行纯文本（去首尾空白、换行压成空格）。
+func cleanTitle(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	return strings.TrimSpace(s)
+}
+
+// DeriveTitle 标题为空时的回退：取正文第一个非空行剥掉 Markdown 标记后的前 30 个字符。
+func DeriveTitle(content string) string {
+	p := TitleOf(content)
+	if p == "无标题" {
+		return p
+	}
+	rs := []rune(p)
+	if len(rs) > TitleMaxRunes {
+		rs = rs[:TitleMaxRunes]
+	}
+	return string(rs)
+}
+
+// EffectiveTitle 优先用已存标题，标题为空时回退到正文首行前 30 个字符。
+func EffectiveTitle(stored, content string) string {
+	if t := cleanTitle(stored); t != "" {
+		return t
+	}
+	return DeriveTitle(content)
 }
 
 // Words 统计正文字数（去掉空白后的字符数）。

@@ -14,8 +14,9 @@ import (
 // maxExportBodyBytes 导出请求体上限（正文字节数），与保存笔记一致。
 const maxExportBodyBytes = 8 << 20
 
-// exportPDFReq 导出 PDF 的请求体。
+// exportPDFReq 导出 PDF 的请求体。Title 可选：笔记独立标题，空时按正文首行回退。
 type exportPDFReq struct {
+	Title   string `json:"title"`
 	Content string `json:"content"`
 }
 
@@ -42,14 +43,24 @@ func (h *handler) exportPDF(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/pdf")
 	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Disposition", pdfContentDisposition(exportFileName(req.Content)))
+	w.Header().Set("Content-Disposition", pdfContentDisposition(exportFileNameFor(req.Title, req.Content)))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
 }
 
-// exportFileName 导出文件名：笔记标题（清洗掉非法字符） + .pdf。
+// exportFileNameFor 导出文件名：优先用笔记独立标题，标题为空时按正文首行前 30 字符回退；
+// 清洗掉非法文件名字符后加 .pdf。
+func exportFileNameFor(title, content string) string {
+	t := strings.TrimSpace(title)
+	if t == "" {
+		t = store.DeriveTitle(content)
+	}
+	return sanitizeFileName(t) + ".pdf"
+}
+
+// exportFileName 旧入口（只有正文时按正文首行回退），测试与兼容调用使用。
 func exportFileName(content string) string {
-	return sanitizeFileName(store.TitleOf(content)) + ".pdf"
+	return exportFileNameFor("", content)
 }
 
 // sanitizeFileName 与前端 safeFileName 保持一致：

@@ -87,7 +87,7 @@ func (x *Index) upsert(n *Note, mtime int64) error {
 	_, err := x.db.Exec(`INSERT INTO note_cache(id, title, body, tags, updated, mtime) VALUES(?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET title=excluded.title, body=excluded.body, tags=excluded.tags,
 		updated=excluded.updated, mtime=excluded.mtime`,
-		n.ID, TitleOf(n.Content), n.Content, tags, n.Updated.Format(time.RFC3339), mtime)
+		n.ID, EffectiveTitle(n.Title, n.Content), n.Content, tags, n.Updated.Format(time.RFC3339), mtime)
 	if err != nil {
 		return err
 	}
@@ -95,7 +95,7 @@ func (x *Index) upsert(n *Note, mtime int64) error {
 		return err
 	}
 	_, err = x.db.Exec(`INSERT INTO notes_fts(id, title, body, tags) VALUES(?,?,?,?)`,
-		n.ID, TitleOf(n.Content), n.Content, tags)
+		n.ID, EffectiveTitle(n.Title, n.Content), n.Content, tags)
 	return err
 }
 

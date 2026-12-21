@@ -176,6 +176,69 @@ func TestNotesAPI(t *testing.T) {
 	}
 }
 
+func TestNoteTitleAPI(t *testing.T) {
+	srv, _ := newTestServer(t)
+	long := strings.Repeat("甲", 40)
+	// 新建：标题为空 → 取正文首行前 30 字
+	code, out := doJSON(t, "POST", srv.URL+"/api/notes", map[string]any{
+		"dir": "inbox", "content": "# " + long + "\n\n正文\n",
+	})
+	if code != 201 {
+		t.Fatalf("create = %d %v", code, out)
+	}
+	id := out["id"].(string)
+	want30 := strings.Repeat("甲", 30)
+	if got := out["title"]; got != want30 {
+		t.Fatalf("fallback title = %v，期望 %q", got, want30)
+	}
+	// 新建：显式标题优先
+	code, out = doJSON(t, "POST", srv.URL+"/api/notes", map[string]any{
+		"dir": "inbox", "title": "手写标题", "content": "正文第一行\n",
+	})
+	if code != 201 || out["title"] != "手写标题" {
+		t.Fatalf("custom title = %d %v", code, out)
+	}
+	customID := out["id"].(string)
+	// 更新：带标题保留标题
+	code, out = doJSON(t, "PUT", srv.URL+"/api/notes/"+id, map[string]any{
+		"title": "改过标题", "content": "新正文第一行\n",
+	})
+	if code != 200 || out["title"] != "改过标题" {
+		t.Fatalf("update with title = %d %v", code, out)
+	}
+	// 更新：标题空 → 按新正文回填
+	code, out = doJSON(t, "PUT", srv.URL+"/api/notes/"+customID, map[string]any{
+		"title": "  ", "content": "> 新首行\n\n正文\n",
+	})
+	if code != 200 || out["title"] != "新首行" {
+		t.Fatalf("update empty title = %d %v", code, out)
+	}
+	// 更新：不传标题（旧客户端）→ 按正文首行派生
+	code, out = doJSON(t, "PUT", srv.URL+"/api/notes/"+id, map[string]any{
+		"content": "旧客户端正文首行\n",
+	})
+	if code != 200 || out["title"] != "旧客户端正文首行" {
+		t.Fatalf("update without title = %d %v", code, out)
+	}
+	// 目录树也展示笔记标题
+	code, out = doJSON(t, "GET", srv.URL+"/api/tree", nil)
+	roots, _ := out["roots"].([]any)
+	if code != 200 || len(roots) == 0 {
+		t.Fatalf("tree = %d %v", code, out)
+	}
+	inbox := roots[0].(map[string]any)
+	notes, _ := inbox["notes"].([]any)
+	found := false
+	for _, n := range notes {
+		if n.(map[string]any)["title"] == "旧客户端正文首行" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("tree 未返回更新后的标题：%v", notes)
+	}
+}
+
 func TestDirsMoveUIUpload(t *testing.T) {
 	srv, _ := newTestServer(t)
 
@@ -221,6 +284,30 @@ func TestDirsMoveUIUpload(t *testing.T) {
 	code, out = doJSON(t, "GET", srv.URL+"/api/notes/"+id, nil)
 	if code != 200 || out["dir"] != "notes/产品/计划" {
 		t.Fatalf("note dir after rename = %d %v", code, out)
+	}
+
+	// 删除目录：仅空目录可删；非空 409 dir_not_empty；根目录 400
+	code, _ = doJSON(t, "POST", srv.URL+"/api/dirs", map[string]any{"path": "notes/临时空目录"})
+	if code != 201 {
+		t.Fatalf("create empty dir = %d", code)
+	}
+	code, out = doJSON(t, "DELETE", srv.URL+"/api/dirs/notes/临时空目录", nil)
+	if code != 200 || out["ok"] != true {
+		t.Fatalf("delete empty dir = %d %v", code, out)
+	}
+	code, out = doJSON(t, "DELETE", srv.URL+"/api/dirs/notes/临时空目录", nil)
+	if code != 404 || errCode(out) != "not_found" {
+		t.Fatalf("delete missing dir = %d %v", code, out)
+	}
+	// 有笔记的目录不能删
+	code, out = doJSON(t, "DELETE", srv.URL+"/api/dirs/notes/产品/计划", nil)
+	if code != 409 || errCode(out) != "dir_not_empty" {
+		t.Fatalf("delete non-empty dir = %d %v", code, out)
+	}
+	// 根目录不可删
+	code, out = doJSON(t, "DELETE", srv.URL+"/api/dirs/inbox", nil)
+	if code != 400 || errCode(out) != "invalid_dir" {
+		t.Fatalf("delete root dir = %d %v", code, out)
 	}
 
 	// UI 偏好
@@ -379,7 +466,19 @@ func TestExportPDF(t *testing.T) {
 			t.Fatalf("%s /api/export/pdf error.code = %q，期望 method_not_allowed", method, got)
 		}
 	}
+	// 请求体带独立标题时 filename* 用笔记标题
+	respTitle, rawTitle := doRaw(t, "POST", srv.URL+"/api/export/pdf",
+		[]byte(`{"title":"手写导出标题","content":"正文\n"}`), "application/json")
+	if respTitle.StatusCode != 200 || !bytes.HasPrefix(rawTitle, []byte("%PDF-")) {
+		t.Fatalf("带标题导出 = %d", respTitle.StatusCode)
+	}
+	if cd := respTitle.Header.Get("Content-Disposition"); !strings.Contains(cd, encodeRFC5987("手写导出标题.pdf")) {
+		t.Fatalf("带标题 Content-Disposition = %q", cd)
+	}
 	// 标题里的非法文件名字符被清洗
+	if got := exportFileNameFor("手写: 标题/测试? 计划", "正文\n"); got != "手写 标题 测试 计划.pdf" {
+		t.Fatalf("exportFileNameFor = %q", got)
+	}
 	if got := exportFileName("# 非法: 标题/测试? 计划\n\n正文\n"); got != "非法 标题 测试 计划.pdf" {
 		t.Fatalf("exportFileName = %q", got)
 	}

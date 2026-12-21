@@ -511,6 +511,32 @@ func (s *Store) RenameDir(from, to string) (string, error) {
 	return toC, nil
 }
 
+// DeleteDir 删除一个空目录（策略：仅空目录可删，目录内不能有笔记也不能有子目录）。
+// 根目录 inbox / notes 不可删除；删掉的只是 manifest 里的空目录项。
+func (s *Store) DeleteDir(dir string) error {
+	dirC, err := CleanDir(dir)
+	if err != nil {
+		return err
+	}
+	if isRootDir(dirC) {
+		return ErrInvalidDir
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fe, ok := s.mf.Folders[dirC]
+	if !ok {
+		return ErrNotFound
+	}
+	if len(fe.Notes) > 0 || len(fe.Dirs) > 0 {
+		return ErrDirNotEmpty
+	}
+	if pe := s.mf.Folders[dirOf(dirC)]; pe != nil {
+		pe.Dirs, _ = removeStr(pe.Dirs, dirC)
+	}
+	delete(s.mf.Folders, dirC)
+	return s.saveManifestLocked()
+}
+
 // MoveDir 把目录移动到目标父目录的指定位置（原地即重排顺序）。返回新路径。
 func (s *Store) MoveDir(path, parent string, index int) (string, error) {
 	pathC, err := CleanDir(path)

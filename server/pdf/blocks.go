@@ -191,7 +191,49 @@ func (r *renderer) renderList(l *ast.List, depth int) {
 	}
 }
 
+// taskCheckBoxOf 判断列表项是不是任务列表项（首段第一个行内节点是 TaskCheckBox）。
+func taskCheckBoxOf(item ast.Node) (*extensionast.TaskCheckBox, bool) {
+	first := item.FirstChild()
+	if first == nil {
+		return nil, false
+	}
+	for c := first.FirstChild(); c != nil; c = c.NextSibling() {
+		if cb, ok := c.(*extensionast.TaskCheckBox); ok {
+			return cb, true
+		}
+	}
+	return nil, false
+}
+
+// drawTaskCheckBox 在列表标记栏画一个任务复选框：未勾选空心方框；已勾选方框 + 对勾。
+// 不依赖字体是否收录 ☐ / ☑，因此内嵌 Noto Sans SC 子集也能正常显示。
+func (r *renderer) drawTaskCheckBox(x, y, boxW, lh float64, checked bool) {
+	const box = 3.0
+	bx := x + boxW - box
+	by := y + (lh-box)/2
+	var fill *rgb
+	line := colDim
+	lw := 0.3
+	if checked {
+		f := colTableHdr
+		fill = &f
+		line = colAccent
+		lw = 0.35
+	}
+	r.strokeRect(bx, by, box, box, fill, line, lw)
+	if !checked {
+		return
+	}
+	// 对勾：两段折线（短笔画 + 长笔画），落在方框中部
+	r.setDraw(colAccent)
+	r.pdf.SetLineWidth(0.45)
+	r.pdf.Line(bx+0.65, by+1.55, bx+1.35, by+2.25)
+	r.pdf.Line(bx+1.35, by+2.25, bx+2.45, by+0.85)
+	r.noteBottom(by + box)
+}
+
 // renderListItem 先画列表标记（右对齐到缩进栏位），再按缩进渲染条目内容。
+// 任务列表项用绘制的复选框代替项目符号 / 编号。
 func (r *renderer) renderListItem(item ast.Node, marker string, indent float64, depth, tight int) {
 	lh := pt2mm(bodySize * bodyRatio)
 	r.ensure(lh)
@@ -199,10 +241,14 @@ func (r *renderer) renderListItem(item ast.Node, marker string, indent float64, 
 	if markerW < 3 {
 		markerW = 3
 	}
-	r.useFont("", bodySize)
-	r.setText(r.spanColor(0, nil))
-	r.pdf.SetXY(r.left, r.y)
-	r.pdf.CellFormat(markerW, lh, marker, "", 0, "R", false, 0, "")
+	if cb, ok := taskCheckBoxOf(item); ok {
+		r.drawTaskCheckBox(r.left, r.y, markerW, lh, cb.IsChecked)
+	} else {
+		r.useFont("", bodySize)
+		r.setText(r.spanColor(0, nil))
+		r.pdf.SetXY(r.left, r.y)
+		r.pdf.CellFormat(markerW, lh, marker, "", 0, "R", false, 0, "")
+	}
 
 	oldLeft := r.left
 	r.left += indent

@@ -65,6 +65,9 @@ func TestTitleAndTags(t *testing.T) {
 		"# 标题\n正文":            "标题",
 		"> 引用首行":              "引用首行",
 		"- 列表首行":              "列表首行",
+		"- [ ] 任务首行":           "任务首行",
+		"- [x] 已完成任务":          "已完成任务",
+		"1. [ ] 有序任务":          "有序任务",
 		"1. 有序首行":             "有序首行",
 		"[链接](http://x) 首行":   "链接 首行",
 		"\n\n  第二行才是标题  \n后面": "第二行才是标题",
@@ -115,14 +118,14 @@ func TestNoteCRUDAndIndex(t *testing.T) {
 	if !isSnowID(n.ID) || n.Dir != "notes/技术" {
 		t.Fatalf("id=%q dir=%q", n.ID, n.Dir)
 	}
-	// 磁盘上只有扁平文件：/data/notes/<id>.md，front matter 不含 title 也不含 folder
+	// 磁盘上只有扁平文件：/data/notes/<id>.md，front matter 含 title 但不含 folder
 	p := filepath.Join(s.Root, NotesDirName, n.ID+".md")
 	raw, err := os.ReadFile(p)
 	if err != nil {
 		t.Fatalf("read file: %v", err)
 	}
-	if strings.Contains(string(raw), "title:") || strings.Contains(string(raw), "folder") {
-		t.Fatalf("front matter must stay clean:\n%s", raw)
+	if !strings.Contains(string(raw), "title: 中文搜索测试\n") || strings.Contains(string(raw), "folder") {
+		t.Fatalf("front matter title missing or unexpected folder:\n%s", raw)
 	}
 	if !strings.Contains(string(raw), "tags: [demo, 测试]") {
 		t.Fatalf("front matter tags missing:\n%s", raw)
@@ -144,7 +147,7 @@ func TestNoteCRUDAndIndex(t *testing.T) {
 
 	// 更新保留 created 与目录，刷新 updated
 	created := got.Created
-	upd, err := s.UpdateNote(n.ID, "改过的标题\n\n新的正文 降维打击", nil)
+	upd, err := s.UpdateNote(n.ID, "改过的标题\n\n新的正文 降维打击", nil, nil)
 	if err != nil {
 		t.Fatalf("update: %v", err)
 	}
@@ -209,7 +212,7 @@ func TestInlineTagRemovalSyncs(t *testing.T) {
 	}
 
 	// 模拟前端：删掉正文里的 #gone，但客户端仍把旧标签数组整体传回来
-	upd, err := s.UpdateNote(n.ID, "标题 #keep\n正文", []string{"manual", "gone", "keep"})
+	upd, err := s.UpdateNote(n.ID, "标题 #keep\n正文", []string{"manual", "gone", "keep"}, nil)
 	if err != nil {
 		t.Fatalf("update: %v", err)
 	}
@@ -226,7 +229,7 @@ func TestInlineTagRemovalSyncs(t *testing.T) {
 	}
 
 	// tags == nil（只改正文）时，删掉正文里的 #keep 同样同步移除；manual 保留
-	upd, err = s.UpdateNote(n.ID, "标题\n正文", nil)
+	upd, err = s.UpdateNote(n.ID, "标题\n正文", nil, nil)
 	if err != nil {
 		t.Fatalf("update nil tags: %v", err)
 	}
@@ -235,7 +238,7 @@ func TestInlineTagRemovalSyncs(t *testing.T) {
 	}
 
 	// 手动标签不受影响：显式传 [] 仍可清空
-	upd, err = s.UpdateNote(n.ID, "标题\n正文", []string{})
+	upd, err = s.UpdateNote(n.ID, "标题\n正文", []string{}, nil)
 	if err != nil {
 		t.Fatalf("update clear tags: %v", err)
 	}
@@ -487,6 +490,119 @@ func TestDirMoveRenameOrder(t *testing.T) {
 	// 清理空目录不误删笔记
 	if roots := s.BuildTree("", ""); roots[1].Count != 1 {
 		t.Fatalf("tree count = %d", roots[1].Count)
+	}
+}
+
+func TestTitleBarRules(t *testing.T) {
+	s := newTestStore(t)
+	long := strings.Repeat("一二三四五六七八九十", 4) // 40 个字符
+	n, err := s.CreateNote("inbox", "# "+long+"\n\n正文", nil)
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	want30 := string([]rune(long)[:30])
+	if n.Title != want30 || len([]rune(n.Title)) != TitleMaxRunes {
+		t.Fatalf("derived title = %q，期望前 30 字 %q", n.Title, want30)
+	}
+	got, err := s.ReadNote(n.ID)
+	if err != nil || got.Title != want30 {
+		t.Fatalf("read title = %q err=%v", got.Title, err)
+	}
+	// 列表 / 搜索用同一标题
+	roots := s.BuildTree("", "")
+	if roots[0].Notes[0].Title != want30 {
+		t.Fatalf("meta title = %q", roots[0].Notes[0].Title)
+	}
+
+	// 手填标题优先，不被正文覆盖
+	custom, err := s.CreateNote("inbox", "正文首行\n", nil, "手写标题")
+	if err != nil || custom.Title != "手写标题" {
+		t.Fatalf("custom title = %+v err=%v", custom, err)
+	}
+	newTitle := "  改过的标题  "
+	upd, err := s.UpdateNote(custom.ID, "正文改了\n", nil, &newTitle)
+	if err != nil || upd.Title != "改过的标题" {
+		t.Fatalf("update custom title = %q err=%v", upd.Title, err)
+	}
+	raw, _ := os.ReadFile(filepath.Join(s.Root, NotesDirName, custom.ID+".md"))
+	if !strings.Contains(string(raw), "title: 改过的标题\n") {
+		t.Fatalf("title not persisted in front matter:\n%s", raw)
+	}
+
+	// 清空标题保存 → 从新正文首行前 30 字回填
+	empty := "   "
+	upd2, err := s.UpdateNote(custom.ID, "## 新的首行内容\n\n正文\n", nil, &empty)
+	if err != nil || upd2.Title != "新的首行内容" {
+		t.Fatalf("fallback on empty title = %q err=%v", upd2.Title, err)
+	}
+
+	// 旧笔记（磁盘上没有 title 行）：读取时派生，首次保存写回 front matter
+	old, err := s.CreateNote("inbox", "旧笔记首行标题\n\n旧正文\n", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldPath := filepath.Join(s.Root, NotesDirName, old.ID+".md")
+	oldRaw, _ := os.ReadFile(oldPath)
+	stripped := strings.ReplaceAll(string(oldRaw), "title: 旧笔记首行标题\n", "")
+	_ = os.WriteFile(oldPath, []byte(stripped), 0o644)
+	legacy, err := s.ReadNote(old.ID)
+	if err != nil || legacy.Title != "旧笔记首行标题" {
+		t.Fatalf("legacy read title = %q err=%v", legacy.Title, err)
+	}
+	saved, err := s.UpdateNote(old.ID, "旧笔记首行标题\n\n旧正文改了\n", nil, nil)
+	if err != nil || saved.Title != "旧笔记首行标题" {
+		t.Fatalf("legacy save title = %q err=%v", saved.Title, err)
+	}
+	savedRaw, _ := os.ReadFile(oldPath)
+	if !strings.Contains(string(savedRaw), "title: 旧笔记首行标题\n") {
+		t.Fatalf("legacy title not written back:\n%s", savedRaw)
+	}
+}
+
+func TestDeleteDirOnlyEmpty(t *testing.T) {
+	s := newTestStore(t)
+	if _, err := s.CreateDir("notes/empty"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteDir("notes/empty"); err != nil {
+		t.Fatalf("delete empty dir: %v", err)
+	}
+	if err := s.DeleteDir("notes/empty"); err != ErrNotFound {
+		t.Fatalf("delete again err = %v，期望 ErrNotFound", err)
+	}
+	// 有子目录的非空目录不能删；先删空子目录再删父目录
+	if _, err := s.CreateDir("notes/parent/child"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteDir("notes/parent"); err != ErrDirNotEmpty {
+		t.Fatalf("parent with child err = %v，期望 ErrDirNotEmpty", err)
+	}
+	if err := s.DeleteDir("notes/parent/child"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteDir("notes/parent"); err != nil {
+		t.Fatal(err)
+	}
+	// 有笔记的目录不能删
+	n, err := s.CreateNote("notes/hasnote", "正文", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteDir("notes/hasnote"); err != ErrDirNotEmpty {
+		t.Fatalf("dir with note err = %v，期望 ErrDirNotEmpty", err)
+	}
+	// 删掉笔记（进回收站）后目录变空，可以删
+	if _, err := s.DeleteNote(n.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteDir("notes/hasnote"); err != nil {
+		t.Fatalf("dir after note deleted = %v", err)
+	}
+	// 根目录与非法路径拒绝
+	for _, p := range []string{"inbox", "notes", "../evil", ""} {
+		if err := s.DeleteDir(p); err != ErrInvalidDir {
+			t.Fatalf("DeleteDir(%q) err = %v，期望 ErrInvalidDir", p, err)
+		}
 	}
 }
 

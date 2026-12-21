@@ -6,9 +6,10 @@ import (
 	"time"
 )
 
-// frontMatter 是文件头 YAML 的极简子集（只放机器要用的字段，不含 title）。
+// frontMatter 是文件头 YAML 的极简子集（tags / title / 时间戳 / 回收站标记）。
 type frontMatter struct {
 	Tags      []string
+	Title     string
 	Created   time.Time
 	Updated   time.Time
 	DeletedAt *time.Time
@@ -51,6 +52,8 @@ func splitFrontMatter(raw string) (frontMatter, string) {
 		switch k {
 		case "tags":
 			fm.Tags = parseTagList(v)
+		case "title":
+			fm.Title = v
 		case "created":
 			if t, err := parseFMTime(v); err == nil {
 				fm.Created = t
@@ -115,6 +118,9 @@ func (fm frontMatter) serialize(body string) string {
 		b.WriteString(t)
 	}
 	b.WriteString("]\n")
+	if t := cleanTitle(fm.Title); t != "" {
+		b.WriteString("title: " + t + "\n")
+	}
 	if !fm.Created.IsZero() {
 		b.WriteString("created: " + fm.Created.Format(time.RFC3339) + "\n")
 	}

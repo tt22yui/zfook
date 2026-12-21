@@ -236,7 +236,7 @@ func newRenderer(content string, opts Options) (*renderer, error) {
 // run 解析 Markdown 并排版全部块级节点。
 func (r *renderer) run() error {
 	md := goldmark.New(
-		goldmark.WithExtensions(extension.Table, extension.Strikethrough, extension.Linkify),
+		goldmark.WithExtensions(extension.Table, extension.Strikethrough, extension.Linkify, extension.TaskList),
 		goldmark.WithParserOptions(parser.WithAutoHeadingID()),
 	)
 	doc := md.Parser().Parse(text.NewReader(r.src))
