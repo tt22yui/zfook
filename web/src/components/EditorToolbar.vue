@@ -10,6 +10,17 @@ const headMenuRef = ref<HTMLElement | null>(null)
 const headOpen = ref(false)
 const headPos = reactive({ left: 0, top: 0 })
 
+const listBtnRef = ref<HTMLButtonElement | null>(null)
+const listMenuRef = ref<HTMLElement | null>(null)
+const listOpen = ref(false)
+const listPos = reactive({ left: 0, top: 0 })
+
+const LIST_OPTIONS = [
+  { kind: 'ul' as MdAction, label: '无序列表', tag: '•' },
+  { kind: 'ol' as MdAction, label: '有序列表', tag: '1.' },
+  { kind: 'task' as MdAction, label: '任务列表', tag: '☑' },
+]
+
 const tableBtnRef = ref<HTMLButtonElement | null>(null)
 const tableMenuRef = ref<HTMLElement | null>(null)
 const tableOpen = ref(false)
@@ -56,6 +67,7 @@ async function toggleHeadMenu() {
     return
   }
   tableOpen.value = false
+  listOpen.value = false
   headOpen.value = true
   await nextTick()
   placeMenu(headBtnRef.value, headMenuRef.value, headPos)
@@ -63,6 +75,25 @@ async function toggleHeadMenu() {
 
 function pickHead(kind: MdAction) {
   headOpen.value = false
+  emit('action', kind)
+}
+
+/* ---------------- 列表二级菜单（无序 / 有序 / 任务） ---------------- */
+
+async function toggleListMenu() {
+  if (listOpen.value) {
+    listOpen.value = false
+    return
+  }
+  headOpen.value = false
+  closeTableMenu()
+  listOpen.value = true
+  await nextTick()
+  placeMenu(listBtnRef.value, listMenuRef.value, listPos)
+}
+
+function pickList(kind: MdAction) {
+  listOpen.value = false
   emit('action', kind)
 }
 
@@ -83,6 +114,7 @@ async function toggleTableMenu() {
     return
   }
   headOpen.value = false
+  listOpen.value = false
   tRows.value = 1
   tCols.value = 1
   tableOpen.value = true
@@ -135,12 +167,14 @@ function onDocPointerUp() {
 
 function closeAll() {
   headOpen.value = false
+  listOpen.value = false
   closeTableMenu()
 }
 
 function onDocMousedown(e: MouseEvent) {
   const t = e.target as Node | null
   if (headOpen.value && !headBtnRef.value?.contains(t) && !headMenuRef.value?.contains(t)) headOpen.value = false
+  if (listOpen.value && !listBtnRef.value?.contains(t) && !listMenuRef.value?.contains(t)) listOpen.value = false
   if (tableOpen.value && !tableBtnRef.value?.contains(t) && !tableMenuRef.value?.contains(t)) closeTableMenu()
 }
 
@@ -200,11 +234,19 @@ onBeforeUnmount(() => {
     <button class="tb" data-md="quote" title="引用" aria-label="引用" @mousedown.prevent @click="fire('quote')">
       <svg class="i"><use href="#i-quote"></use></svg>
     </button>
-    <button class="tb" data-md="ul" title="无序列表" aria-label="无序列表" @mousedown.prevent @click="fire('ul')">
+    <button
+      ref="listBtnRef"
+      class="tb"
+      data-md="list"
+      title="列表（无序 / 有序 / 任务）"
+      aria-label="列表"
+      aria-haspopup="menu"
+      :aria-expanded="listOpen ? 'true' : 'false'"
+      :aria-pressed="listOpen ? 'true' : 'false'"
+      @mousedown.prevent
+      @click="toggleListMenu"
+    >
       <svg class="i"><use href="#i-ul"></use></svg>
-    </button>
-    <button class="tb" data-md="ol" title="有序列表" aria-label="有序列表" @mousedown.prevent @click="fire('ol')">
-      <span class="tb-mono">1.</span>
     </button>
     <button
       class="tb"
@@ -266,6 +308,33 @@ onBeforeUnmount(() => {
         <button class="md-menu-item md-menu-plain" role="menuitem" data-level="0" @mousedown.prevent @click="pickHead('paragraph')">
           <span class="md-menu-tag">¶</span>
           <span class="md-menu-text">正文</span>
+        </button>
+      </div>
+
+      <div
+        v-if="listOpen"
+        ref="listMenuRef"
+        class="md-menu"
+        id="listMenu"
+        role="menu"
+        aria-label="列表类型"
+        :style="{ left: listPos.left + 'px', top: listPos.top + 'px' }"
+      >
+        <div class="md-menu-head">列表</div>
+        <button
+          v-for="opt in LIST_OPTIONS"
+          :key="opt.kind"
+          class="md-menu-item"
+          role="menuitem"
+          :data-kind="opt.kind"
+          @mousedown.prevent
+          @click="pickList(opt.kind)"
+        >
+          <span class="md-menu-tag">
+            <svg v-if="opt.kind === 'task'" class="i" style="width: 15px; height: 15px"><use href="#i-task"></use></svg>
+            <template v-else>{{ opt.tag }}</template>
+          </span>
+          <span class="md-menu-text">{{ opt.label }}</span>
         </button>
       </div>
 

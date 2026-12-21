@@ -1,7 +1,7 @@
 import type Vditor from 'vditor'
 
 export type MdAction =
-  | 'bold' | 'italic' | 'head' | 'quote' | 'ul' | 'ol' | 'code' | 'link' | 'image' | 'table'
+  | 'bold' | 'italic' | 'head' | 'quote' | 'ul' | 'ol' | 'task' | 'code' | 'link' | 'image' | 'table'
   | 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'paragraph'
 
 /** 表格尺寸（行 × 列），由工具条二级菜单传入 */
@@ -435,7 +435,7 @@ function formatInlineLine(vd: Vditor, kind: InlineKind): boolean {
   return true
 }
 
-function togglePrefix(kind: 'quote' | 'ul' | 'ol', md: string): string {
+function togglePrefix(kind: 'quote' | 'ul' | 'ol' | 'task', md: string): string {
   const lines = md.split('\n')
   if (kind === 'quote') {
     const p = '> '
@@ -448,7 +448,18 @@ function togglePrefix(kind: 'quote' | 'ul' | 'ol', md: string): string {
     const p = '- '
     const on = lines.every((l) => !l.trim() || l.startsWith(p))
     return lines
-      .map((l) => (!l.trim() ? l : on ? l.slice(p.length) : p + l.replace(/^([-*+]|\d+\.)\s+/, '')))
+      .map((l) => (!l.trim() ? l : on ? l.slice(p.length) : p + l.replace(/^([-*+]|\d+\.)\s+(?:\[[ xX]\]\s+)?/, '')))
+      .join('\n')
+  }
+  if (kind === 'task') {
+    // 任务列表：已是任务项则去掉前缀恢复普通段落；否则把段落 / 无序 / 有序统一转成 `- [ ] `
+    const re = /^([-*+]|\d+\.)\s+\[([ xX])\]\s+/
+    const on = lines.every((l) => !l.trim() || re.test(l))
+    if (on) return lines.map((l) => (!l.trim() ? l : l.replace(re, ''))).join('\n')
+    return lines
+      .map((l) =>
+        !l.trim() ? l : '- [ ] ' + l.replace(/^([-*+]|\d+\.)\s+(?:\[[ xX]\]\s+)?/, '')
+      )
       .join('\n')
   }
   const on = lines.every((l) => !l.trim() || /^\d+\.\s+/.test(l))
@@ -458,7 +469,7 @@ function togglePrefix(kind: 'quote' | 'ul' | 'ol', md: string): string {
       if (!l.trim()) return l
       if (on) return l.replace(/^\d+\.\s+/, '')
       i++
-      return i + '. ' + l.replace(/^([-*+]|\d+\.)\s+/, '')
+      return i + '. ' + l.replace(/^([-*+]|\d+\.)\s+(?:\[[ xX]\]\s+)?/, '')
     })
     .join('\n')
 }
@@ -606,7 +617,8 @@ export function runAction(vd: Vditor, kind: MdAction, arg?: TableSize): void {
 
     case 'quote':
     case 'ul':
-    case 'ol': {
+    case 'ol':
+    case 'task': {
       const blocks = selectedBlocks(el, r)
       if (!blocks.length) return
       const md = togglePrefix(kind, blocks.map((b) => blockMd(vd, b)).join('\n'))

@@ -183,6 +183,8 @@ svg.i{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.6;
 }
 .newdir-row input::placeholder{color:var(--fg-mute);font-size:12px}
 .newdir-row input:focus{outline:none}
+/* 就地重命名目录：沿用 newdir-row 外观，校验错误在行内提示 */
+.rename-err{font-size:10px;color:var(--danger);white-space:nowrap;flex:0 0 auto}
 /* drag & drop 排序（拖动进行中才显示抓取光标，平时统一指针） */
 .tree-row.is-dragging{opacity:.4;cursor:grabbing}
 .tree-row.drop-before::before,
@@ -371,6 +373,17 @@ svg.i{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.6;
 }
 .dir-pick:hover{background:var(--panel-2);color:var(--accent)}
 .dir-pick svg{width:12px;height:12px}
+/* 元信息行内标题栏（方案 C）：可编辑的单行标题输入，平时无边框，悬停浅底、聚焦金描边 */
+.meta-title{
+  flex:0 1 auto;min-width:110px;max-width:100%;height:24px;padding:0 7px;margin:0 -3px;
+  border:1px solid transparent;border-radius:5px;background:transparent;
+  font-family:var(--font-ui);font-size:13px;font-weight:600;letter-spacing:normal;
+  color:var(--fg);outline:none;text-overflow:ellipsis;
+  transition:background var(--dur),border-color var(--dur),box-shadow var(--dur);
+}
+.meta-title::placeholder{color:var(--fg-mute);font-weight:500;opacity:.85}
+.meta-title:hover{background:var(--panel-2)}
+.meta-title:focus{background:var(--bg);border-color:var(--accent-line);box-shadow:0 0 0 3px var(--accent-soft)}
 .tag-editor{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0 0 20px}
 .tag-editor .tag{padding-right:4px}
 .tag-editor .tag button{width:16px;height:16px;display:grid;place-items:center;color:var(--fg-mute);border-radius:3px}
@@ -450,6 +463,10 @@ svg.i{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.6;
   .src-wrap{padding:10px 10px 10px 6px}
   .src-text{font-size:12px;line-height:1.85}
 }
+
+/* 任务列表（Vditor IR 渲染的 li.vditor-task 里的 checkbox）跟随主题金色强调色 */
+#edVditor .vditor-task input[type="checkbox"]{accent-color:var(--accent);cursor:pointer}
+#edVditor .vditor-task[data-task="1"]{color:var(--fg-mute)}
 
 /* markdown 版式（打印视图 #printDoc 复用；旧的只读预览已由源码模式取代） */
 .md{font-size:17px;line-height:1.92;letter-spacing:.006em;max-width:100%}
@@ -579,6 +596,9 @@ body.view-trash #editorWrap,body.view-trash #emptyView{display:none}
 .ctx-item:hover svg{color:var(--accent)}
 .ctx-item.danger:hover{color:var(--danger)}
 .ctx-item.danger:hover svg{color:var(--danger)}
+.ctx-item[disabled]{opacity:.38;cursor:not-allowed}
+.ctx-item[disabled]:hover{background:none;color:var(--fg-dim)}
+.ctx-item[disabled]:hover svg{color:var(--fg-mute)}
 .ctx-sep{height:1px;background:var(--line-soft);margin:4px 6px}
 
 /* ========== 5. overlays ========== */

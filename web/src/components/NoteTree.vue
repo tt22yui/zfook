@@ -3,11 +3,14 @@ import { computed, nextTick, ref, watch } from 'vue'
 import type { ComponentPublicInstance } from 'vue'
 import {
   cancelNewDir,
+  cancelRenameDir,
   createDir,
   moveDirTo,
   moveNoteTo,
+  openDirCtx,
   openNote,
   openNoteCtx,
+  renameDir,
   selectDir,
   startNewDir,
   state,
@@ -84,6 +87,85 @@ function finishNewDir(ok: boolean) {
 
 function isRootPath(p: string): boolean {
   return p === 'inbox' || p === 'notes'
+}
+
+/* ---------------- 目录就地重命名 ---------------- */
+
+const renameName = ref('')
+const renameError = ref('')
+const renameInput = ref<HTMLInputElement | null>(null)
+
+function setRenameInput(el: Element | ComponentPublicInstance | null) {
+  renameInput.value = el instanceof HTMLInputElement ? el : null
+}
+
+watch(
+  () => state.renamingDir,
+  (p) => {
+    if (!ownsDir(p)) return
+    const node = props.nodes.find((n) => n.path === p)
+    renameName.value = node?.name || ''
+    renameError.value = ''
+    nextTick(() => {
+      renameInput.value?.focus()
+      renameInput.value?.select()
+    })
+  },
+  { immediate: true }
+)
+
+function failRename(msg: string, viaBlur: boolean) {
+  if (viaBlur) {
+    cancelRenameDir()
+    renameError.value = ''
+    toast(msg)
+    return
+  }
+  renameError.value = msg
+  nextTick(() => renameInput.value?.focus())
+}
+
+/** 提交 / 取消重命名：Esc 取消；Enter / 失焦提交（校验空名、含 /、同级重名） */
+function finishRename(ok: boolean, viaBlur = false) {
+  const p = state.renamingDir
+  if (!p || !ownsDir(p)) return
+  if (!ok) {
+    cancelRenameDir()
+    renameError.value = ''
+    return
+  }
+  const node = props.nodes.find((n) => n.path === p)
+  const v = renameName.value.trim()
+  if (!v) {
+    failRename('名称不能为空', viaBlur)
+    return
+  }
+  if (v.includes('/')) {
+    failRename('不能包含 /', viaBlur)
+    return
+  }
+  if (node && v === node.name) {
+    cancelRenameDir()
+    renameError.value = ''
+    return
+  }
+  if (props.nodes.some((n) => n.path !== p && n.name === v)) {
+    failRename('目标已存在', viaBlur)
+    return
+  }
+  cancelRenameDir()
+  renameError.value = ''
+  void renameDir(p, v)
+}
+
+function onRenameEnter(e: KeyboardEvent) {
+  if (e.isComposing) return
+  finishRename(true)
+}
+
+function onRenameBlur() {
+  // 只有输入框还挂在 DOM 上才提交（Enter / Esc 已经先关闭了输入行）
+  if (state.renamingDir) finishRename(true, true)
 }
 
 function parentOf(p: string): string {
@@ -203,7 +285,26 @@ function onDrop(e: DragEvent) {
 
 <template>
   <template v-for="(node, di) in props.nodes" :key="node.path">
+    <!-- 就地重命名目录：输入行替换原目录行，Enter / 失焦提交，Esc 取消 -->
+    <div v-if="state.renamingDir === node.path" class="newdir-row rename-row" :style="'--d:' + props.depth">
+      <svg class="ficon"><use href="#i-folder"></use></svg>
+      <input
+        :ref="setRenameInput"
+        class="newdir-input"
+        :data-rename="node.path"
+        v-model="renameName"
+        type="text"
+        placeholder="目录名"
+        :aria-label="'重命名目录 ' + node.name"
+        autocomplete="off"
+        @keydown.enter.prevent="onRenameEnter"
+        @keydown.esc.prevent="finishRename(false)"
+        @blur="onRenameBlur"
+      />
+      <span v-if="renameError" class="rename-err">{{ renameError }}</span>
+    </div>
     <div
+      v-else
       class="tree-row tree-dir"
       :class="{
         'is-open': isOpen(node),
@@ -217,6 +318,7 @@ function onDrop(e: DragEvent) {
       :style="'--d:' + props.depth"
       :aria-selected="dirSelected(node.path) ? 'true' : 'false'"
       @click="selectDir(node.path)"
+      @contextmenu.prevent.stop="openDirCtx($event, node, isRootPath(node.path))"
       @dragstart="onDirDragStart($event, node, di)"
       @dragover="onDirDragOver($event, node, di)"
       @drop="onDrop"

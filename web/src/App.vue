@@ -11,6 +11,7 @@ import {
   toggleSource,
 } from './state'
 import { useViewportWatch } from './lib/viewport'
+import { deriveTitle } from './lib/utils'
 import Rail from './components/Rail.vue'
 import Topbar from './components/Topbar.vue'
 import Editor from './components/Editor.vue'
@@ -31,6 +32,19 @@ useViewportWatch()
 watchEffect(() => {
   document.body.classList.toggle('view-trash', state.view === 'trash')
   document.body.classList.toggle('rail-open', state.railOpen)
+})
+
+// 网页标题（浏览器标签页）：显示当前笔记标题；无笔记 / 回收站时回到默认标题
+const DEFAULT_DOC_TITLE = '泽波笔记 · zfook'
+watchEffect(() => {
+  const n = state.note
+  if (!n || state.view !== 'editor') {
+    document.title = DEFAULT_DOC_TITLE
+    return
+  }
+  const content = n.content || ''
+  const title = (n.title || '').trim() || (content.trim() ? deriveTitle(content) : '')
+  document.title = title ? `${title} · 泽波笔记` : DEFAULT_DOC_TITLE
 })
 
 function onNew() {

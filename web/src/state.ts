@@ -1,7 +1,7 @@
 import { nextTick, reactive } from 'vue'
 import { api } from './api'
 import type { Note, NoteMeta, Prefs, TagCount, ThemePref, TrashItem, TreeNode } from './types'
-import { hhmm, safeFileName, titleOf } from './lib/utils'
+import { deriveTitle, effectiveTitle, hhmm, safeFileName, titleOf } from './lib/utils'
 import { renderDoc } from './lib/markdown'
 
 export interface EditorApi {
@@ -34,6 +34,8 @@ export const state = reactive({
   sourceMode: false,
   /** 当前正在就地新建子目录的父目录路径（null 表示没有打开输入行） */
   newDirParent: null as string | null,
+  /** 当前正在就地重命名的目录路径（null 表示没有打开重命名输入行） */
+  renamingDir: null as string | null,
   dirty: false,
   saveState: 'saved' as 'saved' | 'dirty' | 'saving' | 'empty',
   saveText: '已保存',
@@ -48,7 +50,7 @@ export const state = reactive({
   dirPopOpen: false,
   dirInputNonce: 0,
   printHTML: '',
-  ctxMenu: { show: false, x: 0, y: 0, id: '', dir: '', title: '' },
+  ctxMenu: { show: false, x: 0, y: 0, kind: 'note' as 'note' | 'dir', id: '', dir: '', title: '', path: '', isRoot: false },
   version: '0.1.8',
 })
 
@@ -355,6 +357,18 @@ export function onEditorInput(value: string) {
   state.saveText = '未保存 ' + hhmm(new Date())
 }
 
+/** 标题栏输入：写回 state.note.title；正文非空时标为未保存（空草稿只记标题、等正文落盘） */
+export function onTitleInput(value: string) {
+  const n = state.note
+  if (!n) return
+  n.title = value
+  const content = editorApi ? editorApi.getValue() : n.content
+  if (!content.trim()) return
+  state.dirty = true
+  state.saveState = 'dirty'
+  state.saveText = '未保存 ' + hhmm(new Date())
+}
+
 /* ---------------- notes ---------------- */
 
 export async function openNote(id: string, initial = false) {
@@ -362,11 +376,12 @@ export async function openNote(id: string, initial = false) {
     if (state.dirty || hasPendingEdit()) await commit()
   }
   const n = await api.getNote(id)
-  state.note = { ...n, draft: false }
+  state.note = { ...n, title: n.title || '', draft: false }
   state.selected = id
   state.view = 'editor'
   state.sourceMode = false
   state.newDirParent = null
+  state.renamingDir = null
   const dir = n.dir || 'inbox'
   state.prefs.dir = dir
   state.prefs.selected = id
@@ -419,8 +434,8 @@ async function doCommit(keepalive = false) {
     state.saveState = 'saving'
     try {
       const targetDir = n.dir || state.prefs.dir || 'inbox'
-      const created = await api.createNote(targetDir, content, n.tags || [], keepalive)
-      state.note = { ...created, draft: false, content }
+      const created = await api.createNote(targetDir, content, n.tags || [], (n.title || '').trim(), keepalive)
+      state.note = { ...created, draft: false, content, title: created.title || '' }
       state.selected = created.id
       state.prefs.selected = created.id
       state.prefs.dir = created.dir || targetDir
@@ -436,10 +451,11 @@ async function doCommit(keepalive = false) {
 
   state.saveState = 'saving'
   try {
-    const updated = await api.updateNote(n.id, content, n.tags || [], keepalive)
+    const updated = await api.updateNote(n.id, content, n.tags || [], n.title || '', keepalive)
     n.updated = updated.updated
     n.created = updated.created
     n.tags = updated.tags
+    n.title = updated.title || ''
     setSaved(new Date(updated.updated))
     await Promise.all([refreshTree(), refreshTags()])
   } catch (e: any) {
@@ -480,14 +496,24 @@ function latestContent(n: Note): string {
   return editorApi ? editorApi.getValue() : n.content
 }
 
+/** 当前笔记的原始有效标题：独立标题优先，空标题回退正文首行前 30 字符 */
+export function currentTitle(): string {
+  const n = state.note
+  if (!n) return ''
+  const content = latestContent(n)
+  const t = (n.title || '').trim()
+  if (t) return t
+  return content.trim() ? deriveTitle(content) : ''
+}
+
 /**
  * 当前笔记标题（导出文件名 / 打印默认文件名用）。
- * 取正文第一个非空行剥掉 Markdown 标记，再由 safeFileName 去掉非法文件名字符。
+ * 优先用笔记独立标题，空标题回退正文首行前 30 字符，再由 safeFileName 去掉非法文件名字符。
  */
 export function exportTitle(): string {
   const n = state.note
   if (!n) return ''
-  return safeFileName(titleOf(latestContent(n)))
+  return safeFileName(effectiveTitle(n.title, latestContent(n)))
 }
 
 /**
@@ -515,7 +541,7 @@ export async function exportNoteMarkdown(): Promise<string | null> {
   const n = state.note
   if (!n) return null
   const content = latestContent(n)
-  const filename = safeFileName(titleOf(content)) + '.md'
+  const filename = safeFileName(effectiveTitle(n.title, content)) + '.md'
   try {
     downloadBlob(filename, new Blob([content], { type: 'text/markdown;charset=utf-8' }))
     toast('已导出 ' + filename)
@@ -539,9 +565,10 @@ export async function exportNotePdf(): Promise<string | null> {
     toast('空笔记无法导出 PDF')
     return null
   }
-  const filename = safeFileName(titleOf(content)) + '.pdf'
+  const rawTitle = effectiveTitle(n.title, content)
+  const filename = safeFileName(rawTitle) + '.pdf'
   try {
-    const blob = await api.exportPdf(content)
+    const blob = await api.exportPdf(content, rawTitle)
     downloadBlob(filename, blob)
     toast('已导出 ' + filename)
     return filename
@@ -568,13 +595,14 @@ export async function newDraft(dir?: string, initial?: string) {
   const target = dir || state.prefs.dir || 'inbox'
   const now = new Date().toISOString()
   const text = initial || ''
-  state.note = { id: '', draft: true, content: text, tags: [], created: now, updated: now, dir: target }
+  state.note = { id: '', draft: true, title: '', content: text, tags: [], created: now, updated: now, dir: target }
   state.selected = null
   state.prefs.selected = null
   state.prefs.dir = target
   state.view = 'editor'
   state.sourceMode = false
   state.newDirParent = null
+  state.renamingDir = null
   expandPath(target)
   if (text.trim()) {
     state.dirty = true
@@ -684,11 +712,55 @@ export async function deleteNoteById(id: string) {
 export function openNoteCtx(e: MouseEvent, n: NoteMeta, dir: string) {
   e.preventDefault()
   e.stopPropagation()
-  state.ctxMenu = { show: true, x: e.clientX, y: e.clientY, id: n.id, dir, title: n.title || '无标题' }
+  state.ctxMenu = {
+    show: true,
+    x: e.clientX,
+    y: e.clientY,
+    kind: 'note',
+    id: n.id,
+    dir,
+    title: n.title || '无标题',
+    path: '',
+    isRoot: false,
+  }
+}
+
+/** 目录行右键菜单：新建子目录 / 重命名 / 删除（根目录后两项禁用） */
+export function openDirCtx(e: MouseEvent, node: TreeNode, root: boolean) {
+  e.preventDefault()
+  e.stopPropagation()
+  state.ctxMenu = {
+    show: true,
+    x: e.clientX,
+    y: e.clientY,
+    kind: 'dir',
+    id: '',
+    dir: '',
+    title: node.name,
+    path: node.path,
+    isRoot: root,
+  }
 }
 
 export function closeNoteCtx() {
   state.ctxMenu.show = false
+}
+
+/** 目录就地重命名：展开目标目录的父级（保证输入行可见）并打开输入框 */
+export function startRenameDir(path: string) {
+  if (!path || path === 'inbox' || path === 'notes') return
+  cancelNewDir()
+  const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : ''
+  if (parent) {
+    expandPath(parent)
+    state.prefs.collapsed[parent] = false
+    persistPrefs()
+  }
+  state.renamingDir = path
+}
+
+export function cancelRenameDir() {
+  state.renamingDir = null
 }
 
 /** 在标题（正文第一个非空行）末尾追加“ - 复制”后缀，保留该行原有 Markdown 前缀 */
@@ -710,7 +782,8 @@ export async function duplicateNote(id: string, fallbackDir = 'inbox') {
     const src = await api.getNote(id)
     const dir = src.dir || fallbackDir || 'inbox'
     const content = copyTitleContent(src.content)
-    await api.createNote(dir, content, src.tags || [])
+    const dupTitle = src.title ? src.title + ' - 复制' : ''
+    await api.createNote(dir, content, src.tags || [], dupTitle)
     expandPath(dir)
     await Promise.all([refreshTree(), refreshTags()])
     toast('已复制笔记到 ' + dir)
@@ -729,6 +802,7 @@ export async function showTrash() {
   state.prefs.selected = null
   state.sourceMode = false
   state.newDirParent = null
+  state.renamingDir = null
   state.railOpen = false
   persistPrefs()
   await refreshTrash()
@@ -882,6 +956,80 @@ export async function moveDirTo(path: string, parent: string, index: number) {
     toast('移动目录失败：' + (e?.message || e))
     await refreshTree().catch(() => {})
   }
+}
+
+/** 重命名目录：同父目录内改名；成功后同步选中目录 / 笔记归属 / 折叠状态 */
+export async function renameDir(path: string, toRaw: string): Promise<string | null> {
+  const to = toRaw.trim()
+  if (!to || to === path) return null
+  const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : ''
+  const nextPath = parent ? parent + '/' + to : to
+  try {
+    if (state.dirty || hasPendingEdit()) await commit()
+    const res = await api.renameDir(path, nextPath)
+    const np = res.path || nextPath
+    if (np !== path) {
+      state.prefs.dir = mapDirPrefix(state.prefs.dir, path, np)
+      if (state.note && state.note.dir) state.note.dir = mapDirPrefix(state.note.dir, path, np)
+      const next: Record<string, boolean> = {}
+      Object.keys(state.prefs.collapsed).forEach((k) => {
+        next[mapDirPrefix(k, path, np)] = state.prefs.collapsed[k]
+      })
+      state.prefs.collapsed = next
+      if (state.newDirParent) state.newDirParent = mapDirPrefix(state.newDirParent, path, np)
+      expandPath(np)
+      persistPrefs()
+    }
+    if (state.renamingDir) state.renamingDir = null
+    await refreshTree()
+    toast('已重命名为「' + to + '」')
+    return np
+  } catch (e: any) {
+    toast('重命名失败：' + (e?.message || e))
+    return null
+  }
+}
+
+/** 删除目录（仅空目录可删）：非空时只提示不动手；空目录二次确认后删除 */
+export async function requestDeleteDir(path: string) {
+  if (path === 'inbox' || path === 'notes') {
+    toast('根目录不能删除')
+    return
+  }
+  const node = findTreeNode(state.roots, path)
+  if (!node) return
+  if (node.notes.length > 0 || node.dirs.length > 0) {
+    const parts: string[] = []
+    if (node.notes.length > 0) parts.push(node.notes.length + ' 篇笔记')
+    if (node.dirs.length > 0) parts.push(node.dirs.length + ' 个子目录')
+    toast('目录非空（' + parts.join(' / ') + '），请先移走或删除其中的内容')
+    return
+  }
+  askConfirm(`确定删除空目录「${node.name}」？此目录为空，删除后不可恢复。`, '删除目录', async () => {
+    try {
+      if (state.dirty || hasPendingEdit()) await commit()
+      await api.deleteDir(path)
+      const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : ''
+      if (state.prefs.dir === path || state.prefs.dir.startsWith(path + '/')) {
+        state.prefs.dir = parent || 'inbox'
+      }
+      const next: Record<string, boolean> = {}
+      Object.keys(state.prefs.collapsed).forEach((k) => {
+        if (k === path || k.startsWith(path + '/')) return
+        next[k] = state.prefs.collapsed[k]
+      })
+      state.prefs.collapsed = next
+      if (state.newDirParent === path || (state.newDirParent || '').startsWith(path + '/')) state.newDirParent = null
+      if (state.renamingDir === path) state.renamingDir = null
+      if (parent) expandPath(parent)
+      persistPrefs()
+      await refreshTree()
+      toast('已删除目录「' + node.name + '」')
+    } catch (e: any) {
+      toast('删除失败：' + (e?.message || e))
+      await refreshTree().catch(() => {})
+    }
+  })
 }
 
 /* ---------------- tags on note ---------------- */

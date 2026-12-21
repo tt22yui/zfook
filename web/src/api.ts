@@ -57,13 +57,13 @@ export const api = {
    * 后台生成 PDF：把当前 Markdown 正文交给服务端排版，返回 PDF 二进制。
    * 空笔记（400 empty_note）与渲染失败（500 pdf_failed）都抛中文错误信息。
    */
-  async exportPdf(content: string): Promise<Blob> {
+  async exportPdf(content: string, title = ''): Promise<Blob> {
     let res: Response
     try {
       res = await fetch('/api/export/pdf', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ content }),
+        body: JSON.stringify({ content, title }),
       })
     } catch {
       throw new Error('连接不上服务，请确认 zfook 正在运行')
@@ -98,11 +98,13 @@ export const api = {
   async getNote(id: string) {
     return req<Note>('GET', `/api/notes/${encId(id)}`)
   },
-  async createNote(dir: string, content: string, tags: string[], keepalive = false) {
-    return req<Note>('POST', '/api/notes', { dir, content, tags }, { keepalive })
+  async createNote(dir: string, content: string, tags: string[], title = '', keepalive = false) {
+    return req<Note>('POST', '/api/notes', { dir, content, tags, title }, { keepalive })
   },
-  async updateNote(id: string, content: string, tags: string[], keepalive = false) {
-    return req<Note>('PUT', `/api/notes/${encId(id)}`, { content, tags }, { keepalive })
+  async updateNote(id: string, content: string, tags: string[], title?: string, keepalive = false) {
+    const body: Record<string, unknown> = { content, tags }
+    if (title !== undefined) body.title = title
+    return req<Note>('PUT', `/api/notes/${encId(id)}`, body, { keepalive })
   },
   async deleteNote(id: string) {
     return req<{ ok: boolean; note: NoteMeta }>('DELETE', `/api/notes/${encId(id)}`)
@@ -115,6 +117,12 @@ export const api = {
   },
   async moveDir(path: string, parent: string, index = 0) {
     return req<{ path: string }>('POST', '/api/dirs/move', { path, parent, index })
+  },
+  async renameDir(path: string, to: string) {
+    return req<{ path: string }>('PUT', `/api/dirs/${encId(path)}`, { to })
+  },
+  async deleteDir(path: string) {
+    return req<{ ok: boolean }>('DELETE', `/api/dirs/${encId(path)}`)
   },
   async listNotes(params: { dir?: string; tag?: string; limit?: number } = {}) {
     const qs = new URLSearchParams()

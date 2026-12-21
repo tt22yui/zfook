@@ -55,7 +55,7 @@ export function titleOf(content: string): string {
   const plain = first
     .replace(/^#{1,6}\s+/, '')
     .replace(/^>\s?/, '')
-    .replace(/^([-*+]|\d+\.)\s+/, '')
+    .replace(/^([-*+]|\d+\.)\s+(?:\[[ xX]\]\s*)?/, '')
     .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/\*\*([^*]*)\*\*/g, '$1')
     .replace(/\*([^*]*)\*/g, '$1')
@@ -63,6 +63,22 @@ export function titleOf(content: string): string {
     .replace(/`([^`]*)`/g, '$1')
     .trim()
   return plain || '无标题'
+}
+
+/** 标题为空时从正文首行回填的最大字符数（与后端 store.TitleMaxRunes 一致） */
+export const TITLE_MAX = 30
+
+/** 标题为空时的回退：正文第一个非空行剥掉 Markdown 标记后的前 30 个字符 */
+export function deriveTitle(content: string): string {
+  const p = titleOf(content)
+  if (p === '无标题') return p
+  return Array.from(p).slice(0, TITLE_MAX).join('')
+}
+
+/** 有效标题：已有独立标题优先，空标题回退正文首行前 30 字 */
+export function effectiveTitle(title: string | undefined | null, content: string): string {
+  const t = (title || '').trim()
+  return t || deriveTitle(content)
 }
 
 /**

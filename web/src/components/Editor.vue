@@ -12,6 +12,7 @@ import {
   toast,
   toggleSource,
   addTag,
+  onTitleInput as updateTitle,
   type EditorApi,
 } from '../state'
 import type { Note } from '../types'
@@ -46,6 +47,13 @@ const currentDir = computed(() => {
 })
 const metaCreated = computed(() => (state.note ? fullTime(state.note.created) : '—'))
 const metaWords = computed(() => (state.note ? words(state.note.content) : 0))
+/** 标题输入框宽度跟随标题长度（中文按 14px、西文按 8px 估算，夹在 110~560px） */
+const titleWidth = computed(() => {
+  const t = state.note?.title || ''
+  let w = 26
+  for (const ch of t) w += ch.charCodeAt(0) > 255 ? 14 : 8
+  return Math.min(560, Math.max(110, w)) + 'px'
+})
 
 /* ---------------- 源码模式（可直接编辑的 Markdown 纯文本） ---------------- */
 
@@ -135,6 +143,22 @@ function onSrcInput(e: Event) {
 function onSrcScroll() {
   const ta = srcRef.value
   gutterShift.value = ta ? ta.scrollTop : 0
+}
+
+/* ---------------- 标题栏（元信息行内标题输入） ---------------- */
+
+function onTitleInputEvent(e: Event) {
+  updateTitle((e.target as HTMLInputElement).value)
+}
+
+function onTitleBlur() {
+  // 与「光标离开编辑器即保存」一致：标题栏失焦时把未保存改动落盘
+  if (state.dirty || hasPendingEdit()) void commit()
+}
+
+function onTitleEnter(e: KeyboardEvent) {
+  if (e.isComposing) return
+  ;(e.target as HTMLInputElement).blur()
 }
 
 /** 光标离开纯文本区也落盘一次，体验与 IR 编辑一致 */
@@ -397,7 +421,7 @@ onMounted(() => {
     mode: 'ir',
     cdn: '/vditor',
     value: state.note?.content || '',
-    placeholder: '第一行是标题，往下写正文。',
+    placeholder: '开始写正文…',
     lang: 'zh_CN',
     icon: 'ant',
     theme: vdTheme,
@@ -651,6 +675,21 @@ async function onPickImages(e: Event) {
             <svg class="i" style="width:10px;height:10px;opacity:.5"><use href="#i-chev"></use></svg>
           </button>
           <span class="sep">/</span>
+          <input
+            id="noteTitle"
+            class="meta-title"
+            type="text"
+            :value="state.note.title"
+            :style="{ width: titleWidth }"
+            placeholder="未命名笔记"
+            aria-label="笔记标题"
+            autocomplete="off"
+            spellcheck="false"
+            @input="onTitleInputEvent"
+            @keydown.enter="onTitleEnter"
+            @blur="onTitleBlur"
+          />
+          <span class="sep">/</span>
           <span id="metaCreated">{{ metaCreated }}</span>
           <span class="sep">·</span>
           <span id="metaWords">{{ metaWords }} 字</span>
@@ -704,7 +743,7 @@ async function onPickImages(e: Event) {
             spellcheck="false"
             autocomplete="off"
             autocapitalize="off"
-            placeholder="第一行是标题，往下写正文。"
+            placeholder="开始写正文…"
             aria-label="Markdown 源码"
             @input="onSrcInput"
             @blur="onSrcBlur"

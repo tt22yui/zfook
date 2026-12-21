@@ -14,6 +14,8 @@ export interface Note {
   id: string
   /** 所属目录路径（草稿态是目标目录） */
   dir: string
+  /** 笔记标题（独立字段，存在 front matter；空标题保存时由正文首行前 30 字回填） */
+  title: string
   content: string
   tags: string[]
   created: string
