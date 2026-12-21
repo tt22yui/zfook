@@ -115,6 +115,8 @@ svg.i{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.6;
   padding-left:calc(6px + var(--d, 0) * 14px);
   transition:background var(--dur),color var(--dur);
   color:var(--fg-dim);
+  /* 目录行与笔记行都是可点击项：统一用指针，不因 draggable 变成抓手 / 默认文本光标 */
+  cursor:pointer;
 }
 .tree-row:hover{background:var(--panel-2)}
 .tree-row .tname{
@@ -181,10 +183,8 @@ svg.i{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.6;
 }
 .newdir-row input::placeholder{color:var(--fg-mute);font-size:12px}
 .newdir-row input:focus{outline:none}
-/* drag & drop 排序 */
-.tree-row[draggable="true"]{cursor:grab}
-.tree-row[draggable="true"]:active{cursor:grabbing}
-.tree-row.is-dragging{opacity:.4}
+/* drag & drop 排序（拖动进行中才显示抓取光标，平时统一指针） */
+.tree-row.is-dragging{opacity:.4;cursor:grabbing}
 .tree-row.drop-before::before,
 .tree-row.drop-after::after{
   content:"";position:absolute;left:10px;right:6px;height:2px;border-radius:2px;
