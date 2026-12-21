@@ -51,7 +51,7 @@ export const state = reactive({
   dirInputNonce: 0,
   printHTML: '',
   ctxMenu: { show: false, x: 0, y: 0, kind: 'note' as 'note' | 'dir', id: '', dir: '', title: '', path: '', isRoot: false },
-  version: '0.1.8',
+  version: '0.1.9',
 })
 
 /* ---------------- editor binding ---------------- */
