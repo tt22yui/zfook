@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, ref, watch } from 'vue'
+import { nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import {
   createDir,
   foldAll,
@@ -26,9 +26,22 @@ watch(
   }
 )
 
+/** 目录搜索的防抖定时器：每敲一个字都打一次 /api/tree，而服务端每次都要全量读盘 */
+const SEARCH_DEBOUNCE_MS = 180
+let searchTimer: ReturnType<typeof setTimeout> | undefined
+
 function onSearch() {
-  refreshTree().catch(() => {})
+  if (searchTimer) clearTimeout(searchTimer)
+  searchTimer = setTimeout(() => {
+    searchTimer = undefined
+    refreshTree().catch(() => {})
+  }, SEARCH_DEBOUNCE_MS)
 }
+
+onBeforeUnmount(() => {
+  if (searchTimer) clearTimeout(searchTimer)
+  searchTimer = undefined
+})
 
 function onNew() {
   newDraft().catch((e: any) => toast('新建失败：' + (e?.message || e)))

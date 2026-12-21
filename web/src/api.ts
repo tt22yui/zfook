@@ -4,31 +4,91 @@ export function encId(id: string): string {
   return id.split('/').map(encodeURIComponent).join('/')
 }
 
-async function req<T>(method: string, url: string, body?: unknown, opts?: { keepalive?: boolean }): Promise<T> {
+/** 普通 JSON 请求的默认超时（毫秒） */
+const DEFAULT_TIMEOUT_MS = 15000
+/** 上传图片的超时（毫秒） */
+const UPLOAD_TIMEOUT_MS = 120000
+/** 后台生成 PDF 的超时（毫秒） */
+const EXPORT_TIMEOUT_MS = 60000
+/**
+ * 浏览器对 keepalive 请求体有 64KiB 的硬上限（Fetch 规范：超过会被直接拒绝），
+ * 留一点余量，超过就退回普通请求（宁可让浏览器可能在卸载时中断，也不要必然失败）。
+ */
+const KEEPALIVE_MAX_BYTES = 60 * 1024
+
+/** 字符串的 UTF-8 字节数 */
+function utf8Bytes(s: string): number {
+  if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(s).length
+  try {
+    return encodeURIComponent(s).replace(/%[0-9A-F]{2}/gi, 'x').length
+  } catch {
+    return s.length * 3
+  }
+}
+
+/** 统一的错误类型：带 HTTP 状态码，调用方可据此区分 404 / 413 等 */
+export interface HttpError extends Error {
+  status?: number
+}
+
+function timedOut(e: unknown): boolean {
+  return !!e && (e as any).name === 'AbortError'
+}
+
+/** 造一个带超时的 fetch 控制器（环境不支持 AbortController 时退化为无超时） */
+function makeAbort(ms: number): { signal?: AbortSignal; done: () => void } {
+  if (typeof AbortController === 'undefined') return { done: () => {} }
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), ms > 0 ? ms : DEFAULT_TIMEOUT_MS)
+  return { signal: controller.signal, done: () => clearTimeout(timer) }
+}
+
+async function req<T>(
+  method: string,
+  url: string,
+  body?: unknown,
+  opts?: { keepalive?: boolean; timeoutMs?: number }
+): Promise<T> {
+  const abort = makeAbort(opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS)
   const init: RequestInit = { method, headers: {} }
+  if (abort.signal) init.signal = abort.signal
   if (opts?.keepalive) init.keepalive = true
   if (body !== undefined) {
     ;(init.headers as Record<string, string>)['Content-Type'] = 'application/json'
-    init.body = JSON.stringify(body)
+    const payload = JSON.stringify(body)
+    init.body = payload
+    // 大正文（> 60KiB）不要走 keepalive：浏览器必然拒绝，反而一次都存不上
+    if (opts?.keepalive && utf8Bytes(payload) > KEEPALIVE_MAX_BYTES) init.keepalive = false
   }
-  let res: Response
   try {
-    res = await fetch(url, init)
-  } catch {
-    throw new Error('连接不上服务，请确认 zfook 正在运行')
+    let res: Response
+    try {
+      res = await fetch(url, init)
+    } catch (e: any) {
+      throw new Error(timedOut(e) ? '请求超时，请确认 zfook 正在运行' : '连接不上服务，请确认 zfook 正在运行')
+    }
+    let text = ''
+    try {
+      text = await res.text()
+    } catch (e: any) {
+      throw new Error(timedOut(e) ? '请求超时，请确认 zfook 正在运行' : '响应读取失败')
+    }
+    let data: any = null
+    try {
+      data = text ? JSON.parse(text) : null
+    } catch {
+      data = null
+    }
+    if (!res.ok) {
+      const msg = data?.error?.message || `请求失败（${res.status}）`
+      const err = new Error(msg) as HttpError
+      err.status = res.status
+      throw err
+    }
+    return data as T
+  } finally {
+    abort.done()
   }
-  const text = await res.text()
-  let data: any = null
-  try {
-    data = text ? JSON.parse(text) : null
-  } catch {
-    data = null
-  }
-  if (!res.ok) {
-    const msg = data?.error?.message || `请求失败（${res.status}）`
-    throw new Error(msg)
-  }
-  return data as T
 }
 
 export const api = {
@@ -36,20 +96,34 @@ export const api = {
   async uploadImage(file: File): Promise<string> {
     const fd = new FormData()
     fd.append('file', file, file.name || 'image')
+    const abort = makeAbort(UPLOAD_TIMEOUT_MS)
     let res: Response
+    let text = ''
     try {
-      res = await fetch('/api/upload', { method: 'POST', body: fd })
-    } catch {
-      throw new Error('连接不上服务，请确认 zfook 正在运行')
+      try {
+        res = await fetch('/api/upload', { method: 'POST', body: fd, signal: abort.signal })
+      } catch (e: any) {
+        throw new Error(timedOut(e) ? '上传超时，请确认 zfook 正在运行' : '连接不上服务，请确认 zfook 正在运行')
+      }
+      try {
+        text = await res.text()
+      } catch (e: any) {
+        throw new Error(timedOut(e) ? '上传超时，请确认 zfook 正在运行' : '上传失败')
+      }
+    } finally {
+      abort.done()
     }
-    const text = await res.text()
     let data: any = null
     try {
       data = text ? JSON.parse(text) : null
     } catch {
       data = null
     }
-    if (!res.ok) throw new Error(data?.error?.message || `上传失败（${res.status}）`)
+    if (!res.ok) {
+      const err = new Error(data?.error?.message || `上传失败（${res.status}）`) as HttpError
+      err.status = res.status
+      throw err
+    }
     if (!data?.url) throw new Error('上传失败')
     return data.url as string
   },
@@ -58,31 +132,43 @@ export const api = {
    * 空笔记（400 empty_note）与渲染失败（500 pdf_failed）都抛中文错误信息。
    */
   async exportPdf(content: string, title = ''): Promise<Blob> {
-    let res: Response
+    const abort = makeAbort(EXPORT_TIMEOUT_MS)
     try {
-      res = await fetch('/api/export/pdf', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ content, title }),
-      })
-    } catch {
-      throw new Error('连接不上服务，请确认 zfook 正在运行')
-    }
-    if (!res.ok) {
-      // 错误信息是 JSON（{error:{code,message}}）；不是 JSON 时用状态码兜底。
-      // 兜底文案不带「导出失败」前缀：调用方（state.ts）会统一拼 toast('导出失败：' + msg)，
-      // 否则会出现「导出失败：导出失败（500）」这样的重复前缀。
-      let msg = `服务器内部错误（${res.status}）`
+      let res: Response
       try {
-        const data = await res.json()
-        const m = data?.error?.message
-        if (typeof m === 'string' && m) msg = m
-      } catch {
-        /* 保持状态码兜底文案 */
+        res = await fetch('/api/export/pdf', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ content, title }),
+          signal: abort.signal,
+        })
+      } catch (e: any) {
+        throw new Error(timedOut(e) ? '导出超时，请稍后重试' : '连接不上服务，请确认 zfook 正在运行')
       }
-      throw new Error(msg)
+      if (!res.ok) {
+        // 错误信息是 JSON（{error:{code,message}}）；不是 JSON 时用状态码兜底。
+        // 兜底文案不带「导出失败」前缀：调用方（state.ts）会统一拼 toast('导出失败：' + msg)，
+        // 否则会出现「导出失败：导出失败（500）」这样的重复前缀。
+        let msg = `服务器内部错误（${res.status}）`
+        try {
+          const data = await res.json()
+          const m = data?.error?.message
+          if (typeof m === 'string' && m) msg = m
+        } catch {
+          /* 保持状态码兜底文案 */
+        }
+        const err = new Error(msg) as HttpError
+        err.status = res.status
+        throw err
+      }
+      try {
+        return await res.blob()
+      } catch (e: any) {
+        throw new Error(timedOut(e) ? '导出超时，请稍后重试' : '导出失败')
+      }
+    } finally {
+      abort.done()
     }
-    return res.blob()
   },
   async health() {
     return req<{ ok: boolean; version: string }>('GET', '/api/health')

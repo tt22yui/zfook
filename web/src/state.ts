@@ -71,6 +71,110 @@ let toastTimer: ReturnType<typeof setTimeout> | undefined
 let uiSaveTimer: ReturnType<typeof setTimeout> | undefined
 let treeSeq = 0
 
+/**
+ * 上一次「离开页面」触发的 flush 时间戳。
+ * beforeunload / pagehide / visibilitychange(hidden) 会在几十毫秒内连着触发，
+ * 若不拦一下，草稿会被 POST 多次 —— 服务端就会多建出重复笔记（POST 不幂等）。
+ * 只拦请求，不拦待存日志的写入（那个是同步且幂等的）。
+ */
+let lastLeaveFlushAt = 0
+const LEAVE_FLUSH_WINDOW_MS = 900
+
+/** 有任何本地输入就把去重窗口作废，保证下一次离开一定真的发请求 */
+function markLocalEdit() {
+  lastLeaveFlushAt = 0
+}
+
+/* ---------------- 本地待存日志（卸载 / 保存失败时的兜底） ---------------- */
+
+const PENDING_KEY = 'zfook.pending.v1'
+
+/** 存在 localStorage 里的「还没确认落盘」的一份编辑，下次启动时尝试补写 */
+interface PendingNote {
+  id: string
+  draft: boolean
+  dir: string
+  content: string
+  title: string
+  tags: string[]
+  /** 写入时刻（epoch 毫秒）。用来判断「日志比某次请求发出的时间更新」= 内容不可能是那份旧快照 */
+  savedAt: number
+}
+
+function sameTags(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false
+  }
+  return true
+}
+
+/** 把 savedAt 归一成 epoch 毫秒（兼容早期版本写进去的 ISO 字符串，读不出来给 0） */
+function readSavedAt(v: unknown): number {
+  if (typeof v === 'number' && isFinite(v)) return v
+  if (typeof v === 'string' && v) {
+    const t = Date.parse(v)
+    return isFinite(t) ? t : 0
+  }
+  return 0
+}
+
+/** 读待存日志；内容损坏或结构不对时返回 null */
+function readPending(): PendingNote | null {
+  try {
+    const raw = localStorage.getItem(PENDING_KEY)
+    if (!raw) return null
+    const p = JSON.parse(raw)
+    if (!p || typeof p !== 'object' || typeof p.content !== 'string') return null
+    return {
+      id: typeof p.id === 'string' ? p.id : '',
+      draft: !!p.draft,
+      dir: typeof p.dir === 'string' ? p.dir : 'inbox',
+      content: p.content,
+      title: typeof p.title === 'string' ? p.title : '',
+      tags: Array.isArray(p.tags) ? p.tags.filter((t: unknown): t is string => typeof t === 'string') : [],
+      savedAt: readSavedAt(p.savedAt),
+    }
+  } catch {
+    return null
+  }
+}
+
+function writePending(p: PendingNote) {
+  try {
+    localStorage.setItem(PENDING_KEY, JSON.stringify(p))
+  } catch {
+    /* 隐私模式 / 配额满：兜底失败不影响主流程 */
+  }
+}
+
+function clearPending() {
+  try {
+    localStorage.removeItem(PENDING_KEY)
+  } catch {
+    /* ignore */
+  }
+}
+
+/** 只有当待存日志仍然等于「刚保存成功的那份快照」时才清除，避免误清保存期间的新输入 */
+function clearPendingIf(id: string, content: string, title: string, tags: string[]) {
+  const cur = readPending()
+  if (!cur) return
+  if (cur.id !== id || cur.content !== content || cur.title !== title || !sameTags(cur.tags, tags)) return
+  clearPending()
+}
+
+/**
+ * 草稿已经落盘（变成真笔记）时调用：任何残留的「草稿」日志都过期了，一律清掉。
+ * 否则下次启动 recoverPendingLocal 会照它再建一篇重复笔记
+ * （草稿创建失败过一次、之后又保存成功时就会残留）。
+ */
+function clearPendingForDraft() {
+  const cur = readPending()
+  if (!cur || !cur.draft) return
+  clearPending()
+}
+
 /* ---------------- toast / confirm ---------------- */
 
 export function toast(msg: string, action = '', fn?: () => void) {
@@ -220,7 +324,21 @@ export async function boot() {
     })
     .catch(() => {})
 
-  await Promise.all([refreshTree(), refreshTags(), refreshTrash()])
+  // 上次没落盘的编辑（关页面 / 保存失败）先补写，再拉数据；失败也不阻塞启动
+  try {
+    await recoverPendingLocal()
+  } catch {
+    /* 兜底：recoverPendingLocal 自己已 catch，这里防御性再包一层 */
+  }
+
+  // 初始刷新任何一项失败都不能让整个应用停在白屏（ready 永远为 false）
+  await Promise.all([
+    refreshTree().catch(() => {
+      toast('目录加载失败，稍后重试')
+    }),
+    refreshTags().catch(() => {}),
+    refreshTrash().catch(() => {}),
+  ])
   if (state.prefs.selected) {
     try {
       await openNote(state.prefs.selected, true)
@@ -231,6 +349,87 @@ export async function boot() {
   }
   scheduleAutosave()
   state.ready = true
+}
+
+/**
+ * 把本地待存日志补写回服务端（上一次关闭页面或保存失败时留下的那份编辑）。
+ * 成功则清日志并提示；失败保留日志、静默（不打扰启动流程）。
+ */
+export async function recoverPendingLocal(): Promise<void> {
+  const pending = readPending()
+  if (!pending) return
+  try {
+    if (pending.draft) {
+      if (!pending.content.trim()) {
+        clearPending()
+        return
+      }
+      const dir = pending.dir || 'inbox'
+      // 上一次卸载时草稿是 POST，结果可能"未知"：服务端其实已经建档，只是响应被浏览器掐断。
+      // 这种情况下不能再建一篇 —— 先按内容在目标目录里找一遍，命中就只清日志。
+      if (await draftAlreadySaved(pending, dir)) {
+        clearPending()
+        return
+      }
+      await api.createNote(dir, pending.content, pending.tags, pending.title)
+      clearPending()
+      toast('已恢复上次未保存的编辑')
+      return
+    }
+    if (!pending.id) {
+      clearPending()
+      return
+    }
+    let remote: Note
+    try {
+      remote = await api.getNote(pending.id)
+    } catch (e: any) {
+      // 笔记已经被删掉（回收站 / 彻底删除）：这份日志没有可恢复的对象了
+      if (e?.status === 404) clearPending()
+      return
+    }
+    const same =
+      (remote.content || '') === pending.content &&
+      (remote.title || '') === pending.title &&
+      sameTags(remote.tags || [], pending.tags)
+    if (same) {
+      clearPending()
+      return
+    }
+    await api.updateNote(pending.id, pending.content, pending.tags, pending.title)
+    clearPending()
+    toast('已恢复上次未保存的编辑')
+  } catch {
+    /* 任何失败（网络 / 5xx / 超时）都保留日志，下次再试 */
+  }
+}
+
+/**
+ * 目标目录里是否已经存在一篇「和这份草稿一模一样」的笔记。
+ * 先按标题把候选筛出来（服务端建档时标题是 effectiveTitle(标题, 正文)），
+ * 再逐篇拉正文做逐字比对；标题对不上但正文完全相同的情况认不出来，
+ * 此时宁可再建一篇也不丢内容（标题极端到不同步才会走到）。
+ */
+async function draftAlreadySaved(p: PendingNote, dir: string): Promise<boolean> {
+  const wantTitle = effectiveTitle(p.title, p.content)
+  const derived = deriveTitle(p.content)
+  let metas: NoteMeta[] = []
+  try {
+    metas = await api.listNotes({ dir, limit: 500 })
+  } catch {
+    return false
+  }
+  for (const m of metas) {
+    const t = m.title || ''
+    if (t !== wantTitle && t !== derived) continue
+    try {
+      const n = await api.getNote(m.id)
+      if ((n.content || '') === p.content) return true
+    } catch {
+      /* 单篇读不到就跳过，不影响最后建档案 */
+    }
+  }
+  return false
 }
 
 /* ---------------- data refresh ---------------- */
@@ -325,7 +524,7 @@ export function toggleTag(tag: string) {
 export function selectTag(tag: string | null) {
   state.prefs.tag = tag
   persistPrefs()
-  void refreshTree()
+  void refreshTree().catch(() => {})
 }
 
 export function openDirInput() {
@@ -352,6 +551,7 @@ export function onEditorInput(value: string) {
   // 不判等就会把刚存好的状态又标成「未保存」，离开页面时还会无谓重写一次。
   if (value === n.content) return
   n.content = value
+  markLocalEdit()
   state.dirty = true
   state.saveState = 'dirty'
   state.saveText = '未保存 ' + hhmm(new Date())
@@ -364,6 +564,7 @@ export function onTitleInput(value: string) {
   n.title = value
   const content = editorApi ? editorApi.getValue() : n.content
   if (!content.trim()) return
+  markLocalEdit()
   state.dirty = true
   state.saveState = 'dirty'
   state.saveText = '未保存 ' + hhmm(new Date())
@@ -373,7 +574,11 @@ export function onTitleInput(value: string) {
 
 export async function openNote(id: string, initial = false) {
   if (!initial) {
-    if (state.dirty || hasPendingEdit()) await commit()
+    if (state.dirty || hasPendingEdit()) {
+      const ok = await commit()
+      // 保存失败就别切走：否则当前笔记内存里的未保存正文会被 state.note 覆盖
+      if (!ok) return
+    }
   }
   const n = await api.getNote(id)
   state.note = { ...n, title: n.title || '', draft: false }
@@ -398,30 +603,73 @@ function nextTickFocus() {
   }, 30)
 }
 
-let committing: Promise<void> | null = null
+let committing: Promise<boolean> | null = null
 
-export async function commit(keepalive = false) {
-  // 并发调用（例如失焦保存和切换笔记同时触发）串行化：等正在进行的保存结束，
-  // 若已经落盘就不再重复写（草稿尤其不能重复创建）
+/**
+ * 保存当前笔记，返回是否成功（true = 已落盘 / 无需保存；false = 失败，调用方应中止后续动作）。
+ * 并发调用（例如失焦保存和切换笔记同时触发）串行化：等正在进行的保存结束，
+ * 若已经落盘就不再重复写（草稿尤其不能重复创建）。
+ */
+export async function commit(keepalive = false): Promise<boolean> {
   if (committing) {
-    await committing
-    if (!state.note) return
-    if (!state.dirty && !hasPendingEdit() && !state.note.draft) return
+    const ok = await committing
+    if (!state.note) return ok
+    if (!state.dirty && !hasPendingEdit() && !state.note.draft) return true
+    // 上一次保存在途失败、而且当前还是草稿：POST 的结果未知（服务端可能已经建档，
+    // 只是响应被浏览器掐断）。这时候立刻自动重试只会再建一篇重复笔记，
+    // 所以把重试交给下一次显式操作（继续输入 / Ctrl+S / 失焦 / 下次启动的兜底补写）。
+    if (!ok && state.note.draft) return false
   }
   const p = doCommit(keepalive)
   committing = p
   try {
-    await p
+    return await p
   } finally {
     if (committing === p) committing = null
   }
 }
 
-async function doCommit(keepalive = false) {
+/** 一次保存请求的快照（发出时的内容 + 发出时刻，用于判断失败时能否安全回写兜底日志） */
+interface CommitSnapshot {
+  content: string
+  title: string
+  tags: string[]
+  /** 请求发出时刻（epoch 毫秒），在真正调用 api 之前一刻写入 */
+  startedAt: number
+}
+
+/** 保存失败时的统一收尾：恢复 dirty 状态（否则之后所有保存前置判断都会跳过）、提示、写兜底日志 */
+function failCommit(n: Note, snapshot: CommitSnapshot, e: unknown) {
+  if (state.note === n) {
+    state.dirty = true
+    state.saveState = 'dirty'
+    state.saveText = '未保存 ' + hhmm(new Date())
+  }
+  toast('保存失败：' + ((e as any)?.message || e))
+  // 请求在途期间 flushOnLeave 可能已经写进一份「更新的」待存日志
+  //（例如卸载时请求被去重窗口拦下、只写了日志）：这时绝不能用请求发出时的旧快照盖回去，
+  // 否则最后一次输入会静默丢失。日志时间戳晚于请求发出时刻 = 内容不可能是这份快照。
+  const cur = readPending()
+  const expectedId = n.draft ? '' : n.id
+  if (cur && cur.id === expectedId && cur.savedAt > snapshot.startedAt) return
+  writePending({
+    id: expectedId,
+    draft: !!n.draft,
+    dir: n.dir || state.prefs.dir || 'inbox',
+    content: snapshot.content,
+    title: snapshot.title,
+    tags: [...snapshot.tags],
+    savedAt: Date.now(),
+  })
+}
+
+async function doCommit(keepalive = false): Promise<boolean> {
   const n = state.note
-  if (!n) return
-  if (editorApi) n.content = editorApi.getValue()
-  const content = n.content
+  if (!n) return true
+  // 注意：不要在这里把编辑器值写回 n.content —— 一旦请求失败，hasPendingEdit() 会变成 false，
+  // 后面的自动保存 / 离开页面都会跳过。用局部变量取当前值，成功后再更新基线。
+  const content = editorApi ? editorApi.getValue() : n.content
+  const snapshot: CommitSnapshot = { content, title: n.title || '', tags: [...(n.tags || [])], startedAt: 0 }
   const empty = !content.trim()
 
   if (n.draft) {
@@ -429,38 +677,80 @@ async function doCommit(keepalive = false) {
       state.dirty = false
       state.saveState = 'empty'
       state.saveText = '空笔记 · 不会保存'
-      return
+      return true
     }
     state.saveState = 'saving'
+    const targetDir = n.dir || state.prefs.dir || 'inbox'
     try {
-      const targetDir = n.dir || state.prefs.dir || 'inbox'
-      const created = await api.createNote(targetDir, content, n.tags || [], (n.title || '').trim(), keepalive)
-      state.note = { ...created, draft: false, content, title: created.title || '' }
+      snapshot.startedAt = Date.now()
+      const created = await api.createNote(targetDir, content, snapshot.tags, snapshot.title.trim(), keepalive)
+      const isCurrent = state.note === n
+      // 请求在途期间用户可能又改了正文 / 标题 / 标签：保留当前值并标脏，别把它们冲掉
+      const curContent = isCurrent && editorApi ? editorApi.getValue() : content
+      const curTitle = isCurrent ? n.title || '' : snapshot.title
+      const curTags = isCurrent ? [...(n.tags || [])] : snapshot.tags
+      const changed =
+        curContent !== snapshot.content || curTitle !== snapshot.title || !sameTags(curTags, snapshot.tags)
+      // 草稿已经落盘：残留的草稿日志一律作废（可能是更早一次失败留下的旧内容）
+      clearPendingForDraft()
+      if (!isCurrent) {
+        // 草稿在保存期间已被丢弃 / 切走（例如删草稿）：服务端已建好，只刷新列表
+        await Promise.all([refreshTree().catch(() => {}), refreshTags().catch(() => {})])
+        return true
+      }
+      state.note = changed
+        ? { ...created, draft: false, content: curContent, title: curTitle, tags: curTags }
+        : { ...created, draft: false, content: snapshot.content, title: created.title || '' }
       state.selected = created.id
       state.prefs.selected = created.id
       state.prefs.dir = created.dir || targetDir
-      setSaved(new Date(created.updated))
+      if (changed) {
+        state.dirty = true
+        state.saveState = 'dirty'
+        state.saveText = '未保存 ' + hhmm(new Date())
+      } else {
+        setSaved(new Date(created.updated))
+      }
       persistPrefs()
-      await Promise.all([refreshTree(), refreshTags()])
+      await Promise.all([refreshTree().catch(() => {}), refreshTags().catch(() => {})])
+      return true
     } catch (e: any) {
-      state.saveState = 'dirty'
-      toast('保存失败：' + (e?.message || e))
+      failCommit(n, snapshot, e)
+      return false
     }
-    return
   }
 
   state.saveState = 'saving'
   try {
-    const updated = await api.updateNote(n.id, content, n.tags || [], n.title || '', keepalive)
+    snapshot.startedAt = Date.now()
+    const updated = await api.updateNote(n.id, snapshot.content, snapshot.tags, snapshot.title, keepalive)
+    const isCurrent = state.note === n
+    // 保存期间又输入了？那这份快照已经不是最新内容：只更新时间戳，保留当前值并保持 dirty
+    const curContent = isCurrent && editorApi ? editorApi.getValue() : snapshot.content
+    const curTitle = isCurrent ? n.title || '' : snapshot.title
+    const curTags = isCurrent ? [...(n.tags || [])] : snapshot.tags
+    const changed =
+      curContent !== snapshot.content || curTitle !== snapshot.title || !sameTags(curTags, snapshot.tags)
     n.updated = updated.updated
     n.created = updated.created
-    n.tags = updated.tags
-    n.title = updated.title || ''
-    setSaved(new Date(updated.updated))
-    await Promise.all([refreshTree(), refreshTags()])
+    if (changed) {
+      if (isCurrent) {
+        state.dirty = true
+        state.saveState = 'dirty'
+        state.saveText = '未保存 ' + hhmm(new Date())
+      }
+    } else {
+      n.content = snapshot.content
+      n.title = updated.title || ''
+      n.tags = updated.tags
+      if (isCurrent) setSaved(new Date(updated.updated))
+    }
+    clearPendingIf(n.id, snapshot.content, snapshot.title, snapshot.tags)
+    await Promise.all([refreshTree().catch(() => {}), refreshTags().catch(() => {})])
+    return true
   } catch (e: any) {
-    state.saveState = 'dirty'
-    toast('保存失败：' + (e?.message || e))
+    failCommit(n, snapshot, e)
+    return false
   }
 }
 
@@ -469,14 +759,37 @@ export async function saveNow() {
   if (!n) return
   const current = editorApi ? editorApi.getValue() : n.content
   const wasEmptyDraft = !!n.draft && !current.trim()
-  await commit()
+  const ok = await commit()
+  // 保存失败时不要报「已保存」——否则会顶掉 doCommit 的失败提示，用户误以为已落盘
+  if (!ok) return
   toast(wasEmptyDraft ? '空笔记不会保存' : '已保存 ' + hhmm(new Date()))
 }
 
-/** 离开页面 / 切后台时尽快落盘（keepalive 让浏览器别把请求掐掉） */
+/** 离开页面 / 切后台时尽快落盘（keepalive 让浏览器别把请求掐掉；大的正文在 api 层会退回普通请求） */
 export function flushOnLeave(keepalive: boolean) {
-  if (!state.note) return
-  if (state.dirty || hasPendingEdit()) void commit(keepalive)
+  const n = state.note
+  if (!n) return
+  if (!state.dirty && !hasPendingEdit()) return
+  const content = editorApi ? editorApi.getValue() : n.content
+  // 先把待存内容同步写进 localStorage：页面马上就没了，这是最后一道保险。
+  // 日志每次都可以写（同步、幂等），不受下面的去重窗口限制。
+  if (!(n.draft && !content.trim())) {
+    writePending({
+      id: n.draft ? '' : n.id,
+      draft: !!n.draft,
+      dir: n.dir || state.prefs.dir || 'inbox',
+      content,
+      title: n.title || '',
+      tags: [...(n.tags || [])],
+      savedAt: Date.now(),
+    })
+  }
+  // 同一次离开会连着触发 beforeunload + pagehide（+ visibilitychange），只发一次请求：
+  // 草稿是 POST，重复发就会在服务端多建一篇笔记。
+  const now = Date.now()
+  if (now - lastLeaveFlushAt < LEAVE_FLUSH_WINDOW_MS) return
+  lastLeaveFlushAt = now
+  void commit(keepalive)
 }
 
 /** 打印当前笔记：把当前编辑器内容渲染成只读版式交给打印 */
@@ -582,7 +895,11 @@ export async function exportNotePdf(): Promise<string | null> {
 export async function toggleSource() {
   if (!state.note) return
   if (!state.sourceMode) {
-    await commit()
+    const ok = await commit()
+    // 没落盘就进源码模式：源码视图拿到的是旧基线，退出时会把新输入覆盖掉
+    if (!ok) return
+    // 保存期间可能又有输入：把编辑器当前值同步成基线，源码视图与 IR 才看的是同一份内容
+    if (editorApi) state.note.content = editorApi.getValue()
     state.sourceMode = true
   } else {
     state.sourceMode = false
@@ -591,7 +908,10 @@ export async function toggleSource() {
 }
 
 export async function newDraft(dir?: string, initial?: string) {
-  if (state.dirty || hasPendingEdit()) await commit()
+  if (state.dirty || hasPendingEdit()) {
+    const ok = await commit()
+    if (!ok) return
+  }
   const target = dir || state.prefs.dir || 'inbox'
   const now = new Date().toISOString()
   const text = initial || ''
@@ -628,6 +948,10 @@ export async function deleteCurrent() {
     state.prefs.selected = null
     state.dirty = false
     state.sourceMode = false
+    // 用户明确丢掉了这份草稿：别让下次启动的兜底日志把它"救"回来。
+    // 只清草稿类日志，避免误清掉另一篇笔记的兜底日志。
+    const pendingNow = readPending()
+    if (pendingNow?.draft) clearPending()
     persistPrefs()
     return
   }
@@ -678,8 +1002,13 @@ export function neighborNoteAfterDelete(id: string, dir: string): string | null 
 export async function deleteNoteById(id: string) {
   const cur = state.note
   const isCurrent = !!cur && !cur.draft && cur.id === id
+  // 删的是当前笔记：先把未保存的编辑落盘，否则回收站里只有上次保存的旧版本（撤销也找不回）
+  if (isCurrent && (state.dirty || hasPendingEdit())) {
+    const ok = await commit()
+    if (!ok) return
+  }
   // 删除当前打开的笔记前先记下邻居：删除完成后自动打开它，避免编辑区空着
-  const nextId = isCurrent ? neighborNoteAfterDelete(id, cur?.dir || state.prefs.dir || 'inbox') : null
+  const nextId = isCurrent ? neighborNoteAfterDelete(id, state.note?.dir || state.prefs.dir || 'inbox') : null
   try {
     await api.deleteNote(id)
     if (isCurrent) {
@@ -688,10 +1017,11 @@ export async function deleteNoteById(id: string) {
       state.prefs.selected = null
       state.sourceMode = false
       state.dirty = false
-      setSaved(new Date())
+      state.saveState = 'saved'
+      state.saveText = '已保存'
       persistPrefs()
     }
-    await Promise.all([refreshTree(), refreshTags(), refreshTrash()])
+    await Promise.all([refreshTree().catch(() => {}), refreshTags().catch(() => {}), refreshTrash().catch(() => {})])
     if (isCurrent && nextId) {
       try {
         await openNote(nextId, true)
@@ -778,7 +1108,10 @@ export function copyTitleContent(content: string): string {
 /** 复制笔记：在当前目录创建一篇标题带“ - 复制”后缀的同内容笔记 */
 export async function duplicateNote(id: string, fallbackDir = 'inbox') {
   try {
-    if (state.note && state.note.id === id && (state.dirty || hasPendingEdit())) await commit()
+    if (state.note && state.note.id === id && (state.dirty || hasPendingEdit())) {
+      const ok = await commit()
+      if (!ok) return
+    }
     const src = await api.getNote(id)
     const dir = src.dir || fallbackDir || 'inbox'
     const content = copyTitleContent(src.content)
@@ -795,7 +1128,10 @@ export async function duplicateNote(id: string, fallbackDir = 'inbox') {
 /* ---------------- trash ---------------- */
 
 export async function showTrash() {
-  if (state.dirty || hasPendingEdit()) await commit()
+  if (state.dirty || hasPendingEdit()) {
+    const ok = await commit()
+    if (!ok) return
+  }
   state.note = null
   state.view = 'trash'
   state.selected = null
@@ -883,9 +1219,10 @@ export async function moveCurrentTo(dir: string) {
     return
   }
   try {
-    if (editorApi) n.content = editorApi.getValue()
+    // 不要提前把编辑器值写回 n.content：那会让 hasPendingEdit() 变 false，防抖窗口内的输入就被跳过
     if (state.dirty || hasPendingEdit()) {
-      await commit()
+      const ok = await commit()
+      if (!ok) return
     }
     const moved = await api.moveNote(n.id, dir, 0)
     state.note = { ...moved, draft: false }
@@ -894,7 +1231,7 @@ export async function moveCurrentTo(dir: string) {
     state.prefs.dir = moved.dir || dir
     expandPath(moved.dir || dir)
     persistPrefs()
-    await refreshTree()
+    await refreshTree().catch(() => {})
     toast('已移到 ' + (moved.dir || dir))
   } catch (e: any) {
     toast('移动失败：' + (e?.message || e))
@@ -917,7 +1254,10 @@ function mapDirPrefix(p: string, from: string, to: string): string {
 /** 拖动笔记到目标目录的指定位置（index 为移除自身后的下标，由调用方算好） */
 export async function moveNoteTo(id: string, dir: string, index: number) {
   try {
-    if (state.dirty || hasPendingEdit()) await commit()
+    if (state.dirty || hasPendingEdit()) {
+      const ok = await commit()
+      if (!ok) return
+    }
     const moved = await api.moveNote(id, dir, index)
     if (state.note && state.note.id === id) {
       state.note.dir = moved.dir
@@ -936,7 +1276,10 @@ export async function moveNoteTo(id: string, dir: string, index: number) {
 export async function moveDirTo(path: string, parent: string, index: number) {
   try {
     // 目录拖动前先把当前编辑内容落盘，避免之后刷新树时状态错位
-    if (state.dirty || hasPendingEdit()) await commit()
+    if (state.dirty || hasPendingEdit()) {
+      const ok = await commit()
+      if (!ok) return
+    }
     const res = await api.moveDir(path, parent, index)
     const np = res.path || path
     if (np !== path) {
@@ -965,7 +1308,10 @@ export async function renameDir(path: string, toRaw: string): Promise<string | n
   const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : ''
   const nextPath = parent ? parent + '/' + to : to
   try {
-    if (state.dirty || hasPendingEdit()) await commit()
+    if (state.dirty || hasPendingEdit()) {
+      const ok = await commit()
+      if (!ok) return null
+    }
     const res = await api.renameDir(path, nextPath)
     const np = res.path || nextPath
     if (np !== path) {
@@ -1007,7 +1353,10 @@ export async function requestDeleteDir(path: string) {
   }
   askConfirm(`确定删除空目录「${node.name}」？此目录为空，删除后不可恢复。`, '删除目录', async () => {
     try {
-      if (state.dirty || hasPendingEdit()) await commit()
+      if (state.dirty || hasPendingEdit()) {
+        const ok = await commit()
+        if (!ok) return
+      }
       await api.deleteDir(path)
       const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : ''
       if (state.prefs.dir === path || state.prefs.dir.startsWith(path + '/')) {
@@ -1040,6 +1389,7 @@ export function addTag(tag: string) {
   const v = tag.trim().replace(/^#/, '')
   if (!v) return
   if (!n.tags.includes(v)) n.tags = [...n.tags, v]
+  markLocalEdit()
   state.dirty = true
   state.saveState = 'dirty'
   state.saveText = '未保存 ' + hhmm(new Date())
@@ -1049,6 +1399,7 @@ export function removeTag(tag: string) {
   const n = state.note
   if (!n) return
   n.tags = n.tags.filter((t) => t !== tag)
+  markLocalEdit()
   state.dirty = true
   state.saveState = 'dirty'
   state.saveText = '未保存 ' + hhmm(new Date())
