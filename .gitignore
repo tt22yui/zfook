@@ -19,3 +19,4 @@ zfook
 *.log
 .DS_Store
 Thumbs.db
+*.miora
