@@ -186,13 +186,25 @@ async function toolbarCase(page, noteId, name, { from, to, action, again, type, 
     await page.waitForTimeout(200);
     await page.click(`#tableMenu .tcell[data-r="${tableSize[0]}"][data-c="${tableSize[1]}"]`);
     await page.waitForTimeout(300);
+  } else if (action === 'ul' || action === 'ol' || action === 'task') {
+    // 方案 B：无序 / 有序 / 任务收进「列表」二级菜单
+    await page.click('.tb[data-md="list"]');
+    await page.waitForTimeout(180);
+    await page.click(`#listMenu [data-kind="${action}"]`);
+    await page.waitForTimeout(300);
   } else if (action) {
     await page.click(`.tb[data-md="${action}"]`);
     await page.waitForTimeout(300);
   }
   const selAction = await page.evaluate(() => getSelection().toString());
   if (again) {
-    await page.click(`.tb[data-md="${action}"]`);
+    if (action === 'ul' || action === 'ol' || action === 'task') {
+      await page.click('.tb[data-md="list"]');
+      await page.waitForTimeout(180);
+      await page.click(`#listMenu [data-kind="${action}"]`);
+    } else {
+      await page.click(`.tb[data-md="${action}"]`);
+    }
     await page.waitForTimeout(300);
   }
   if (type) {
@@ -317,8 +329,11 @@ async function main() {
   await toolbarCase(page, noteId, '标题：二级菜单选 H2', { from: 2, to: 2, action: 'head', headLevel: 2, expect: '## 第一段文字\n\n第二段文字\n' });
   await toolbarCase(page, noteId, '标题：二级菜单选 H5', { from: 2, to: 2, action: 'head', headLevel: 5, expect: '##### 第一段文字\n\n第二段文字\n' });
   await toolbarCase(page, noteId, '引用', { from: 0, to: 0, action: 'quote', expect: '> 第一段文字\n\n第二段文字\n' });
-  await toolbarCase(page, noteId, '无序列表', { from: 0, to: 0, action: 'ul', expect: '- 第一段文字\n\n第二段文字\n' });
-  await toolbarCase(page, noteId, '有序列表', { from: 0, to: 0, action: 'ol', expect: '1. 第一段文字\n\n第二段文字\n' });
+  await toolbarCase(page, noteId, '无序列表（列表菜单）', { from: 0, to: 0, action: 'ul', expect: '- 第一段文字\n\n第二段文字\n' });
+  await toolbarCase(page, noteId, '有序列表（列表菜单）', { from: 0, to: 0, action: 'ol', expect: '1. 第一段文字\n\n第二段文字\n' });
+  // Lute 重新序列化任务项时会在 [ ] 后保留两个空格，落盘内容以 Lute 输出为准
+  await toolbarCase(page, noteId, '任务列表（列表菜单）', { from: 0, to: 0, action: 'task', expect: '- [ ]  第一段文字\n\n第二段文字\n' });
+  await toolbarCase(page, noteId, '任务列表：再点一次取消', { from: 0, to: 0, action: 'task', again: true, expect: '第一段文字\n\n第二段文字\n' });
   await toolbarCase(page, noteId, '行内代码：无选中→整行代码', {
     from: 2,
     to: 2,
@@ -831,7 +846,7 @@ async function main() {
   });
   check(
     '空笔记源码态：文本为空且保留占位文案',
-    srcEmpty.visible && srcEmpty.value === '' && srcEmpty.placeholder === '第一行是标题，往下写正文。',
+    srcEmpty.visible && srcEmpty.value === '' && srcEmpty.placeholder === '开始写正文…',
     srcEmpty
   );
   await page.keyboard.press('Control+e');
@@ -1612,6 +1627,89 @@ async function main() {
   );
   await page.click('#trashBack');
   await page.waitForTimeout(300);
+
+  console.log('\n[13b] 标题栏（方案 C 元信息行内标题）+ 网页标题 + 任务列表渲染 + 目录右键重命名/删除');
+  await resetAndOpen(page, noteId, BASE_MD);
+  const titleState = await page.evaluate(() => ({
+    hasInput: !!document.querySelector('.meta-row #noteTitle'),
+    value: document.querySelector('#noteTitle')?.value || '',
+    placeholder: document.querySelector('#noteTitle')?.placeholder || '',
+    docTitle: document.title,
+  }));
+  check(
+    '标题栏：元信息行内输入框，旧笔记按正文首行派生标题，网页标题显示「标题 · 泽波笔记」',
+    titleState.hasInput && titleState.value === '第一段文字' && titleState.docTitle === '第一段文字 · 泽波笔记',
+    titleState
+  );
+  await page.fill('#noteTitle', '自定义标题');
+  const liveDocTitle = await page.title();
+  check('标题栏：输入即时更新网页标题', liveDocTitle === '自定义标题 · 泽波笔记', liveDocTitle);
+  await page.locator('#noteTitle').press('Enter');
+  await page.waitForTimeout(900);
+  const savedTitle = await page.evaluate(async (id) => (await (await fetch('/api/notes/' + id)).json()).title, noteId);
+  check('标题栏：失焦保存写回独立标题', savedTitle === '自定义标题', savedTitle);
+
+  // 任务列表：列表二级菜单选任务列表 → 编辑器渲染 checkbox，落盘为 - [ ]
+  await resetAndOpen(page, noteId, BASE_MD);
+  await selectOffsets(page, 0, 0);
+  await page.click('.tb[data-md="list"]');
+  await page.waitForTimeout(180);
+  const listMenuInfo = await page.evaluate(() => ({
+    open: !!document.querySelector('#listMenu'),
+    kinds: [...document.querySelectorAll('#listMenu [data-kind]')].map((e) => e.dataset.kind),
+  }));
+  check('列表按钮：二级菜单含无序 / 有序 / 任务三项', listMenuInfo.open && listMenuInfo.kinds.join(',') === 'ul,ol,task', listMenuInfo);
+  await page.click('#listMenu [data-kind="task"]');
+  await page.waitForTimeout(350);
+  const taskRendered = await page.evaluate(() => !!document.querySelector('#edVditor li.vditor-task input[type="checkbox"]'));
+  const taskSaved = await saveAndGet(page, noteId);
+  check('任务列表：编辑器渲染 checkbox 且 Markdown 落盘为 - [ ]', taskRendered && taskSaved === '- [ ]  第一段文字\n\n第二段文字\n', { taskRendered, taskSaved });
+
+  // 目录右键菜单：重命名（就地输入）/ 根目录置灰 / 空目录删除二次确认
+  const e2eDir = 'inbox/e2e重命名目录';
+  await page.evaluate(async (p) => {
+    await fetch('/api/dirs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: p }) });
+  }, e2eDir);
+  await resetAndOpen(page, noteId, BASE_MD);
+  const dirRowSel = `.tree-dir[data-dir="${e2eDir}"]`;
+  await page.click(dirRowSel, { button: 'right' });
+  await page.waitForTimeout(200);
+  const dirMenu = await page.evaluate(() => ({
+    kind: document.querySelector('#noteCtx')?.dataset.kind,
+    acts: [...document.querySelectorAll('#noteCtx .ctx-item')].map((b) => b.dataset.act),
+  }));
+  check('目录右键菜单：新建子目录 / 重命名 / 删除', dirMenu.kind === 'dir' && dirMenu.acts.join(',') === 'new-subdir,rename,delete', dirMenu);
+  await page.click('#noteCtx [data-act="rename"]');
+  await page.waitForTimeout(200);
+  const renameBox = await page.evaluate(() => {
+    const i = document.querySelector('[data-rename]');
+    return i ? { value: i.value, focused: document.activeElement === i } : null;
+  });
+  check('目录重命名：就地输入预填原名并自动聚焦', !!renameBox && renameBox.value === 'e2e重命名目录' && renameBox.focused, renameBox);
+  await page.fill('[data-rename]', 'e2e改名目录');
+  await page.locator('[data-rename]').press('Enter');
+  await page.waitForTimeout(900);
+  check(
+    '目录重命名：目录树路径同步更新',
+    (await page.locator('.tree-dir[data-dir="inbox/e2e改名目录"]').count()) === 1 && (await page.locator(dirRowSel).count()) === 0
+  );
+  await page.click('.tree-dir[data-dir="inbox"]', { button: 'right' });
+  await page.waitForTimeout(200);
+  const rootMenu = await page.evaluate(() =>
+    [...document.querySelectorAll('#noteCtx .ctx-item')].map((b) => [b.dataset.act, !!b.disabled])
+  );
+  check('根目录右键：重命名 / 删除置灰不可用', JSON.stringify(rootMenu) === JSON.stringify([['new-subdir', false], ['rename', true], ['delete', true]]), rootMenu);
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(150);
+  await page.click('.tree-dir[data-dir="inbox/e2e改名目录"]', { button: 'right' });
+  await page.waitForTimeout(150);
+  await page.click('#noteCtx [data-act="delete"]');
+  await page.waitForTimeout(250);
+  const confirmTxt = await page.evaluate(() => document.querySelector('#confirmText')?.textContent || '');
+  check('删除空目录：二次确认文案含目录名', confirmTxt.includes('e2e改名目录'), confirmTxt);
+  await page.click('#confirmYes');
+  await page.waitForTimeout(900);
+  check('删除空目录：确认后目录从树中移除', (await page.locator('.tree-dir[data-dir="inbox/e2e改名目录"]').count()) === 0);
 
   console.log('\n[14] 选区失焦清除');
   await resetAndOpen(page, noteId, '第一段文字\n\n第二段文字\n');
