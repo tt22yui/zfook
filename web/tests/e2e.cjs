@@ -15,7 +15,10 @@
  * 左侧目录 UI（搜索框 placeholder、收起/展开全部图标按钮、目录行 + 新建子目录、空目录无占位文字仍可拖入）、
  * 目录新建/移动、目录树拖拽排序（笔记重排、跨目录、目录跨父移动）、
  * 命令面板搜索、离开页面时落盘、导出菜单（Markdown / 后台生成 PDF 直接下载，不走 window.print）、
- * 选区失焦清除（点编辑器外部 / window blur / visibilitychange，工具栏与图片插入不回归）。
+ * 选区失焦清除（点编辑器外部 / window blur / visibilitychange，工具栏与图片插入不回归）、
+ * 保存按钮 A 方案（无框状态点，四态同宽、不跳工具条）、
+ * 手机端 B 方案同版锁定（无工具条 / 无源码按钮、进入即锁定、点一行解锁定位光标、
+ * 点「完成」或焦点离开重新锁定、桌面宽度行为不变、缩窄时自动退出源码模式）。
  */
 const fs = require('fs');
 const { chromium } = require('playwright-core');
@@ -542,6 +545,93 @@ async function main() {
     return { tag: b.tagName, state: b.dataset.state, text: document.querySelector('#saveText').textContent, w: b.getBoundingClientRect().width };
   });
   check('保存状态是可点击按钮且初始为「已保存」', saveBtn0.tag === 'BUTTON' && saveBtn0.state === 'saved' && saveBtn0.text === '已保存', saveBtn0);
+
+  // 方案 A（无框状态点）：6px 圆点 + 文案，无勾图标、无实心金块，四态同宽
+  const sbLook = await page.evaluate(async () => {
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const b = document.querySelector('#saveState');
+    const dot = b.querySelector('.dot');
+    const spin = b.querySelector('.spin');
+    const cs = getComputedStyle(b);
+    const dotCs = dot ? getComputedStyle(dot) : null;
+    const keep = b.dataset.state;
+    // 四态宽度（逐态切换并等过渡跑完，量完还原）
+    const widths = {};
+    for (const st of ['saved', 'dirty', 'saving', 'empty']) {
+      b.setAttribute('data-state', st);
+      await sleep(200);
+      widths[st] = Math.round(b.getBoundingClientRect().width * 100) / 100;
+    }
+    // 各态圆点 / spinner 的最终样式（过渡 160ms，切完要等一下再读）
+    b.setAttribute('data-state', 'saved');
+    await sleep(220);
+    const savedDot = getComputedStyle(dot).backgroundColor;
+    b.setAttribute('data-state', 'dirty');
+    await sleep(220);
+    const dirtyDot = getComputedStyle(dot);
+    const dirtyShadow = dirtyDot.boxShadow;
+    const dirtyDotColor = dirtyDot.backgroundColor;
+    const dirtyFontWeight = getComputedStyle(b).fontWeight;
+    b.setAttribute('data-state', 'empty');
+    await sleep(220);
+    const emptyDot = getComputedStyle(dot);
+    const emptyBg = emptyDot.backgroundColor;
+    const emptyBorder = emptyDot.borderTopWidth;
+    b.setAttribute('data-state', 'saving');
+    await sleep(220);
+    const savingSpin = getComputedStyle(spin).display;
+    const savingDot = getComputedStyle(dot).display;
+    b.setAttribute('data-state', keep);
+    await sleep(200);
+    return {
+      hasDot: !!dot,
+      hasSpin: !!spin,
+      legacyCheck: !!b.querySelector('.ic-saved'),
+      dotSize: dotCs ? dotCs.width + 'x' + dotCs.height : '',
+      dotRadius: dotCs ? dotCs.borderRadius : '',
+      btnBg: cs.backgroundColor,
+      btnBorderColor: cs.borderTopColor,
+      btnHeight: Math.round(b.getBoundingClientRect().height),
+      savedDot,
+      dirtyShadow,
+      dirtyDotColor,
+      dirtyFontWeight,
+      emptyBg,
+      emptyBorder,
+      savingSpin,
+      savingDot,
+      widths,
+    };
+  });
+  check(
+    '保存按钮（A 方案）：无框无勾，只有 6px 圆点 + 文案',
+    sbLook.hasDot &&
+      sbLook.hasSpin &&
+      !sbLook.legacyCheck &&
+      sbLook.dotSize === '6pxx6px' &&
+      sbLook.dotRadius === '50%' &&
+      sbLook.btnBg === 'rgba(0, 0, 0, 0)' &&
+      sbLook.btnBorderColor === 'rgba(0, 0, 0, 0)' &&
+      sbLook.btnHeight >= 24,
+    sbLook
+  );
+  check(
+    '保存按钮（A 方案）：脏态金点带光圈且不加粗、空态空心圈、保存中显示 spinner',
+    sbLook.dirtyShadow.includes('rgb') &&
+      !sbLook.dirtyShadow.startsWith('rgba(0, 0, 0, 0)') &&
+      sbLook.dirtyDotColor !== sbLook.savedDot &&
+      sbLook.dirtyFontWeight === '400' &&
+      sbLook.emptyBg === 'rgba(0, 0, 0, 0)' &&
+      parseFloat(sbLook.emptyBorder) > 0 &&
+      sbLook.savingSpin !== 'none' &&
+      sbLook.savingDot === 'none',
+    sbLook
+  );
+  check(
+    '保存按钮（A 方案）：四态宽度一致，切换不跳动',
+    new Set(Object.values(sbLook.widths)).size === 1,
+    sbLook.widths
+  );
   await page.evaluate(() => getSelection().removeAllRanges());
   await page.locator('#edVditor .vditor-ir pre.vditor-reset').click();
   await page.keyboard.press('Control+End');
@@ -553,7 +643,7 @@ async function main() {
     left: document.querySelector('#mdTools').getBoundingClientRect().left,
     w: document.querySelector('#saveState').getBoundingClientRect().width,
   }));
-  check('输入后按钮变金色「保存」', dirty.state === 'dirty' && dirty.text === '保存', dirty);
+  check('输入后按钮变脏态「保存」', dirty.state === 'dirty' && dirty.text === '保存', dirty);
   // 手动点击保存按钮（手机端没有 Ctrl+S，全靠它）
   await page.click('#saveState');
   await page.waitForTimeout(1800);
@@ -564,7 +654,7 @@ async function main() {
     w: document.querySelector('#saveState').getBoundingClientRect().width,
     content: (await (await fetch('/api/notes/' + id)).json()).content,
   }), noteId);
-  check('点保存按钮后落盘并回到描边「已保存」', saved.state === 'saved' && saved.text === '已保存' && saved.content.trimEnd().endsWith('X'), saved);
+  check('点保存按钮后落盘并回到「已保存」', saved.state === 'saved' && saved.text === '已保存' && saved.content.trimEnd().endsWith('X'), saved);
   check('保存按钮宽度固定，工具条不随状态跳动', saveBtn0.w === dirty.w && dirty.w === saved.w && dirty.left === toolsLeft0 && saved.left === toolsLeft0, {
     saveBtn0: saveBtn0.w,
     dirty: dirty.w,
@@ -1642,6 +1732,153 @@ async function main() {
       return !!el && el.innerText.includes('第一段文字') && el.innerText.includes('第二段文字');
     })
   );
+
+  console.log('\n[15] 手机端：B 方案同版锁定 + 隐藏工具栏与源码按钮');
+  // 手机断点：与 styles.css 的 @media (max-width: 880px) 一致
+  await page.setViewportSize({ width: 390, height: 780 });
+  await resetAndOpen(page, noteId, BASE_MD);
+
+  const mob = () =>
+    page.evaluate(() => {
+      const pre = document.querySelector('#edVditor .vditor-ir pre.vditor-reset');
+      const active = document.activeElement;
+      const sel = getSelection();
+      const done = document.querySelector('#mobileDoneBtn');
+      return {
+        pre: !!pre,
+        ce: pre ? pre.getAttribute('contenteditable') : 'NO_PRE',
+        locked: pre ? pre.classList.contains('is-locked') : false,
+        tools: !!document.querySelector('#mdTools'),
+        sourceBtn: !!document.querySelector('#sourceBtn'),
+        // 注意：「完成」按钮是 position:fixed，offsetParent 恒为 null，这里按几何可见性判断
+        doneBtn: !!done && done.getBoundingClientRect().width > 0 && getComputedStyle(done).display !== 'none',
+        activeInEditor: !!active && !!active.closest && !!active.closest('#edVditor'),
+        activeTag: active ? active.tagName : '',
+        selText: sel ? sel.toString() : '',
+        selRanges: sel ? sel.rangeCount : -1,
+        text: pre ? pre.innerText : '',
+      };
+    });
+
+  /** 点正文里含 needle 的那一段（返回点击坐标；点不到返回 null） */
+  const tapBlock = async (needle) => {
+    const pos = await page.evaluate((needle) => {
+      const pre = document.querySelector('#edVditor .vditor-ir pre.vditor-reset');
+      if (!pre) return null;
+      const block = [...pre.children].find((c) => (c.textContent || '').includes(needle));
+      if (!block) return null;
+      const r = block.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return null;
+      return { x: Math.round(r.left + Math.min(24, r.width / 2)), y: Math.round(r.top + r.height / 2) };
+    }, needle);
+    if (!pos) return null;
+    await page.mouse.click(pos.x, pos.y);
+    await page.waitForTimeout(350);
+    return pos;
+  };
+
+  const m0 = await mob();
+  check('手机端：不展示 Markdown 工具条（#mdTools 不存在）', m0.pre && m0.tools === false, m0);
+  check('手机端：不展示源码模式按钮（#sourceBtn 不存在）', m0.sourceBtn === false, m0);
+  check(
+    '进入笔记默认锁定：contenteditable=false、无光标、未聚焦、无「完成」按钮',
+    m0.ce === 'false' && m0.locked && !m0.activeInEditor && m0.doneBtn === false && m0.selText === '',
+    m0
+  );
+
+  // 锁定态：直接敲键盘不会改动内容
+  await page.keyboard.type('X');
+  await page.waitForTimeout(200);
+  const m0b = await mob();
+  check('锁定时键盘输入不落进正文', m0b.text === m0.text && !m0b.text.includes('X'), m0b.text);
+
+  // 点正文一行 → 解锁 + 光标定位到点击处（且不留文本选区）
+  const t1 = await tapBlock('第二段文字');
+  const m1 = await mob();
+  check(
+    '点正文一行：解除锁定、光标进入编辑区、出现「完成」按钮',
+    !!t1 && m1.ce === 'true' && !m1.locked && m1.activeInEditor && m1.doneBtn,
+    { t1, m1 }
+  );
+  check('点正文一行：只留下折叠光标，没有文本选区', m1.selText === '' && m1.selRanges <= 1, m1);
+
+  // 解锁后输入：文字落在点击的那一段（不是第一段、也不是文末之外）
+  await page.keyboard.type('MOB');
+  await page.waitForTimeout(400);
+  const m2 = await mob();
+  const mobLines = m2.text
+    .split('\n')
+    .map((t) => t.trim())
+    .filter(Boolean);
+  check(
+    '解锁后可直接输入，且落在点击的段落里',
+    mobLines[0] === '第一段文字' && mobLines[1] && mobLines[1].includes('MOB'),
+    { lines: mobLines }
+  );
+
+  // 点「完成」：收键盘 + 重新锁定，内容照常落盘
+  await page.click('#mobileDoneBtn');
+  await page.waitForTimeout(400);
+  const m3 = await mob();
+  check(
+    '点「完成」：重新锁定、按钮消失、焦点离开编辑区',
+    m3.ce === 'false' && m3.locked && !m3.doneBtn && !m3.activeInEditor && m3.selText === '',
+    m3
+  );
+  await page.keyboard.press('Control+s');
+  const mobSaved = await waitSaved(page, noteId, (c) => c.includes('MOB'));
+  check('手机端编辑后落盘（内容写回笔记）', /第一段文字\n\n[^\n]*MOB/.test(mobSaved) || mobSaved.includes('MOB'), mobSaved);
+
+  // 再次解锁后点编辑器外部：焦点离开即重新锁定
+  const t2 = await tapBlock('第一段文字');
+  const m4 = await mob();
+  await page.click('#metaWords');
+  await page.waitForTimeout(400);
+  const m5 = await mob();
+  check(
+    '焦点离开编辑器（点外部）后重新锁定',
+    !!t2 && m4.ce === 'true' && m5.ce === 'false' && m5.locked && !m5.doneBtn,
+    { m4, m5 }
+  );
+
+  // 新建草稿也默认锁定
+  await page.click('#newBtnTop');
+  await page.waitForTimeout(700);
+  const m6 = await mob();
+  check('手机端新建草稿同样默认锁定（不可输入、无「完成」按钮）', m6.ce === 'false' && m6.locked && !m6.doneBtn && !m6.activeInEditor, m6);
+
+  // 放大回桌面宽度：行为恢复原样（可直接编辑、工具栏与源码按钮都在）
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await resetAndOpen(page, noteId, BASE_MD);
+  const d0 = await mob();
+  check(
+    '回到桌面宽度：工具栏 / 源码按钮恢复，编辑区可直接编辑（不再锁定）',
+    d0.tools && d0.sourceBtn && d0.ce === 'true' && !d0.locked && !d0.doneBtn,
+    d0
+  );
+  await page.locator('#edVditor .vditor-ir pre.vditor-reset').click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.type('Z');
+  await page.waitForTimeout(300);
+  check('桌面端仍可直接输入（B 方案不影响桌面）', (await mob()).text.includes('Z'));
+
+  // 桌面端处于源码态时缩到手机宽度：自动退回 IR，不会把用户困在没有出口的源码界面
+  await page.click('#sourceBtn');
+  await waitSource(page, true);
+  await page.setViewportSize({ width: 390, height: 780 });
+  await page.waitForTimeout(800);
+  const m7 = await mob();
+  const srcHidden = await page.evaluate(() => {
+    const p = document.querySelector('#srcPane');
+    return !p || p.hidden;
+  });
+  check(
+    '缩到手机：自动退出源码模式，回到锁定的 IR 视图',
+    srcHidden && m7.ce === 'false' && m7.locked && !m7.sourceBtn,
+    { srcHidden, m7 }
+  );
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.waitForTimeout(600);
 
   check('全程无控制台错误 / 4xx / 5xx', errors.length === 0, [...new Set(errors)].slice(0, 8));
 
