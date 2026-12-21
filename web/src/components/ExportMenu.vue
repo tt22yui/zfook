@@ -140,14 +140,14 @@ onBeforeUnmount(() => {
         <span class="badge pdf" aria-hidden="true">.pdf</span>
         <span class="exp-txt">
           <b>PDF 文档</b>
-          <span>排版打印 → 选「另存为 PDF」</span>
+          <span>后台生成 PDF 文件</span>
         </span>
         <svg class="i arrow" aria-hidden="true"><use href="#i-chev"></use></svg>
       </button>
 
       <div class="exp-foot">
         <svg class="i" aria-hidden="true"><use href="#i-info"></use></svg>
-        PDF 在系统打印对话框保存；文件名用笔记标题
+        PDF 由后台生成，文件名用笔记标题
       </div>
     </div>
   </Teleport>

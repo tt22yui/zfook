@@ -491,6 +491,22 @@ export function exportTitle(): string {
 }
 
 /**
+ * 触发浏览器下载一个 Blob：隐藏的 <a download> + 稍后释放 object URL。
+ * 下载是异步启动的，URL 不能立刻回收，否则下载可能拿不到数据。
+ */
+function downloadBlob(filename: string, blob: Blob) {
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  a.style.display = 'none'
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+  setTimeout(() => URL.revokeObjectURL(url), 2000)
+}
+
+/**
  * 导出当前笔记为 Markdown 文件：直接下载最新的 Markdown 正文（不含 front matter）。
  * 不改动 dirty / 保存状态，也不会触发保存。
  * @returns 实际下载的文件名；没有打开笔记或下载失败时返回 null
@@ -501,17 +517,7 @@ export async function exportNoteMarkdown(): Promise<string | null> {
   const content = latestContent(n)
   const filename = safeFileName(titleOf(content)) + '.md'
   try {
-    const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = filename
-    a.style.display = 'none'
-    document.body.appendChild(a)
-    a.click()
-    document.body.removeChild(a)
-    // 下载是异步启动的，URL 稍后再释放，避免过早回收让下载拿不到数据
-    setTimeout(() => URL.revokeObjectURL(url), 2000)
+    downloadBlob(filename, new Blob([content], { type: 'text/markdown;charset=utf-8' }))
     toast('已导出 ' + filename)
     return filename
   } catch (e: any) {
@@ -521,26 +527,27 @@ export async function exportNoteMarkdown(): Promise<string | null> {
 }
 
 /**
- * 导出当前笔记为 PDF：复用打印管线（#printDoc）。
- * 打印前把 document.title 临时设为笔记标题，作为浏览器「另存为 PDF」的默认文件名，
- * 打印返回后在 finally 里恢复原标题。
+ * 导出当前笔记为 PDF：由后台把 Markdown 排版成 PDF，前端拿到二进制后直接下载 .pdf 文件。
+ * 与打印按钮（printNote → window.print）互不影响，不会动 document.title / state.printHTML。
+ * @returns 实际下载的文件名；没有打开笔记、空笔记或导出失败时返回 null
  */
-export async function exportNotePdf(): Promise<void> {
+export async function exportNotePdf(): Promise<string | null> {
   const n = state.note
-  if (!n) return
+  if (!n) return null
   const content = latestContent(n)
-  const title = safeFileName(titleOf(content))
-  state.printHTML = renderDoc(content)
-  await nextTick()
-  const prevTitle = document.title
-  document.title = title
-  toast('目标打印机选「另存为 PDF」，文件名默认 ' + title)
-  // 给 toast 一帧时间画出来，再打开打印对话框（window.print 会阻塞主线程）
-  await new Promise((resolve) => setTimeout(resolve, 60))
+  if (!content.trim()) {
+    toast('空笔记无法导出 PDF')
+    return null
+  }
+  const filename = safeFileName(titleOf(content)) + '.pdf'
   try {
-    window.print()
-  } finally {
-    document.title = prevTitle
+    const blob = await api.exportPdf(content)
+    downloadBlob(filename, blob)
+    toast('已导出 ' + filename)
+    return filename
+  } catch (e: any) {
+    toast('导出失败：' + (e?.message || e))
+    return null
   }
 }
 

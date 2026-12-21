@@ -207,19 +207,54 @@ const api: EditorApi = {
   },
 }
 
+/** 当前 window 选区是否落在 IR 编辑区里 */
+function hasEditorSelection(): boolean {
+  const root = mountRef.value
+  if (!root) return false
+  const sel = window.getSelection()
+  if (!sel || sel.rangeCount === 0) return false
+  const range = sel.getRangeAt(0)
+  return root.contains(range.commonAncestorContainer)
+}
+
+/**
+ * 清空落在编辑器里的选区。
+ * Vditor 在失焦后会把文本选区留在 DOM 上，回到编辑器时仍旧整片高亮，
+ * 看起来像还选中着文本（其实光标位置已经变了），所以失焦时先清掉选区。
+ * 源码模式的选区在 textarea 内部，与 window 选区无关，这里不动它。
+ */
+function clearEditorSelection() {
+  if (state.sourceMode) return
+  if (!hasEditorSelection()) return
+  const sel = window.getSelection()
+  if (sel) sel.removeAllRanges()
+}
+
+/** 切到别的应用 / 标签页 / 页面被隐藏：把编辑器里残留的选区一并清掉 */
+function onWindowBlur() {
+  clearEditorSelection()
+}
+
+function onVisibilityChange() {
+  if (document.visibilityState === 'hidden') clearEditorSelection()
+}
+
 function onEditorFocusOut(e: FocusEvent) {
   if (!ready || !state.note || state.sourceMode) return
   const root = mountRef.value
   if (!root) return
   const next = e.relatedTarget as Node | null
   if (next && root.contains(next)) return
-  // 光标离开编辑器即落盘一次（不等切窗口/切后台）
+  // 焦点离开编辑器：先清掉残留选区（回来时不再整片高亮），再落盘一次
+  clearEditorSelection()
   if (state.dirty || hasPendingEdit()) void commit()
 }
 
 onMounted(() => {
   bindEditor(api)
   window.addEventListener('resize', onWinResize)
+  window.addEventListener('blur', onWindowBlur)
+  document.addEventListener('visibilitychange', onVisibilityChange)
   if (!mountRef.value) return
   mountRef.value.addEventListener('focusout', onEditorFocusOut)
   const theme = resolvedTheme()
@@ -356,6 +391,8 @@ watch(
 
 onBeforeUnmount(() => {
   window.removeEventListener('resize', onWinResize)
+  window.removeEventListener('blur', onWindowBlur)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
   mountRef.value?.removeEventListener('focusout', onEditorFocusOut)
   bindEditor(null)
   ready = false

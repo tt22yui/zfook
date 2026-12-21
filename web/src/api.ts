@@ -53,6 +53,37 @@ export const api = {
     if (!data?.url) throw new Error('上传失败')
     return data.url as string
   },
+  /**
+   * 后台生成 PDF：把当前 Markdown 正文交给服务端排版，返回 PDF 二进制。
+   * 空笔记（400 empty_note）与渲染失败（500 pdf_failed）都抛中文错误信息。
+   */
+  async exportPdf(content: string): Promise<Blob> {
+    let res: Response
+    try {
+      res = await fetch('/api/export/pdf', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content }),
+      })
+    } catch {
+      throw new Error('连接不上服务，请确认 zfook 正在运行')
+    }
+    if (!res.ok) {
+      // 错误信息是 JSON（{error:{code,message}}）；不是 JSON 时用状态码兜底。
+      // 兜底文案不带「导出失败」前缀：调用方（state.ts）会统一拼 toast('导出失败：' + msg)，
+      // 否则会出现「导出失败：导出失败（500）」这样的重复前缀。
+      let msg = `服务器内部错误（${res.status}）`
+      try {
+        const data = await res.json()
+        const m = data?.error?.message
+        if (typeof m === 'string' && m) msg = m
+      } catch {
+        /* 保持状态码兜底文案 */
+      }
+      throw new Error(msg)
+    }
+    return res.blob()
+  },
   async health() {
     return req<{ ok: boolean; version: string }>('GET', '/api/health')
   },
