@@ -250,18 +250,20 @@ svg.i{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.6;
   backdrop-filter:saturate(140%) blur(8px);
 }
 .topbar .grow{flex:1}
-/* 可点击的保存状态按钮（方案 2：描边「✓ 已保存」⇄ 实心金色「保存」） */
+/* 可点击的保存状态按钮（方案 A：无框状态点 —— 6px 圆点 + 文案，
+   四态同宽不跳动；脏态只用一个小金点 + 光圈提示，不抢正文注意力） */
 .save-btn{
   display:inline-flex;align-items:center;justify-content:center;gap:5px;
-  height:30px;min-width:90px;padding:0 11px;border-radius:6px;
-  border:1px solid var(--line);background:var(--panel);
-  font-size:12px;color:var(--fg-dim);white-space:nowrap;
-  transition:background var(--dur),color var(--dur),border-color var(--dur),filter var(--dur);
+  height:30px;min-width:86px;padding:0 10px;border-radius:6px;
+  border:1px solid transparent;background:transparent;
+  font-size:12px;color:var(--fg-mute);white-space:nowrap;
+  transition:background var(--dur),color var(--dur),border-color var(--dur),box-shadow var(--dur),opacity var(--dur);
 }
-.save-btn:hover{border-color:var(--fg-mute);color:var(--fg)}
-.save-btn .ic-saved{
-  width:14px;height:14px;flex:0 0 auto;fill:none;stroke:currentColor;
-  stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;color:var(--ok);
+.save-btn:hover{background:var(--panel-2);color:var(--fg)}
+.save-btn .dot{
+  width:6px;height:6px;flex:0 0 auto;border-radius:50%;
+  background:var(--fg-mute);
+  transition:background var(--dur),box-shadow var(--dur),opacity var(--dur);
 }
 .save-btn .spin{
   width:11px;height:11px;flex:0 0 auto;border-radius:50%;
@@ -269,14 +271,20 @@ svg.i{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.6;
   animation:spin .7s linear infinite;display:none;
 }
 @keyframes spin{to{transform:rotate(360deg)}}
-.save-btn[data-state="dirty"]{background:var(--accent);border-color:var(--accent);color:var(--ink-on-accent);font-weight:600}
-.save-btn[data-state="dirty"]:hover{border-color:var(--accent);color:var(--ink-on-accent);filter:brightness(1.06)}
-.save-btn[data-state="dirty"] .ic-saved{display:none}
+/* 已保存：绿点 + 灰字（最安静的一态） */
+.save-btn[data-state="saved"]{color:var(--fg-mute)}
+.save-btn[data-state="saved"] .dot{background:var(--ok);opacity:.9}
+/* 未保存：金点 + 浮起光圈，文字略提亮但不加粗 */
+.save-btn[data-state="dirty"]{color:var(--fg-dim)}
+.save-btn[data-state="dirty"] .dot{background:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+.save-btn[data-state="dirty"]:hover{color:var(--fg);background:var(--panel-2)}
+/* 保存中：转圈代替圆点 */
 .save-btn[data-state="saving"]{color:var(--fg-mute)}
-.save-btn[data-state="saving"] .ic-saved{display:none}
+.save-btn[data-state="saving"] .dot{display:none}
 .save-btn[data-state="saving"] .spin{display:inline-block}
+/* 空笔记：空心小圆圈 */
 .save-btn[data-state="empty"]{color:var(--fg-mute)}
-.save-btn[data-state="empty"] .ic-saved{display:none}
+.save-btn[data-state="empty"] .dot{background:transparent;border:1px solid var(--fg-mute);opacity:.7}
 .actions{display:flex;align-items:center;gap:4px}
 #noteActions{display:flex;align-items:center;gap:4px}
 #noteActions[hidden],#saveState[hidden]{display:none}
@@ -398,6 +406,19 @@ svg.i{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.6;
   display:flex;gap:16px;flex-wrap:wrap;font-size:11px;color:var(--fg-mute);font-family:var(--font-mono);
 }
 .editor-hint kbd{border:1px solid var(--line);border-radius:3px;padding:0 4px;margin-right:4px}
+
+/* 手机端编辑态的「完成」按钮：固定在右下角，不遮正文（编辑器底部本来就留了 120px）。
+   只在 isMobile && 解锁态渲染（见 Editor.vue 的 v-if）。 */
+.mobile-done{
+  position:fixed;right:14px;bottom:calc(14px + env(safe-area-inset-bottom, 0px));z-index:20;
+  display:inline-flex;align-items:center;justify-content:center;
+  height:36px;min-width:76px;padding:0 16px;border-radius:999px;
+  border:1px solid var(--line);background:var(--panel-2);color:var(--fg-dim);
+  font-size:13px;font-family:var(--font-ui);white-space:nowrap;
+  box-shadow:0 8px 24px -14px rgba(0,0,0,.6);
+  transition:color var(--dur),border-color var(--dur),background var(--dur);
+}
+.mobile-done:hover,.mobile-done:focus-visible{color:var(--accent);border-color:var(--accent-line)}
 
 /* 源码模式（可直接编辑的 Markdown 纯文本 + 行号） */
 .src{display:block}
@@ -966,6 +987,8 @@ body.view-trash .back-btn{display:inline-flex}
   #edVditor .vditor-ir pre.vditor-reset,
   #edVditor .vditor-ir pre.vditor-reset:empty::before,
   #edVditor .vditor-reset{font-size:16px;line-height:1.78}
+  /* 手机端锁定态（B 方案只读）：版式与编辑态完全一样，只给一个「可点开编辑」的指针提示 */
+  #edVditor .vditor-ir pre.vditor-reset.is-locked{cursor:pointer}
   #edVditor .vditor-reset h1{font-size:24px}
   #edVditor .vditor-reset h2{font-size:21px}
   #edVditor .vditor-reset h3{font-size:18px}

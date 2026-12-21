@@ -13,6 +13,7 @@ import {
 } from '../state'
 import EditorToolbar from './EditorToolbar.vue'
 import ExportMenu from './ExportMenu.vue'
+import { isMobile } from '../lib/viewport'
 import type { MdAction, TableSize } from './editor/commands'
 
 const hasNote = computed(() => state.view === 'editor' && !!state.note)
@@ -75,7 +76,8 @@ function toggleRail() {
 
     <div class="grow"></div>
 
-    <EditorToolbar :hidden="!hasNote || state.sourceMode" @action="onAction" />
+    <!-- 手机端：不给 Markdown 工具条（要留出顶栏宽度，编辑入口改由「点一行解锁」承担） -->
+    <EditorToolbar v-if="!isMobile" :hidden="!hasNote || state.sourceMode" @action="onAction" />
 
     <div class="grow"></div>
 
@@ -91,7 +93,7 @@ function toggleRail() {
       @mousedown.prevent
       @click="onSave"
     >
-      <svg class="ic-saved" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12.5 4.2 4.2L19 6.8"></path></svg>
+      <span class="dot" aria-hidden="true"></span>
       <span class="spin" aria-hidden="true"></span>
       <span id="saveText">{{ saveLabel }}</span>
     </button>
@@ -106,6 +108,7 @@ function toggleRail() {
           <svg class="i"><use href="#i-print"></use></svg>
         </button>
         <button
+          v-if="!isMobile"
           class="icon-btn"
           :class="{ 'is-on': state.sourceMode }"
           id="sourceBtn"

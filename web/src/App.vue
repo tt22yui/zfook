@@ -10,6 +10,7 @@ import {
   toast,
   toggleSource,
 } from './state'
+import { useViewportWatch } from './lib/viewport'
 import Rail from './components/Rail.vue'
 import Topbar from './components/Topbar.vue'
 import Editor from './components/Editor.vue'
@@ -23,6 +24,9 @@ import ToastBar from './components/ToastBar.vue'
 import ContextMenu from './components/ContextMenu.vue'
 
 const showEmpty = computed(() => state.ready && state.view === 'editor' && !state.note)
+
+// 手机 / 窄屏断点：全应用只在这里挂一个监听器，isMobile 变了 Topbar 与 Editor 会各自响应
+useViewportWatch()
 
 watchEffect(() => {
   document.body.classList.toggle('view-trash', state.view === 'trash')

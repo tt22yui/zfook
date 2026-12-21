@@ -10,11 +10,13 @@ import {
   resolvedTheme,
   state,
   toast,
+  toggleSource,
   addTag,
   type EditorApi,
 } from '../state'
 import type { Note } from '../types'
 import { api as http } from '../api'
+import { isMobile } from '../lib/viewport'
 import { fullTime, words } from '../lib/utils'
 import { insertImage, runAction, type MdAction, type TableSize } from './editor/commands'
 
@@ -27,6 +29,14 @@ const srcRef = ref<HTMLTextAreaElement | null>(null)
 let vd: Vditor | null = null
 let ready = false
 let savedImgRange: Range | null = null
+
+/**
+ * 手机端 B 方案「同版锁定」：进入笔记时编辑区处于锁定态（版式不变，
+ * 但 contenteditable=false —— 不能输入、没有光标、不弹键盘）。
+ * 点编辑区任意一处才解锁并把光标定位到点击位置；点「完成」或焦点离开编辑器后重新锁定。
+ * 桌面端（>880px）永远是 false，行为不变。
+ */
+const locked = ref(false)
 
 const showEditor = computed(() => state.view === 'editor' && !!state.note)
 const currentDir = computed(() => {
@@ -153,6 +163,11 @@ function loadNote() {
   if (!vd || !ready) return
   const md = state.note?.content || ''
   vd.setValue(md, true)
+  // 手机端：打开 / 新建 / 切换笔记后一律回到锁定态（setValue 重写了 DOM，属性要补回去）
+  if (isMobile.value) {
+    locked.value = true
+    nextTick(applyLock)
+  }
   // Lute 回写会做规范化（折叠空行、补末尾换行等）：把规范化后的文本当作当前基线，
   // 避免「刚打开就被判定为有未保存改动」。真正保存时写的是 getValue()。
   if (state.note) {
@@ -190,6 +205,8 @@ const api: EditorApi = {
       srcRef.value?.focus()
       return
     }
+    // 手机端锁定状态不自动聚焦：否则一进笔记就弹键盘
+    if (isMobile.value && locked.value) return
     if (vd && ready) vd.focus()
   },
   runAction(kind: string, arg?: TableSize) {
@@ -239,6 +256,116 @@ function onVisibilityChange() {
   if (document.visibilityState === 'hidden') clearEditorSelection()
 }
 
+/* ---------------- 手机端「同版锁定」（B 方案） ---------------- */
+
+/** IR 的 contenteditable 根节点（Vditor 把 pre.vditor-reset 当作可编辑区）。 */
+function irRootEl(): HTMLElement | null {
+  return mountRef.value?.querySelector('.vditor-ir pre.vditor-reset') as HTMLElement | null
+}
+
+/**
+ * 把锁定状态落到 DOM 上。
+ * 锁定时 pre.vditor-reset 设为 contenteditable="false" 并加 is-locked 类（版式不变、不可输入）；
+ * 解锁 / 桌面端恢复成 contenteditable="true"。
+ */
+function applyLock() {
+  const el = irRootEl()
+  if (!el) return
+  if (isMobile.value && locked.value) {
+    el.setAttribute('contenteditable', 'false')
+    el.classList.add('is-locked')
+  } else {
+    el.setAttribute('contenteditable', 'true')
+    el.classList.remove('is-locked')
+  }
+}
+
+/** 进入锁定：先收掉选区 / 焦点，再切 DOM（锁定时不产生任何内容改动）。 */
+function lockEditor() {
+  if (!isMobile.value) return
+  locked.value = true
+  const sel = window.getSelection()
+  if (sel) sel.removeAllRanges()
+  const el = irRootEl()
+  if (el && document.activeElement === el) el.blur()
+  applyLock()
+}
+
+/** 解除锁定：内容可编辑、出现「完成」按钮。 */
+function unlockEditor() {
+  locked.value = false
+  applyLock()
+}
+
+/**
+ * 在 (x, y) 处放一个折叠光标并聚焦编辑区。
+ * 优先用浏览器的点击定位 API 反查 range（Chrome/Safari: caretRangeFromPoint，
+ * Firefox: caretPositionFromPoint）；拿不到就退到文末。
+ */
+function caretAtPoint(el: HTMLElement, x: number, y: number) {
+  const sel = window.getSelection()
+  if (!sel) return
+  let range: Range | null = null
+  const doc = document as Document & {
+    caretRangeFromPoint?: (x: number, y: number) => Range | null
+    caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null
+  }
+  if (typeof doc.caretRangeFromPoint === 'function') {
+    range = doc.caretRangeFromPoint(x, y)
+  } else if (typeof doc.caretPositionFromPoint === 'function') {
+    const pos = doc.caretPositionFromPoint(x, y)
+    if (pos && pos.offsetNode) {
+      range = document.createRange()
+      range.setStart(pos.offsetNode, pos.offset)
+      range.collapse(true)
+    }
+  }
+  if (range && el.contains(range.startContainer)) {
+    range.collapse(true)
+    sel.removeAllRanges()
+    sel.addRange(range)
+    return
+  }
+  // 兜底：光标放到正文末尾（折叠，不留选区）
+  const fallback = document.createRange()
+  fallback.selectNodeContents(el)
+  fallback.collapse(false)
+  sel.removeAllRanges()
+  sel.addRange(fallback)
+}
+
+/**
+ * 锁定态下点编辑区：解锁 + 把光标放到点击位置（点完不留文本选区）。
+ * 用捕获阶段监听：Vditor 自己也有 click 处理，先由这里决定「这是不是一次解锁点击」。
+ */
+function onLockedClick(e: MouseEvent) {
+  if (!isMobile.value || !locked.value || state.sourceMode) return
+  const el = irRootEl()
+  if (!el || !mountRef.value) return
+  // 锁定时不让浏览器做别的（链接触发跳转、拖选文字…）
+  e.preventDefault()
+  e.stopPropagation()
+  const { clientX: cx, clientY: cy } = e
+  unlockEditor()
+  nextTick(() => {
+    const target = irRootEl()
+    if (!target) return
+    target.focus({ preventScroll: true })
+    caretAtPoint(target, cx, cy)
+  })
+}
+
+/** 「完成」按钮：收键盘 + 回到锁定态（失焦逻辑会顺带落盘）。 */
+function onMobileDone() {
+  if (!isMobile.value) return
+  const el = irRootEl()
+  if (el && document.activeElement === el) el.blur()
+  lockEditor()
+  // 光标也收掉，避免悬在文档上看着像还在编辑
+  const sel = window.getSelection()
+  if (sel) sel.removeAllRanges()
+}
+
 function onEditorFocusOut(e: FocusEvent) {
   if (!ready || !state.note || state.sourceMode) return
   const root = mountRef.value
@@ -247,6 +374,11 @@ function onEditorFocusOut(e: FocusEvent) {
   if (next && root.contains(next)) return
   // 焦点离开编辑器：先清掉残留选区（回来时不再整片高亮），再落盘一次
   clearEditorSelection()
+  // 手机端：焦点离开就回到锁定只读态（再点一下才继续写）
+  if (isMobile.value && !locked.value) {
+    locked.value = true
+    applyLock()
+  }
   if (state.dirty || hasPendingEdit()) void commit()
 }
 
@@ -257,6 +389,8 @@ onMounted(() => {
   document.addEventListener('visibilitychange', onVisibilityChange)
   if (!mountRef.value) return
   mountRef.value.addEventListener('focusout', onEditorFocusOut)
+  // 捕获阶段：锁定态下任何点击都先走「解锁 + 定位光标」
+  mountRef.value.addEventListener('click', onLockedClick, true)
   const theme = resolvedTheme()
   const [vdTheme, contentTheme] = themePair(theme)
   vd = new Vditor(mountRef.value, {
@@ -345,9 +479,14 @@ onMounted(() => {
       ready = true
       applyTheme()
       loadNote()
-      if (state.note && !state.sourceMode) {
+      // 手机端：进入笔记默认锁定（无光标、不弹键盘）
+      if (isMobile.value) {
+        locked.value = true
+        applyLock()
+      }
+      if (state.note && !state.sourceMode && !isMobile.value) {
         setTimeout(() => {
-          if (!state.sourceMode && state.note) vd?.focus()
+          if (!state.sourceMode && state.note && !isMobile.value && !locked.value) vd?.focus()
         }, 30)
       }
     },
@@ -389,11 +528,37 @@ watch(
   }
 )
 
+// 断点变化：缩到手机 → 立刻锁定（并退出源码视图）；放大回桌面 → 解锁，恢复老行为
+watch(isMobile, (mobile) => {
+  if (!ready) return
+  if (mobile) {
+    locked.value = true
+    if (state.sourceMode) void toggleSource()
+    nextTick(applyLock)
+    return
+  }
+  locked.value = false
+  applyLock()
+})
+
+// 手机端不提供源码入口（按钮已隐藏）：真进到源码态就立刻退回 IR，别把用户困在源码界面
+watch(
+  () => state.sourceMode,
+  (on) => {
+    if (on && isMobile.value) {
+      void toggleSource()
+      return
+    }
+    nextTick(applyLock)
+  }
+)
+
 onBeforeUnmount(() => {
   window.removeEventListener('resize', onWinResize)
   window.removeEventListener('blur', onWindowBlur)
   document.removeEventListener('visibilitychange', onVisibilityChange)
   mountRef.value?.removeEventListener('focusout', onEditorFocusOut)
+  mountRef.value?.removeEventListener('click', onLockedClick, true)
   bindEditor(null)
   ready = false
   if (vd) {
@@ -547,6 +712,19 @@ async function onPickImages(e: Event) {
           ></textarea>
         </div>
       </div>
+
+      <!-- 手机端编辑态：收键盘并回到锁定只读（替代键盘上的「完成」） -->
+      <button
+        v-if="isMobile && !locked && state.sourceMode === false"
+        type="button"
+        class="mobile-done"
+        id="mobileDoneBtn"
+        aria-label="完成编辑"
+        @mousedown.prevent
+        @click="onMobileDone"
+      >
+        完成
+      </button>
 
       <div v-if="state.note" class="editor-hint">
         <span><kbd>Ctrl</kbd>+<kbd>K</kbd> 搜索</span>
