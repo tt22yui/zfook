@@ -9,6 +9,10 @@
  *        CHROME_PATH=/path/to/chrome node tests/e2e.cjs
  *      （ZFOOK_BASE 默认 http://127.0.0.1:8080；CHROME_PATH 缺省用 playwright 自带解析）
  *
+ *   ⚠️ 本脚本对数据目录是「有状态」的：同一个 ZFOOK_DATA 复用会假失败（回收站里残留上一轮的笔记、
+ *   空目录已被拖入笔记、上一轮的草稿还在树里等）。**每次运行都必须用全新（空）的数据目录**，
+ *   并且每跑一遍都重新起一个进程：rm -rf <data> && mkdir <data> && ZFOOK_DATA=<data> ./zfook
+ *
  * 覆盖：启动无报错、10 按钮 × 选区三态、选区不丢、撤销、源码模式（按钮 / Ctrl+E 切换、纯文本编辑、行号对齐、
  * 隐藏工具条、落盘与回填）、保存三态与顶栏不跳、空稿不落盘、保存后 GET 文本 === 编辑器输出、
  * 粘贴图片上传、图片按钮选文件直接插入（单张 / 多选）、回收站删除/恢复/彻底删除、主题持久化、
@@ -147,6 +151,22 @@ async function waitSaved(page, id, pred, ms = 5000) {
     await page.waitForTimeout(150);
   }
   return last;
+}
+
+/**
+ * 轮询等某个条件成立（默认最多 3s，每 50ms 一次）。
+ * 「改完服务端状态后断言目录树 / 编辑器 DOM」不能只靠固定 sleep：实测这台机器上
+ * 「点删除 → 树里那一行消失」要 400~1400ms（服务端每个请求才 2ms，时间花在渲染与调度上），
+ * 原来的 waitForTimeout(700/900) 偶发不够用就假失败。断言本身一个字都没放宽，
+ * 只是把「等多久」交给条件判断。
+ */
+async function waitUntil(fn, timeout = 3000, interval = 50) {
+  const t0 = Date.now();
+  for (;;) {
+    if (await fn()) return true;
+    if (Date.now() - t0 > timeout) return false;
+    await new Promise((r) => setTimeout(r, interval));
+  }
 }
 
 /** 模拟一次 HTML5 拖放（pos: before / after / into），拖拽状态由组件里的 dragstart/dragover/drop 处理 */
@@ -984,7 +1004,17 @@ async function main() {
   await page.reload({ waitUntil: 'networkidle' });
   await page.waitForTimeout(700);
   await page.click('#deleteBtn');
-  await page.waitForTimeout(1800);
+  // 删除当前笔记 → 树重绘 + 自动打开同目录相邻笔记（api.getNote）。
+  // 注意：要等「相邻那篇」变成 aria-current，而不是等到「树里有一行 aria-current」——
+  // 后者在删除完成前就成立（那时还是被删的那篇），等于没等。
+  if (neighbor.expect) {
+    await waitUntil(
+      async () =>
+        (await page.evaluate(() => document.querySelector('.tree-note[aria-current="true"]')?.dataset.id || null)) ===
+        neighbor.expect,
+      6000
+    );
+  }
   const afterDel = await page.evaluate(() => ({
     cur: document.querySelector('.tree-note[aria-current="true"]')?.dataset.id || null,
     noteShown: !document.querySelector('#editorWrap')?.hidden,
@@ -1126,7 +1156,12 @@ async function main() {
   await page.waitForTimeout(300);
   await page.keyboard.type('测试目录/子');
   await page.keyboard.press('Enter');
-  await page.waitForTimeout(800);
+  // 建目录要等「POST 建好 + createDir 内部 refreshTree + 输入行关闭」这一串都完成
+  await waitUntil(
+    async () =>
+      (await page.evaluate(() => !document.querySelector('.newdir-input'))) &&
+      (await page.evaluate(() => (document.querySelector('#tree')?.innerText || '').includes('测试目录')))
+  );
   const createdDir = await page.evaluate(async () => {
     const roots = (await (await fetch('/api/tree')).json()).roots;
     const inbox = roots.find((r) => r.path === 'inbox');
@@ -1373,7 +1408,8 @@ async function main() {
     await page.click(`.tree-note[data-id="${copied.id}"]`, { button: 'right' });
     await page.waitForTimeout(200);
     await page.click('#noteCtx [data-act="delete"]');
-    await page.waitForTimeout(700);
+    // 删除后要先等目录树重绘（实测 400~1400ms），再断言「树里没了 / 已在回收站」
+    await waitUntil(async () => (await page.locator(`.tree-note[data-id="${copied.id}"]`).count()) === 0);
     const del = await page.evaluate(async (cid) => ({
       confirmOpen: document.querySelector('#confirm').classList.contains('open'),
       inTrash: (await (await fetch('/api/trash')).json()).items.some((t) => t.id === cid),
@@ -1395,6 +1431,83 @@ async function main() {
   await page.waitForTimeout(600);
   const leaveSaved = await page.evaluate(async (id) => (await (await fetch('/api/notes/' + id)).json()).content, noteId);
   check('未等防抖直接刷新，内容已落盘', leaveSaved.includes('LEAVE'), leaveSaved);
+
+  // 大笔记（JSON 请求体 > 64KiB）：keepalive 请求会被浏览器按 Fetch 规范的配额直接拒掉，
+  // 所以 api 层会退回普通请求，flushOnLeave 还会先写一份 localStorage 兜底日志；
+  // 重新加载后 boot() → recoverPendingLocal() 把没落盘的那份补写回去。
+  console.log('\n[12b] 大笔记（请求体 > 64KiB）离开页面时落盘');
+  const bigBase = '大笔记基线\n\n' + '长'.repeat(22000) + '\n'; // 约 66KB（UTF-8 每字 3 字节）
+  await resetAndOpen(page, noteId, bigBase);
+  await page.locator('#edVditor .vditor-ir pre.vditor-reset').click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.type('BIGLEAVE');
+  await page.reload({ waitUntil: 'networkidle' });
+  // 落盘可能是「卸载时的普通请求」或「重新加载后的兜底补写」，给一小段轮询时间
+  let bigSaved = '';
+  for (let i = 0; i < 40; i++) {
+    bigSaved = await page.evaluate(async (id) => (await (await fetch('/api/notes/' + id)).json()).content, noteId);
+    if (bigSaved.includes('BIGLEAVE')) break;
+    await page.waitForTimeout(200);
+  }
+  check('大笔记（请求体 > 64KiB）未等防抖直接刷新，内容也已落盘', bigSaved.includes('BIGLEAVE'), {
+    len: bigSaved.length,
+    tail: bigSaved.slice(-40),
+  });
+
+  // 草稿是 POST（不幂等）：卸载时 beforeunload/pagehide 会连着触发两次 flushOnLeave，
+  // 若两次都发请求、或新页启动时兜底补写又建一次，就会在服务端多出 2~3 篇一样的笔记。
+  // 这里断言「草稿 + 不等防抖直接刷新」最终只落盘 1 篇，且内容完整。
+  console.log('\n[12c] 草稿：输入后不等防抖直接刷新，只落盘 1 篇（不重复建档）');
+  const draftsWithMark = async (mark) =>
+    page.evaluate(async (mk) => {
+      const roots = (await (await fetch('/api/tree')).json()).roots;
+      const metas = [];
+      const walk = (ns) =>
+        ns.forEach((n) => {
+          n.notes.forEach((m) => metas.push(m));
+          walk(n.dirs);
+        });
+      walk(roots);
+      const hits = metas.filter((m) => (m.title || '').includes(mk));
+      const bodies = [];
+      for (const h of hits) bodies.push((await (await fetch('/api/notes/' + h.id)).json()).content);
+      return { count: hits.length, bodies };
+    }, mark);
+
+  await page.click('#newBtn');
+  await page.waitForTimeout(300);
+  await page.locator('#edVditor .vditor-ir pre.vditor-reset').click();
+  await page.keyboard.type('DRAFTONCE');
+  await page.reload({ waitUntil: 'networkidle' });
+  // 落盘可能由「卸载时的请求」或「新页 boot 的兜底补写」完成，先轮询到至少 1 篇
+  let draftInfo = { count: 0, bodies: [] };
+  for (let i = 0; i < 40; i++) {
+    draftInfo = await draftsWithMark('DRAFTONCE');
+    if (draftInfo.count >= 1) break;
+    await page.waitForTimeout(200);
+  }
+  // 再多等一会儿，确认没有"迟到的第二篇"
+  await page.waitForTimeout(1200);
+  draftInfo = await draftsWithMark('DRAFTONCE');
+  check(
+    '草稿：输入后不等防抖直接刷新，只落盘 1 篇且内容完整',
+    draftInfo.count === 1 && String(draftInfo.bodies[0] || '').includes('DRAFTONCE'),
+    draftInfo
+  );
+  // 清理：把这次产生的草稿笔记删掉，免得影响后面的用例
+  await page.evaluate(async () => {
+    const roots = (await (await fetch('/api/tree')).json()).roots;
+    const ids = [];
+    const walk = (ns) =>
+      ns.forEach((n) => {
+        n.notes.forEach((m) => {
+          if ((m.title || '').includes('DRAFTONCE')) ids.push(m.id);
+        });
+        walk(n.dirs);
+      });
+    walk(roots);
+    for (const id of ids) await fetch('/api/notes/' + id, { method: 'DELETE' });
+  });
 
   console.log('\n[13] 导出 Markdown / PDF');
   const expMd = '# 项目复盘 · 2026\n\n正文第一段\n\n- 列表项\n';
@@ -1688,7 +1801,12 @@ async function main() {
   check('目录重命名：就地输入预填原名并自动聚焦', !!renameBox && renameBox.value === 'e2e重命名目录' && renameBox.focused, renameBox);
   await page.fill('[data-rename]', 'e2e改名目录');
   await page.locator('[data-rename]').press('Enter');
-  await page.waitForTimeout(900);
+  // 重命名后要等目录树重新渲染（renameDir 里还有一次 commit + refreshTree），固定 sleep 会假失败
+  await waitUntil(
+    async () =>
+      (await page.locator('.tree-dir[data-dir="inbox/e2e改名目录"]').count()) === 1 &&
+      (await page.locator(dirRowSel).count()) === 0
+  );
   check(
     '目录重命名：目录树路径同步更新',
     (await page.locator('.tree-dir[data-dir="inbox/e2e改名目录"]').count()) === 1 && (await page.locator(dirRowSel).count()) === 0
@@ -1708,7 +1826,7 @@ async function main() {
   const confirmTxt = await page.evaluate(() => document.querySelector('#confirmText')?.textContent || '');
   check('删除空目录：二次确认文案含目录名', confirmTxt.includes('e2e改名目录'), confirmTxt);
   await page.click('#confirmYes');
-  await page.waitForTimeout(900);
+  await waitUntil(async () => (await page.locator('.tree-dir[data-dir="inbox/e2e改名目录"]').count()) === 0);
   check('删除空目录：确认后目录从树中移除', (await page.locator('.tree-dir[data-dir="inbox/e2e改名目录"]').count()) === 0);
 
   console.log('\n[14] 选区失焦清除');
