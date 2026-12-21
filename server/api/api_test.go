@@ -7,6 +7,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -277,4 +278,133 @@ func errCode(out map[string]any) string {
 	}
 	s, _ := e["code"].(string)
 	return s
+}
+
+// exportPDFTestNote 导出验收用的正文（中文标题 + 常见排版元素 + 表格）。
+const exportPDFTestNote = "# 项目复盘 · 2026\n\n正文第一段，**加粗**、`code`、[链接](https://example.com)。\n\n- 列表项\n- 第二项\n\n> 引用\n\n```go\nfmt.Println(\"hi\")\n```\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n"
+
+// doRaw 发一个任意请求并返回原始响应（用于二进制响应体）。
+func doRaw(t *testing.T, method, url string, body []byte, contentType string) (*http.Response, []byte) {
+	t.Helper()
+	var rd io.Reader
+	if body != nil {
+		rd = bytes.NewReader(body)
+	}
+	req, err := http.NewRequest(method, url, rd)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, url, err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	return resp, raw
+}
+
+// TestExportPDF 后台 PDF 导出：200 返回 PDF 流，空笔记 400，方法不允许 / 非法 JSON 报错。
+func TestExportPDF(t *testing.T) {
+	srv, _ := newTestServer(t)
+
+	// 正常导出：JSON 请求体 → application/pdf 附件流
+	resp, raw := doRaw(t, "POST", srv.URL+"/api/export/pdf",
+		[]byte(`{"content":`+mustJSON(t, exportPDFTestNote)+`}`), "application/json")
+	if resp.StatusCode != 200 {
+		t.Fatalf("export pdf = %d %s", resp.StatusCode, raw)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "application/pdf" {
+		t.Fatalf("Content-Type = %q", ct)
+	}
+	if !bytes.HasPrefix(raw, []byte("%PDF-")) {
+		t.Fatalf("响应体不是 PDF：%q", raw[:min(len(raw), 16)])
+	}
+	if len(raw) < 4<<10 {
+		t.Fatalf("PDF 过小：%d 字节", len(raw))
+	}
+	cd := resp.Header.Get("Content-Disposition")
+	if !strings.HasPrefix(cd, "attachment;") || !strings.Contains(cd, ".pdf") {
+		t.Fatalf("Content-Disposition = %q", cd)
+	}
+	// 中文标题按 RFC 5987 编码进 filename*
+	if !strings.Contains(cd, "filename*=UTF-8''") {
+		t.Fatalf("Content-Disposition 缺少 filename*：%q", cd)
+	}
+	wantName := encodeRFC5987("项目复盘 · 2026.pdf")
+	if !strings.Contains(cd, wantName) {
+		t.Fatalf("filename* 不含期望文件名 %q：%s", wantName, cd)
+	}
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("Cache-Control = %q", cc)
+	}
+	if cl := resp.Header.Get("Content-Length"); cl != strconv.Itoa(len(raw)) {
+		t.Fatalf("Content-Length = %q，实际 %d", cl, len(raw))
+	}
+
+	// 空笔记 → 400 empty_note
+	code, out := doJSON(t, "POST", srv.URL+"/api/export/pdf", map[string]any{"content": "   \n"})
+	if code != 400 || errCode(out) != "empty_note" {
+		t.Fatalf("空笔记 = %d %v", code, out)
+	}
+	// 缺字段 / 非法 JSON → 400
+	code, out = doJSON(t, "POST", srv.URL+"/api/export/pdf", map[string]any{})
+	if code != 400 || errCode(out) != "empty_note" {
+		t.Fatalf("空请求体 = %d %v", code, out)
+	}
+	if resp, raw := doRaw(t, "POST", srv.URL+"/api/export/pdf", []byte("{not json"), "application/json"); resp.StatusCode != 400 || !bytes.Contains(raw, []byte("bad_request")) {
+		t.Fatalf("非法 JSON = %d %s", resp.StatusCode, raw)
+	}
+	// 超出体积上限（> 8MB）→ 400
+	big := bytes.Repeat([]byte("长"), 5<<20) // 10MB 左右
+	if resp, _ := doRaw(t, "POST", srv.URL+"/api/export/pdf", append(append([]byte(`{"content":"`), big...), []byte(`"}`)...), "application/json"); resp.StatusCode != 400 {
+		t.Fatalf("超大请求体 = %d", resp.StatusCode)
+	}
+	// 只允许 POST：其它方法 405，且响应体是 JSON 错误信封（不是 chi 默认的纯文本）
+	for _, method := range []string{"GET", "PUT", "DELETE", "PATCH"} {
+		resp, raw := doRaw(t, method, srv.URL+"/api/export/pdf", nil, "")
+		if resp.StatusCode != http.StatusMethodNotAllowed {
+			t.Fatalf("%s /api/export/pdf = %d（期望 405）", method, resp.StatusCode)
+		}
+		var out map[string]any
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("%s /api/export/pdf 405 响应不是 JSON：%s", method, raw)
+		}
+		if got := errCode(out); got != "method_not_allowed" {
+			t.Fatalf("%s /api/export/pdf error.code = %q，期望 method_not_allowed", method, got)
+		}
+	}
+	// 标题里的非法文件名字符被清洗
+	if got := exportFileName("# 非法: 标题/测试? 计划\n\n正文\n"); got != "非法 标题 测试 计划.pdf" {
+		t.Fatalf("exportFileName = %q", got)
+	}
+	if got := exportFileName("   \n\n"); got != "无标题.pdf" {
+		t.Fatalf("空标题回退 = %q", got)
+	}
+	// 正文里提到不存在的附件也不会 500（降级成占位文字）
+	if resp, raw := doRaw(t, "POST", srv.URL+"/api/export/pdf",
+		[]byte(`{"content":"![图](/attachments/none.png)\n\n![外链](https://example.com/a.png)\n"}`), "application/json"); resp.StatusCode != 200 || !bytes.HasPrefix(raw, []byte("%PDF-")) {
+		t.Fatalf("缺图导出 = %d %s", resp.StatusCode, raw)
+	}
+}
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	return string(b)
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }

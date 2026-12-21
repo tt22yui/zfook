@@ -51,6 +51,10 @@ func New(s *store.Store, dist fs.FS) http.Handler {
 		r.Put("/ui", h.putUI)
 		r.Post("/upload", h.upload)
 		r.Post("/reindex", h.reindex)
+		r.Post("/export/pdf", h.exportPDF)
+		r.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) {
+			writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "不支持的请求方法")
+		})
 		r.NotFound(func(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, "not_found", "接口不存在")
 		})
