@@ -24,19 +24,19 @@ it with `git` whenever you like, or open it directly in Obsidian or VSCode.
 
 - [x] Open and write; auto-saves every 5 minutes (1/5/10/30 configurable), and saves immediately when the cursor leaves the editor, you switch away, or press `Ctrl+S`
 - [x] Clickable save button showing saved / save / saving / empty states, handy for manual saving on mobile
-- [x] **The first line is the title** — no separate title field (title = first non-empty line of the body with Markdown stripped)
-- [x] Hierarchical directory tree on the left with drag-and-drop reordering and moving (notes and folders); the `+` on a folder row creates a subfolder in place, and two icon buttons in the tree header collapse / expand everything
+- [x] **Dedicated title bar** in the editor meta row: edit the note title directly; a new note starts with an empty title, and saving with an empty title falls back to the first 30 characters of the first non-empty body line (Markdown stripped); the browser tab title shows `note title · 泽波笔记`
+- [x] Hierarchical directory tree on the left with drag-and-drop reordering and moving (notes and folders); the `+` on a folder row creates a subfolder in place; right-clicking a folder offers new subfolder / rename (inline) / delete (empty folders only; `inbox` / `notes` roots are protected), and two icon buttons in the tree header collapse / expand everything
 - [x] `Ctrl+E` toggles **source mode**: edit the raw Markdown in a monospace plain-text pane (with line numbers), then switch back to the Vditor IR view
 - [x] Note context menu: duplicate (copy with a ` - 复制` suffix in the same folder) and delete (straight to trash)
 - [x] Empty notes are never written to disk (dropped when you switch away)
 - [x] Deleted notes go to the trash and stay recoverable for 30 days
 - [x] `#tag` parsing and filtering
 - [x] Full-text search (Ctrl/Cmd + K)
-- [x] Toolbar submenus: headings level 1–5, and an 8×8 table grid picker with hover preview, drag-to-select, and size presets
+- [x] Toolbar submenus: headings level 1–5; a list menu with unordered / ordered / task lists (task items render as checkboxes in the editor); and an 8×8 table grid picker with hover preview, drag-to-select, and size presets
 - [x] Image button opens your photo album / file picker and inserts the chosen images directly (always on a new line); pasted screenshots are also saved to `attachments/`
 - [x] Dark / light / auto (follow system) themes
 - [x] Print button in the top-right corner with a print stylesheet for the current note
-- [x] Export menu in the topbar (download arrow next to New): export Markdown (`.md`, downloads the current note as-is, file name = sanitized note title) or PDF (`.pdf`, rendered server-side from the Markdown into an A4 document and downloaded directly — no print dialog; file name = sanitized note title)
+- [x] Export menu in the topbar (download arrow next to New): export Markdown (`.md`, downloads the current note as-is, file name = sanitized note title) or PDF (`.pdf`, rendered server-side from the Markdown into an A4 document and downloaded directly, with task-list checkboxes drawn natively — no print dialog; file name = sanitized note title)
 - [x] One container; up and running with a single docker command
 
 ## UI map
