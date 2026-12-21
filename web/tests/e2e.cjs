@@ -14,7 +14,8 @@
  * 粘贴图片上传、图片按钮选文件直接插入（单张 / 多选）、回收站删除/恢复/彻底删除、主题持久化、
  * 左侧目录 UI（搜索框 placeholder、收起/展开全部图标按钮、目录行 + 新建子目录、空目录无占位文字仍可拖入）、
  * 目录新建/移动、目录树拖拽排序（笔记重排、跨目录、目录跨父移动）、
- * 命令面板搜索、离开页面时落盘。
+ * 命令面板搜索、离开页面时落盘、导出菜单（Markdown / 后台生成 PDF 直接下载，不走 window.print）、
+ * 选区失焦清除（点编辑器外部 / window blur / visibilitychange，工具栏与图片插入不回归）。
  */
 const fs = require('fs');
 const { chromium } = require('playwright-core');
@@ -110,8 +111,39 @@ async function resetAndOpen(page, id, md) {
 
 async function saveAndGet(page, id) {
   await page.keyboard.press('Control+s');
-  await page.waitForTimeout(800);
+  await page.waitForTimeout(1600);
   return page.evaluate(async (id) => (await (await fetch('/api/notes/' + id)).json()).content, id);
+}
+
+/**
+ * 等源码模式切换完成。
+ * 切源码态前会先落盘一次（PUT 在不给力的磁盘上可能花上半秒到一秒），固定 sleep 容易假失败，
+ * 所以直接等 DOM 状态到位。
+ */
+async function waitSource(page, on) {
+  await page.waitForFunction(
+    (want) => {
+      const pane = document.querySelector('#srcPane');
+      const ed = document.querySelector('#edWrap');
+      if (!pane || !ed) return false;
+      return want ? !pane.hidden && ed.hidden : pane.hidden && !ed.hidden;
+    },
+    on,
+    { timeout: 8000 }
+  );
+  await page.waitForTimeout(150);
+}
+
+/** 轮询等落盘结果到位（写盘慢时避免固定等待不够用） */
+async function waitSaved(page, id, pred, ms = 5000) {
+  const t0 = Date.now();
+  let last = '';
+  while (Date.now() - t0 < ms) {
+    last = await page.evaluate(async (id) => (await (await fetch('/api/notes/' + id)).json()).content, id);
+    if (pred(last)) return last;
+    await page.waitForTimeout(150);
+  }
+  return last;
 }
 
 /** 模拟一次 HTML5 拖放（pos: before / after / into），拖拽状态由组件里的 dragstart/dragover/drop 处理 */
@@ -524,7 +556,7 @@ async function main() {
   check('输入后按钮变金色「保存」', dirty.state === 'dirty' && dirty.text === '保存', dirty);
   // 手动点击保存按钮（手机端没有 Ctrl+S，全靠它）
   await page.click('#saveState');
-  await page.waitForTimeout(800);
+  await page.waitForTimeout(1800);
   const saved = await page.evaluate(async (id) => ({
     state: document.querySelector('#saveState').dataset.state,
     text: document.querySelector('#saveText').textContent,
@@ -583,7 +615,7 @@ async function main() {
   );
   // 点顶栏按钮进入源码模式
   await page.click('#sourceBtn');
-  await page.waitForTimeout(600);
+  await waitSource(page, true);
   const src1 = await page.evaluate(async (id) => {
     const ta = document.querySelector('#srcInput');
     const btn = document.querySelector('#sourceBtn');
@@ -642,7 +674,7 @@ async function main() {
     value: document.querySelector('#srcInput').value,
   }));
   await page.keyboard.press('Control+s');
-  await page.waitForTimeout(800);
+  await page.waitForTimeout(1600);
   const srcSaved = await page.evaluate(
     async (id) => (await (await fetch('/api/notes/' + id)).json()).content,
     noteId
@@ -658,7 +690,7 @@ async function main() {
   );
   // Ctrl+E 切回编辑：文本回填 Vditor
   await page.keyboard.press('Control+e');
-  await page.waitForTimeout(600);
+  await waitSource(page, false);
   const backToIr = await page.evaluate(() => {
     const pre = document.querySelector('#edVditor .vditor-ir pre.vditor-reset');
     const btn = document.querySelector('#sourceBtn');
@@ -678,7 +710,7 @@ async function main() {
   check('切回编辑后 Vditor 拿到的是源码里改过的内容', backToIr.text.includes('源码新增段落'), backToIr.text.slice(0, 160));
   // Ctrl+E 也能进入源码模式
   await page.keyboard.press('Control+e');
-  await page.waitForTimeout(500);
+  await waitSource(page, true);
   const srcAgain = await page.evaluate(() => ({
     edHidden: document.querySelector('#edWrap').hidden,
     toolsHidden: document.querySelector('#mdTools').hidden,
@@ -690,7 +722,7 @@ async function main() {
     { edHidden: srcAgain.edHidden, toolsHidden: srcAgain.toolsHidden, tail: srcAgain.value.slice(-40) }
   );
   await page.click('#sourceBtn');
-  await page.waitForTimeout(400);
+  await waitSource(page, false);
   check(
     '再点按钮回到编辑态',
     await page.evaluate(
@@ -702,7 +734,7 @@ async function main() {
   await page.click('#newBtn');
   await page.waitForTimeout(300);
   await page.keyboard.press('Control+e');
-  await page.waitForTimeout(500);
+  await waitSource(page, true);
   const srcEmpty = await page.evaluate(() => {
     const ta = document.querySelector('#srcInput');
     return { value: ta ? ta.value : null, placeholder: ta ? ta.placeholder : '', visible: ta ? ta.offsetHeight > 0 : false };
@@ -713,7 +745,7 @@ async function main() {
     srcEmpty
   );
   await page.keyboard.press('Control+e');
-  await page.waitForTimeout(400);
+  await waitSource(page, false);
 
   console.log('\n[7] 粘贴图片上传');
   await resetAndOpen(page, noteId, '图片\n');
@@ -740,7 +772,7 @@ async function main() {
     check('上传的图片可访问', st === 200, st);
   }
   await page.keyboard.press('Control+e');
-  await page.waitForTimeout(600);
+  await waitSource(page, true);
   const imgSrc = await page.evaluate(() => {
     const ta = document.querySelector('#srcInput');
     return { edHidden: document.querySelector('#edWrap').hidden, value: ta ? ta.value : '' };
@@ -756,12 +788,12 @@ async function main() {
     check('源码里的图片地址可直接访问', stImg === 200, stImg);
   }
   await page.keyboard.press('Control+e');
-  await page.waitForTimeout(400);
+  await waitSource(page, false);
 
   console.log('\n[8] 回收站：删除 / 恢复 / 彻底删除');
   await resetAndOpen(page, noteId, '回收测试\n');
   await page.click('#deleteBtn');
-  await page.waitForTimeout(800);
+  await page.waitForTimeout(1400);
   let trash = (await apiGet(page, '/api/trash')).body.items;
   check('删除后进回收站', trash.some((t) => t.id === noteId), trash);
   await page.click('#setBtn');
@@ -774,7 +806,7 @@ async function main() {
   }));
   check('回收站视图显示条目与剩余天数', tv.viewTrash && tv.text.includes('剩 30 天'), tv.text.slice(0, 120));
   await page.click('.trash-row [data-act="restore"]');
-  await page.waitForTimeout(700);
+  await page.waitForTimeout(1400);
   trash = (await apiGet(page, '/api/trash')).body.items;
   check('恢复后回收站为空', trash.length === 0, trash);
   await page.click('#trashBack');
@@ -802,7 +834,7 @@ async function main() {
   await page.waitForTimeout(350);
   const confirmShown = await page.evaluate(() => document.querySelector('#confirm').classList.contains('open'));
   await page.click('#confirmYes');
-  await page.waitForTimeout(700);
+  await page.waitForTimeout(1400);
   trash = (await apiGet(page, '/api/trash')).body.items;
   const stDestroyed = await page.evaluate(async (id) => (await fetch('/api/notes/' + id)).status, note2);
   check('彻底删除需二次确认并生效', confirmShown && trash.length === 0 && stDestroyed === 404, {
@@ -847,7 +879,7 @@ async function main() {
   await page.reload({ waitUntil: 'networkidle' });
   await page.waitForTimeout(700);
   await page.click('#deleteBtn');
-  await page.waitForTimeout(900);
+  await page.waitForTimeout(1800);
   const afterDel = await page.evaluate(() => ({
     cur: document.querySelector('.tree-note[aria-current="true"]')?.dataset.id || null,
     noteShown: !document.querySelector('#editorWrap')?.hidden,
@@ -1264,7 +1296,7 @@ async function main() {
   await resetAndOpen(page, noteId, expMd);
   // 先让编辑器内容落盘：导出取的是编辑器最新值，应与落盘内容逐字一致
   await page.keyboard.press('Control+s');
-  await page.waitForTimeout(700);
+  await page.waitForTimeout(1600);
   const expBtn = await page.evaluate(() => {
     const b = document.querySelector('#exportBtn');
     if (!b) return null;
@@ -1306,6 +1338,7 @@ async function main() {
       items: [...m.querySelectorAll('[data-export]')].map((e) => e.dataset.export),
       head: (m.querySelector('.exp-head')?.innerText || '').replace(/\s+/g, ' ').trim(),
       foot: (m.querySelector('.exp-foot')?.innerText || '').replace(/\s+/g, ' ').trim(),
+      pdfSub: (m.querySelector('[data-export="pdf"] .exp-txt span')?.textContent || '').trim(),
       expanded: b.getAttribute('aria-expanded'),
       open: b.classList.contains('is-open'),
       width: Math.round(r.width),
@@ -1326,7 +1359,11 @@ async function main() {
       expMenu.inView,
     expMenu
   );
-  check('导出菜单底部提示 PDF 保存方式', /另存为 PDF|文件名用笔记标题/.test(expMenu.foot || ''), expMenu.foot);
+  check(
+    '导出菜单：PDF 项副标题说明后台生成，底部说明「后台生成 + 文件名用笔记标题」',
+    /后台生成/.test(expMenu.pdfSub || '') && /后台生成/.test(expMenu.foot || '') && /文件名用笔记标题/.test(expMenu.foot || ''),
+    { pdfSub: expMenu.pdfSub, foot: expMenu.foot }
+  );
 
   await page.keyboard.press('Escape');
   await page.waitForTimeout(250);
@@ -1360,43 +1397,45 @@ async function main() {
   check('导出 MD：toast 提示已导出', mdToast.includes('已导出') && mdToast.includes('项目复盘 · 2026.md'), mdToast);
   check('导出 MD：菜单已关闭', await page.evaluate(() => !document.querySelector('#exportMenu')));
 
-  // PDF 导出：复用打印管线，打印期间 document.title = 笔记标题，之后恢复
+  // PDF 导出：由后台生成（POST /api/export/pdf），前端拿 Blob 直接下载，不走 window.print
   await page.evaluate(() => {
     window.__printCalls = 0;
-    window.__printTitle = '';
-    window.__printDoc = '';
     window.print = () => {
       window.__printCalls = (window.__printCalls || 0) + 1;
-      window.__printTitle = document.title;
-      window.__printDoc = document.querySelector('#printDoc')?.textContent || '';
     };
   });
   const titleBefore = await page.evaluate(() => document.title);
   await page.click('#exportBtn');
   await page.waitForTimeout(200);
-  await page.click('#exportMenu [data-export="pdf"]');
-  await page.waitForTimeout(600);
+  const [pdfDownload] = await Promise.all([
+    page.waitForEvent('download'),
+    page.click('#exportMenu [data-export="pdf"]'),
+  ]);
+  const pdfName = pdfDownload.suggestedFilename();
+  const pdfBytes = fs.readFileSync(await pdfDownload.path());
+  const pdfHead = pdfBytes.subarray(0, 5).toString('latin1');
+  await page.waitForTimeout(400);
   const pdfInfo = await page.evaluate(() => ({
     calls: window.__printCalls,
-    printTitle: window.__printTitle,
-    printDoc: window.__printDoc,
     title: document.title,
     printDocText: document.querySelector('#printDoc')?.textContent || '',
     toast: (document.querySelector('#toast')?.innerText || '').replace(/\s+/g, ' '),
     menuOpen: !!document.querySelector('#exportMenu'),
     expanded: document.querySelector('#exportBtn').getAttribute('aria-expanded'),
   }));
-  check('导出 PDF：调用 window.print 一次', pdfInfo.calls === 1, pdfInfo);
+  check('导出 PDF：文件名 === 笔记标题.pdf', pdfName === '项目复盘 · 2026.pdf', pdfName);
   check(
-    '导出 PDF：打印时 document.title === 笔记标题，打印后恢复',
-    pdfInfo.printTitle === '项目复盘 · 2026' && pdfInfo.title === titleBefore,
-    { printTitle: pdfInfo.printTitle, title: pdfInfo.title, titleBefore }
+    '导出 PDF：下载到真实 PDF 文件（%PDF- 开头，体积 > 1KB）',
+    pdfHead === '%PDF-' && pdfBytes.length > 1024,
+    { pdfHead, size: pdfBytes.length }
   );
+  check('导出 PDF：不触发 window.print', pdfInfo.calls === 0, pdfInfo.calls);
+  check('导出 PDF：document.title 不变', pdfInfo.title === titleBefore, { title: pdfInfo.title, titleBefore });
   check(
-    '导出 PDF：#printDoc 渲染笔记内容，toast 提示「另存为 PDF」，菜单已关闭',
-    pdfInfo.printDoc.includes('正文第一段') &&
-      pdfInfo.printDocText.includes('正文第一段') &&
-      /另存为 PDF/.test(pdfInfo.toast) &&
+    '导出 PDF：不渲染打印视图，toast 提示已导出，菜单已关闭',
+    pdfInfo.printDocText.trim() === '' &&
+      pdfInfo.toast.includes('已导出') &&
+      pdfInfo.toast.includes('项目复盘 · 2026.pdf') &&
       !pdfInfo.menuOpen &&
       pdfInfo.expanded === 'false',
     pdfInfo
@@ -1427,6 +1466,18 @@ async function main() {
     '导出 MD：文件名清洗掉 \\ / : * ? " < > | 等非法字符',
     !/[\\/:*?"<>|]/.test(badName) && badName.endsWith('.md') && badName === badHead + '.md',
     { badName, badHead }
+  );
+  await page.click('#exportBtn');
+  await page.waitForTimeout(200);
+  const [badPdfDownload] = await Promise.all([
+    page.waitForEvent('download'),
+    page.click('#exportMenu [data-export="pdf"]'),
+  ]);
+  const badPdfName = badPdfDownload.suggestedFilename();
+  check(
+    '导出 PDF：文件名同样清洗成合法字符，与标题一致',
+    badPdfName === badHead + '.pdf' && !/[\\/:*?"<>|]/.test(badPdfName),
+    { badPdfName, badHead }
   );
   await page.evaluate(async (id) => fetch('/api/notes/' + id, { method: 'DELETE' }), badNoteId);
   // 把会话偏好指回原来那篇：否则启动时会去打开已删的笔记，报 404
@@ -1471,6 +1522,126 @@ async function main() {
   );
   await page.click('#trashBack');
   await page.waitForTimeout(300);
+
+  console.log('\n[14] 选区失焦清除');
+  await resetAndOpen(page, noteId, '第一段文字\n\n第二段文字\n');
+  await selectOffsets(page, 0, 5);
+  const selBeforeOut = await page.evaluate(() => getSelection().toString());
+  await page.click('#metaWords');
+  await page.waitForTimeout(300);
+  const selAfterOut = await page.evaluate(() => ({ text: getSelection().toString(), ranges: getSelection().rangeCount }));
+  check(
+    '选中文本后点编辑器外部：落在编辑器里的选区被清空',
+    selBeforeOut === '第一段文字' && selAfterOut.text === '',
+    { selBeforeOut, selAfterOut }
+  );
+  await page.locator('#edVditor .vditor-ir pre.vditor-reset').click();
+  await page.waitForTimeout(300);
+  const selBackIn = await page.evaluate(() => ({
+    text: getSelection().toString(),
+    focused: !!document.activeElement && !!document.activeElement.closest('#edVditor'),
+  }));
+  check('回到编辑器：不残留高亮选区，光标已回到编辑器', selBackIn.text === '' && selBackIn.focused, selBackIn);
+
+  // 切到别的应用 / 标签页：window blur 也要清掉选区（此时焦点还在编辑器里）
+  await selectOffsets(page, 0, 5);
+  const selBeforeWinBlur = await page.evaluate(() => getSelection().toString());
+  await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+  await page.waitForTimeout(150);
+  const selAfterWinBlur = await page.evaluate(() => ({ text: getSelection().toString(), ranges: getSelection().rangeCount }));
+  check(
+    '窗口失焦（window blur）：选区被清空',
+    selBeforeWinBlur === '第一段文字' && selAfterWinBlur.text === '',
+    { selBeforeWinBlur, selAfterWinBlur }
+  );
+
+  // 页面被隐藏（切标签页）：visibilitychange → hidden 也要清掉选区
+  await selectOffsets(page, 0, 5);
+  const selBeforeHide = await page.evaluate(() => getSelection().toString());
+  const selAfterHide = await page.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    const text = getSelection().toString();
+    delete document.visibilityState;
+    return { text, state: document.visibilityState };
+  });
+  check(
+    '页面隐藏（visibilitychange → hidden）：选区被清空',
+    selBeforeHide === '第一段文字' && selAfterHide.text === '' && selAfterHide.state === 'visible',
+    { selBeforeHide, selAfterHide }
+  );
+
+  // 选区在编辑器外面时不误清
+  const outsideSel = await page.evaluate(() => {
+    const hint = document.querySelector('.editor-hint');
+    if (!hint) return { missing: true };
+    const r = document.createRange();
+    r.selectNodeContents(hint);
+    const s = getSelection();
+    s.removeAllRanges();
+    s.addRange(r);
+    const before = s.toString().trim().length;
+    window.dispatchEvent(new Event('blur'));
+    return { before, after: getSelection().toString().trim().length };
+  });
+  check('选区落在编辑器外时不被误清', !outsideSel.missing && outsideSel.before > 0 && outsideSel.after > 0, outsideSel);
+
+  // 工具栏按钮（@mousedown.prevent）不该被失焦清理打断：选区保留、加粗照常生效
+  await resetAndOpen(page, noteId, BASE_MD);
+  await selectOffsets(page, 0, 5);
+  await page.click('.tb[data-md="bold"]');
+  await page.waitForTimeout(300);
+  const boldSel = await page.evaluate(() => getSelection().toString());
+  await page.keyboard.press('Control+s');
+  const boldSaved = await waitSaved(page, noteId, (c) => c.startsWith('**第一段文字**'));
+  check(
+    '工具栏加粗不回归：点按钮不清选区，仍正常加粗',
+    boldSel === '第一段文字' && boldSaved === '**第一段文字**\n\n第二段文字\n',
+    { boldSel, boldSaved }
+  );
+
+  // 图片按钮插入不回归：选区被清理不影响 savedImgRange 流程，图片照常另起一行插入
+  await resetAndOpen(page, noteId, BASE_MD);
+  await selectOffsets(page, 5, 5);
+  const [fcBlur] = await Promise.all([page.waitForEvent('filechooser'), page.click('.tb[data-md="image"]')]);
+  await fcBlur.setFiles({ name: 'afterblur.png', mimeType: 'image/png', buffer: Buffer.from(PNG_1X1, 'base64') });
+  await page.waitForTimeout(1200);
+  await page.keyboard.press('Control+s');
+  const blurImgSaved = await waitSaved(page, noteId, (c) => /!\[afterblur\]\(/.test(c));
+  check(
+    '图片按钮不回归：选图后仍另起一行插入',
+    /^第一段文字\n\n!\[afterblur\]\(\/attachments\/\d{4}\/\d{2}\/[^)]+\.png\)\n\n第二段文字\n$/.test(blurImgSaved),
+    blurImgSaved
+  );
+
+  // 源码模式：选区在 textarea 里，失焦清理不碰它
+  await resetAndOpen(page, noteId, BASE_MD);
+  await page.locator('#edVditor .vditor-ir pre.vditor-reset').click();
+  await page.keyboard.press('Control+e');
+  await waitSource(page, true);
+  const srcSel = await page.evaluate(() => {
+    const ta = document.querySelector('#srcInput');
+    if (!ta || document.querySelector('#srcPane')?.hidden) return { missing: true };
+    ta.focus();
+    ta.setSelectionRange(0, 5);
+    window.dispatchEvent(new Event('blur'));
+    document.dispatchEvent(new Event('visibilitychange'));
+    return { start: ta.selectionStart, end: ta.selectionEnd, value: ta.value };
+  });
+  check(
+    '源码模式：失焦清理不影响 textarea 自身选区与文本',
+    !srcSel.missing && srcSel.start === 0 && srcSel.end === 5 && srcSel.value === BASE_MD,
+    srcSel
+  );
+  await page.keyboard.press('Control+e');
+  await waitSource(page, false);
+  check(
+    '源码模式返回 IR：内容仍在',
+    await page.evaluate(() => {
+      const el = document.querySelector('#edVditor .vditor-ir pre.vditor-reset');
+      return !!el && el.innerText.includes('第一段文字') && el.innerText.includes('第二段文字');
+    })
+  );
 
   check('全程无控制台错误 / 4xx / 5xx', errors.length === 0, [...new Set(errors)].slice(0, 8));
 
