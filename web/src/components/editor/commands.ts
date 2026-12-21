@@ -64,6 +64,20 @@ function topBlocks(el: HTMLElement): HTMLElement[] {
   })
 }
 
+/**
+ * 不能直接套列表 / 引用 / 标题前缀的块：
+ * Markdown 表格单元格里放不下块级结构，代码块 / 数学块 / HTML 块 / 分割线也不应被改写。
+ */
+function isProtectedBlock(block: HTMLElement): boolean {
+  if (block.tagName === 'TABLE' || block.tagName === 'HR' || block.tagName === 'PRE') return true
+  const dt = block.getAttribute('data-type') || ''
+  return dt === 'code-block' || dt === 'math-block' || dt === 'html-block'
+}
+
+function hasTableBlock(blocks: HTMLElement[]): boolean {
+  return blocks.some(isProtectedBlock)
+}
+
 function selectedBlocks(el: HTMLElement, r: Range): HTMLElement[] {
   const blocks = topBlocks(el)
   if (!blocks.length) return []
@@ -671,6 +685,7 @@ function applyHeading(vd: Vditor, level: number, rArg?: Range | null): void {
   const snap = snapshotCaret(el, r)
   const blocks = selectedBlocks(el, r)
   const lv = Math.max(0, Math.min(5, level))
+  if (hasTableBlock(blocks)) return
   if (!blocks.length) {
     // 空文档：直接生成对应级别的标题块（「正文」在空文档里无需动作）
     if (lv === 0) {
@@ -942,6 +957,7 @@ export function runAction(vd: Vditor, kind: MdAction, arg?: TableSize): void {
     case 'head': {
       const snap = snapshotCaret(el, r)
       const blocks = selectedBlocks(el, r)
+      if (hasTableBlock(blocks)) return
       const md = blocks.length
         ? blocks.map((b) => toggleHead(blockMd(vd, b))).join('\n')
         : toggleHead('')
@@ -974,6 +990,7 @@ export function runAction(vd: Vditor, kind: MdAction, arg?: TableSize): void {
     case 'task': {
       const snap = snapshotCaret(el, r)
       const blocks = selectedBlocks(el, r)
+      if (hasTableBlock(blocks)) return
       const src = blocks.length ? blocks.map((b) => blockMd(vd, b)).join('\n') : ''
       const md = togglePrefix(kind, src)
       replaceBlocks(vd, blocks, md + WBR, false)

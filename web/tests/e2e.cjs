@@ -2119,6 +2119,65 @@ async function main() {
   const backspaceMd = await saveAndGet(page, noteId);
   check('第二项行首 Backspace：变回普通段落，不与上一项合并文字', backspaceMd === '- 甲\n\n乙\n', backspaceMd);
 
+  // 16.6 表格单元格内点击列表 / 引用 / 标题：不得把整张表格改写成列表文本
+  await resetAndOpen(page, noteId, '| 周一 | 周二 |\n| --- | --- |\n| 上午 | 下午 |\n');
+  await putCaretInText('上午', 0);
+  await page.waitForTimeout(80);
+  await pickList('ol');
+  await page.click('.tb[data-md="quote"]');
+  await page.waitForTimeout(300);
+  await page.click('.tb[data-md="head"]');
+  await page.waitForTimeout(150);
+  await page.click('#headMenu [data-level="2"]');
+  await page.waitForTimeout(300);
+  const tableCellState = await page.evaluate(() => {
+    const pre = document.querySelector('#edVditor .vditor-ir pre.vditor-reset');
+    return {
+      tables: pre.querySelectorAll('table').length,
+      blockKinds: [...pre.children].map((e) => e.tagName),
+      hasListOrHeading: !!pre.querySelector('ol,ul,blockquote,h1,h2'),
+      cells: [...pre.querySelectorAll('td,th')].map((x) => x.textContent.trim()),
+    };
+  });
+  const tableCellMd = await saveAndGet(page, noteId);
+  check(
+    '表格单元格点击有序列表 / 引用 / 标题：表格保持完整，不变成列表文本',
+    tableCellState.tables === 1 &&
+      tableCellState.blockKinds.join(',') === 'TABLE' &&
+      !tableCellState.hasListOrHeading &&
+      tableCellState.cells.join('|') === '周一|周二|上午|下午' &&
+      tableCellMd.includes('| 上午 | 下午 |'),
+    { tableCellState, tableCellMd }
+  );
+
+  // 16.7 代码块内点击列表 / 标题：不得把代码块改写成列表
+  await resetAndOpen(page, noteId, '```js\nconst a = 1\n```\n');
+  await putCaretInText('const a = 1', 2);
+  await page.waitForTimeout(80);
+  await pickList('ol');
+  await page.click('.tb[data-md="head"]');
+  await page.waitForTimeout(150);
+  await page.click('#headMenu [data-level="2"]');
+  await page.waitForTimeout(300);
+  const codeBlockState = await page.evaluate(() => {
+    const pre = document.querySelector('#edVditor .vditor-ir pre.vditor-reset');
+    return {
+      blockKinds: [...pre.children].map((e) => e.tagName),
+      hasListOrHeading: !!pre.querySelector('ol,ul,blockquote,h1,h2'),
+      code: (pre.querySelector('code')?.textContent || '').trim(),
+    };
+  });
+  const codeBlockMd = await saveAndGet(page, noteId);
+  check(
+    '代码块内点击有序列表 / 标题：代码块保持完整',
+    codeBlockState.blockKinds.join(',') === 'DIV' &&
+      !codeBlockState.hasListOrHeading &&
+      codeBlockState.code === 'const a = 1' &&
+      codeBlockMd.includes('const a = 1') &&
+      codeBlockMd.includes('```js'),
+    { codeBlockState, codeBlockMd }
+  );
+
   await resetAndOpen(page, noteId, BASE_MD);
 
   check('全程无控制台错误 / 4xx / 5xx', errors.length === 0, [...new Set(errors)].slice(0, 8));
