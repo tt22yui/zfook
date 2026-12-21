@@ -23,8 +23,7 @@ type exportPDFReq struct {
 // exportPDF 把 Markdown 正文在后台渲染成 PDF，直接以附件流返回（前端拿到后触发下载）。
 func (h *handler) exportPDF(w http.ResponseWriter, r *http.Request) {
 	var req exportPDFReq
-	if err := readJSON(r, maxExportBodyBytes, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
+	if !readJSONOrErr(w, r, maxExportBodyBytes, &req) {
 		return
 	}
 	if strings.TrimSpace(req.Content) == "" {

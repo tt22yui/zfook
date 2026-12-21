@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -12,6 +13,9 @@ import (
 	"sync"
 	"time"
 )
+
+// janitorInterval 是后台回收站清理的间隔（测试里会临时调小）。
+var janitorInterval = 6 * time.Hour
 
 var (
 	ErrInvalidID  = errors.New("invalid note id")
@@ -32,6 +36,13 @@ type Store struct {
 	mu   sync.RWMutex
 	mf   *manifest
 	sf   snowGenerator
+
+	// janitorOnce / janitorStop / janitorDone 管后台回收站清理（保活 30 天自动清理，不必等重启）。
+	janitorOnce sync.Once
+	janitorStop chan struct{}
+	// janitorDone 在清理 goroutine 真正退出时关闭，stopJanitor 等它，避免
+	// purgeOnce 落在 Close() 之后（索引已关闭还在写库）。
+	janitorDone chan struct{}
 }
 
 // Open 准备数据目录（notes / attachments / .trash），必要时迁移旧结构，
@@ -86,15 +97,72 @@ func Open(root string) (*Store, error) {
 		idx.Close()
 		return nil, err
 	}
+	s.startJanitor()
 	return s, nil
 }
 
-// Close 关闭索引。
+// Close 停掉后台清理并关闭索引。
 func (s *Store) Close() error {
+	s.stopJanitor()
 	if s.idx != nil {
 		return s.idx.Close()
 	}
 	return nil
+}
+
+/* ---------------- 回收站后台清理 ---------------- */
+
+// startJanitor 起一个低频定时器定期清理过期回收站（TrashKeepDays 天到期）。
+// 只在启动时跑一次的话，长期不重启的实例（NAS / docker restart: unless-stopped）
+// 会一直不清理，与「30 天后自动清理」的承诺不符。
+func (s *Store) startJanitor() {
+	s.janitorOnce.Do(func() {
+		every := janitorInterval
+		if every <= 0 {
+			every = 6 * time.Hour
+		}
+		stop := make(chan struct{})
+		done := make(chan struct{})
+		s.janitorStop = stop
+		s.janitorDone = done
+		go func() {
+			defer close(done)
+			t := time.NewTicker(every)
+			defer t.Stop()
+			for {
+				select {
+				case <-stop:
+					return
+				case <-t.C:
+					s.purgeOnce()
+				}
+			}
+		}()
+	})
+}
+
+// stopJanitor 停掉后台清理，并等清理 goroutine 真正退出（可重复调用）。。
+func (s *Store) stopJanitor() {
+	if s.janitorStop == nil {
+		return
+	}
+	close(s.janitorStop)
+	s.janitorStop = nil
+	if done := s.janitorDone; done != nil {
+		<-done
+		s.janitorDone = nil
+	}
+}
+
+// purgeOnce 跑一次回收站清理：与正常读写同一把写锁，manifest 有变化才回写。
+func (s *Store) purgeOnce() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.purgeExpiredLocked() {
+		if err := s.saveManifestLocked(); err != nil {
+			log.Printf("zfook: 保存 dirs.json 失败（回收站清理）: %v", err)
+		}
+	}
 }
 
 /* ---------------- id / path helpers ---------------- */
@@ -186,6 +254,17 @@ func writeAtomic(path string, data []byte) error {
 		return err
 	}
 	return nil
+}
+
+// fileModTime 取文件真实的修改时间（拿不到时退回 fallback）。
+// 索引对账（syncIndexLocked）是拿索引里记的 mtime 和磁盘文件的 ModTime 比，
+// 所以这里必须用磁盘上的时间，不能用写入前内存里的 time.Now()——否则每次启动都会
+// 判定「mtime 变了」而全量重建索引。
+func fileModTime(path string, fallback time.Time) time.Time {
+	if info, err := os.Stat(path); err == nil {
+		return info.ModTime()
+	}
+	return fallback
 }
 
 /* ---------------- random / filename ---------------- */
@@ -322,7 +401,7 @@ func (s *Store) CreateNote(dir, content string, tags []string, titleOpt ...strin
 	if err := s.saveManifestLocked(); err != nil {
 		return nil, err
 	}
-	if err := s.indexNote(n, now); err != nil {
+	if err := s.indexNote(n, fileModTime(s.notePath(id), now)); err != nil {
 		return nil, err
 	}
 	return n, nil
@@ -417,7 +496,7 @@ func (s *Store) UpdateNote(id, content string, tags []string, title *string) (*N
 	if err := writeAtomic(p, renderNote(n)); err != nil {
 		return nil, err
 	}
-	if err := s.indexNote(n, now); err != nil {
+	if err := s.indexNote(n, fileModTime(p, now)); err != nil {
 		return nil, err
 	}
 	return n, nil

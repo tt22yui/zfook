@@ -8,7 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -164,7 +166,14 @@ func (s *Store) loadManifest() (mf *manifest, missingOrCorrupt bool, err error) 
 	}
 	var m manifest
 	if err := json.Unmarshal(raw, &m); err != nil {
-		log.Printf("zfook: dirs.json 解析失败，按笔记重新生成目录树: %v", err)
+		// 目录层级 / 自定义排序 / 回收站原位置只在 dirs.json 里，笔记正文不会丢但
+		// 这些信息一覆盖就永远找不回来。所以先把损坏的原文件另存一份再重建。
+		backup := p + ".corrupt-" + strconv.FormatInt(time.Now().Unix(), 10)
+		if berr := os.Rename(p, backup); berr != nil {
+			log.Printf("zfook: dirs.json 解析失败（%v），且备份失败（%v），按笔记重新生成目录树", err, berr)
+		} else {
+			log.Printf("zfook: dirs.json 解析失败（%v），原文件已备份到 %s，按笔记重新生成目录树", err, backup)
+		}
 		return newManifest(), true, nil
 	}
 	if m.Folders == nil {

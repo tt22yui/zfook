@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -447,10 +448,10 @@ func TestExportPDF(t *testing.T) {
 	if resp, raw := doRaw(t, "POST", srv.URL+"/api/export/pdf", []byte("{not json"), "application/json"); resp.StatusCode != 400 || !bytes.Contains(raw, []byte("bad_request")) {
 		t.Fatalf("非法 JSON = %d %s", resp.StatusCode, raw)
 	}
-	// 超出体积上限（> 8MB）→ 400
+	// 超出体积上限（> 8MB）→ 413 too_large（与「非法 JSON」的 400 区分开）
 	big := bytes.Repeat([]byte("长"), 5<<20) // 10MB 左右
-	if resp, _ := doRaw(t, "POST", srv.URL+"/api/export/pdf", append(append([]byte(`{"content":"`), big...), []byte(`"}`)...), "application/json"); resp.StatusCode != 400 {
-		t.Fatalf("超大请求体 = %d", resp.StatusCode)
+	if resp, raw := doRaw(t, "POST", srv.URL+"/api/export/pdf", append(append([]byte(`{"content":"`), big...), []byte(`"}`)...), "application/json"); resp.StatusCode != http.StatusRequestEntityTooLarge || !bytes.Contains(raw, []byte("too_large")) {
+		t.Fatalf("超大请求体 = %d %s", resp.StatusCode, raw)
 	}
 	// 只允许 POST：其它方法 405，且响应体是 JSON 错误信封（不是 chi 默认的纯文本）
 	for _, method := range []string{"GET", "PUT", "DELETE", "PATCH"} {
@@ -506,4 +507,147 @@ func min(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// cacheControlFor 的策略：带 hash 的构建产物长缓存，其余一律每次校验。
+func TestCacheControlFor(t *testing.T) {
+	cases := map[string]string{
+		"assets/index-BFkNRJ8b.js":  "public, max-age=31536000, immutable",
+		"assets/index-P8sjtPAf.css": "public, max-age=31536000, immutable",
+		"assets/vditor/index.css":   "public, max-age=31536000, immutable",
+		"favicon.png":               "no-cache",
+		"vditor/dist/index.css":     "no-cache",
+		"index.html":                "no-cache",
+	}
+	for in, want := range cases {
+		if got := cacheControlFor(in); got != want {
+			t.Errorf("cacheControlFor(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// 静态资源缓存头 + 基础安全响应头。
+func TestStaticCacheAndSecurityHeaders(t *testing.T) {
+	srv, _ := newTestServer(t)
+
+	// index.html（根路径 + SPA fallback）必须每次回源校验，否则升级后会拿到旧 index
+	// 指向已经不存在的 hash 资源 → 白屏
+	for _, p := range []string{"/", "/some/spa/route"} {
+		resp, err := http.Get(srv.URL + p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != 200 || !strings.Contains(string(raw), "zfook") {
+			t.Fatalf("%s = %d %q", p, resp.StatusCode, raw)
+		}
+		if cc := resp.Header.Get("Cache-Control"); cc != "no-cache" {
+			t.Fatalf("%s Cache-Control = %q，期望 no-cache", p, cc)
+		}
+	}
+
+	// assets/ 下是带内容 hash 的产物：长缓存
+	resp, err := http.Get(srv.URL + "/assets/a.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("assets status = %d", resp.StatusCode)
+	}
+	if cc := resp.Header.Get("Cache-Control"); cc != "public, max-age=31536000, immutable" {
+		t.Fatalf("assets Cache-Control = %q", cc)
+	}
+
+	// 基础安全响应头（静态资源、API、附件都要带）
+	for _, p := range []string{"/", "/assets/a.js", "/api/health"} {
+		r, err := http.Get(srv.URL + p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Body.Close()
+		if got := r.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Fatalf("%s X-Content-Type-Options = %q", p, got)
+		}
+		if got := r.Header.Get("Referrer-Policy"); got != "same-origin" {
+			t.Fatalf("%s Referrer-Policy = %q", p, got)
+		}
+	}
+}
+
+// 请求体超限统一走 413 too_large（不再是 400 + 英文 "body too large"）。
+func TestRequestBodyTooLarge(t *testing.T) {
+	srv, _ := newTestServer(t)
+
+	// 建一篇笔记拿到 id（PUT 需要）
+	_, out := doJSON(t, "POST", srv.URL+"/api/notes", map[string]any{"dir": "inbox", "content": "小笔记\n正文"})
+	id, _ := out["id"].(string)
+	if id == "" {
+		t.Fatalf("create note: %v", out)
+	}
+
+	big := bytes.Repeat([]byte("a"), 9<<20) // 9MB，超过 8MB 上限
+	body := []byte(`{"content":"` + string(big) + `"}`)
+	for _, tc := range []struct{ name, method, url string }{
+		{"POST /api/notes", "POST", srv.URL + "/api/notes"},
+		{"PUT /api/notes/{id}", "PUT", srv.URL + "/api/notes/" + id},
+		{"POST /api/dirs", "POST", srv.URL + "/api/dirs"},
+	} {
+		resp, raw := doRaw(t, tc.method, tc.url, body, "application/json")
+		if resp.StatusCode != http.StatusRequestEntityTooLarge || !bytes.Contains(raw, []byte("too_large")) {
+			t.Fatalf("%s 超大请求体 = %d %s（期望 413 too_large）", tc.name, resp.StatusCode, raw)
+		}
+	}
+
+	// 小体量但非法 JSON 仍然是 400 bad_request
+	resp, raw := doRaw(t, "POST", srv.URL+"/api/notes", []byte("{oops"), "application/json")
+	if resp.StatusCode != http.StatusBadRequest || !bytes.Contains(raw, []byte("bad_request")) {
+		t.Fatalf("非法 JSON = %d %s", resp.StatusCode, raw)
+	}
+}
+
+// 上传超过 20MB 的合法图片：413 file_too_large（不是「只支持 png/jpg/gif/webp」）。
+func TestUploadTooLarge(t *testing.T) {
+	srv, _ := newTestServer(t)
+
+	data := make([]byte, 21<<20)
+	copy(data, []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a})
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	fw, _ := mw.CreateFormFile("file", "big.png")
+	if _, err := fw.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	mw.Close()
+
+	resp, err := http.Post(srv.URL+"/api/upload", mw.FormDataContentType(), &buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	var out map[string]any
+	_ = json.Unmarshal(raw, &out)
+	if resp.StatusCode != http.StatusRequestEntityTooLarge || errCode(out) != "file_too_large" {
+		t.Fatalf("超大上传 = %d %s（期望 413 file_too_large）", resp.StatusCode, raw)
+	}
+}
+
+// storeErr 的兜底分支不能把原始错误字符串回给客户端（可能带服务器绝对路径）。
+func TestStoreErrHidesInternalDetail(t *testing.T) {
+	w := httptest.NewRecorder()
+	storeErr(w, store.ErrUploadTooLarge)
+	if w.Code != http.StatusRequestEntityTooLarge || !strings.Contains(w.Body.String(), "file_too_large") {
+		t.Fatalf("ErrUploadTooLarge 映射 = %d %s", w.Code, w.Body.String())
+	}
+
+	w2 := httptest.NewRecorder()
+	storeErr(w2, errors.New("open D:\\secret\\notes\\x.md: permission denied"))
+	if w2.Code != http.StatusInternalServerError {
+		t.Fatalf("未分类错误状态码 = %d", w2.Code)
+	}
+	if body := w2.Body.String(); !strings.Contains(body, "internal") || strings.Contains(body, "secret") {
+		t.Fatalf("未分类错误响应泄露了内部细节：%s", body)
+	}
 }

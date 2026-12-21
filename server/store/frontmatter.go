@@ -111,11 +111,19 @@ func (fm frontMatter) serialize(body string) string {
 	var b strings.Builder
 	b.WriteString("---\n")
 	b.WriteString("tags: [")
-	for i, t := range fm.Tags {
-		if i > 0 {
+	first := true
+	for _, t := range fm.Tags {
+		// 兜底再清洗一次：调用方可能绕过 ExtractTags 直接塞标签进来，
+		// 而换行 / 逗号会把 `tags: [...]` 这行写坏，进而截断正文。
+		st := sanitizeTag(t)
+		if st == "" {
+			continue
+		}
+		if !first {
 			b.WriteString(", ")
 		}
-		b.WriteString(t)
+		first = false
+		b.WriteString(st)
 	}
 	b.WriteString("]\n")
 	if t := cleanTitle(fm.Title); t != "" {

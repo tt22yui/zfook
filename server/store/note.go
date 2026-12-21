@@ -122,6 +122,33 @@ func Words(content string) int {
 	return len([]rune(reWord.ReplaceAllString(content, "")))
 }
 
+// sanitizeTag 清洗单个标签值：去掉控制字符（含 \r \n \t）与会被 front matter
+// 解析当成分隔符的 `,` `[` `]`，再去掉首尾空白、前导 `#` 与外层引号。
+// 清洗后为空返回 ""（调用方直接丢弃）。返回非空结果一定可以安全写进
+// `tags: [a, b]` 而不会破坏 front matter（换行会让「---」提前闭合）。
+func sanitizeTag(t string) string {
+	t = strings.TrimSpace(t)
+	if t == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(t))
+	for _, c := range t {
+		switch {
+		case c < 0x20 || c == 0x7f: // 控制字符（\r \n \t 都在内）
+			continue
+		case c == ',' || c == '[' || c == ']':
+			continue
+		default:
+			b.WriteRune(c)
+		}
+	}
+	out := strings.TrimSpace(b.String())
+	out = strings.TrimSpace(strings.TrimLeft(out, "#"))
+	out = strings.TrimSpace(strings.Trim(out, `"'`))
+	return out
+}
+
 // InlineTags 只从正文里提取 #标签（去重，保持出现顺序）。
 func InlineTags(content string) []string {
 	out := make([]string, 0)
@@ -130,7 +157,7 @@ func InlineTags(content string) []string {
 		if len(m) <= 1 {
 			continue
 		}
-		t := strings.TrimSpace(m[1])
+		t := sanitizeTag(m[1])
 		if t == "" || seen[t] {
 			continue
 		}
@@ -141,11 +168,13 @@ func InlineTags(content string) []string {
 }
 
 // ExtractTags 从正文里提取 #标签，与 front matter 里的标签取并集去重。
+// 两侧的标签都先过 sanitizeTag：手写的 front matter 或直接走 API 传进来的
+// 标签可能带换行 / 逗号 / 方括号，不清掉会把整份 front matter 写坏。
 func ExtractTags(content string, fmTags []string) []string {
 	out := make([]string, 0, len(fmTags)+2)
 	seen := map[string]bool{}
 	add := func(t string) {
-		t = strings.TrimSpace(t)
+		t = sanitizeTag(t)
 		if t == "" || seen[t] {
 			return
 		}

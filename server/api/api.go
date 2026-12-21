@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"mime"
 	"net/http"
 	"net/url"
@@ -27,6 +28,7 @@ const Version = "0.1.9"
 func New(s *store.Store, dist fs.FS) http.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
+	r.Use(securityHeaders)
 
 	h := &handler{s: s}
 
@@ -95,6 +97,7 @@ func New(s *store.Store, dist fs.FS) http.Handler {
 					if ct := mime.TypeByExtension(path.Ext(clean)); ct != "" {
 						w.Header().Set("Content-Type", ct)
 					}
+					w.Header().Set("Cache-Control", cacheControlFor(clean))
 					f.Close()
 					fileServer.ServeHTTP(w, r)
 					return
@@ -109,6 +112,8 @@ func New(s *store.Store, dist fs.FS) http.Handler {
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		// index.html 必须每次回源校验：升级后旧的 index 会指向已不存在的 hash 资源
+		w.Header().Set("Cache-Control", "no-cache")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(idx)
 	}
@@ -116,6 +121,26 @@ func New(s *store.Store, dist fs.FS) http.Handler {
 	r.Get("/*", spa)
 
 	return r
+}
+
+// securityHeaders 是全局的基础安全响应头（没有 CSP：Vditor 大量依赖内联 style，
+// 需要单独验证后再加，这里只放不会破坏页面的两项）。
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "same-origin")
+		next.ServeHTTP(w, r)
+	})
+}
+
+// cacheControlFor 返回静态资源的缓存策略：
+// assets/ 下是 Vite 产出的带内容 hash 的文件，可以长期缓存；其余（favicon、vditor 资源等）
+// 没有 hash，必须每次校验，避免升级后拿到旧文件。
+func cacheControlFor(clean string) string {
+	if strings.HasPrefix(clean, "assets/") {
+		return "public, max-age=31536000, immutable"
+	}
+	return "no-cache"
 }
 
 type handler struct {
@@ -152,12 +177,19 @@ func storeErr(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusConflict, "dir_not_empty", "目录非空，请先移走或删除其中的内容")
 	case errors.Is(err, store.ErrUnsupportedUpload):
 		writeErr(w, http.StatusBadRequest, "unsupported_file", "只支持 png / jpg / gif / webp 图片")
+	case errors.Is(err, store.ErrUploadTooLarge):
+		writeErr(w, http.StatusRequestEntityTooLarge, "file_too_large", "图片不能超过 20MB")
 	case errors.Is(err, store.ErrEmptyUpload):
 		writeErr(w, http.StatusBadRequest, "empty_file", "文件为空")
 	default:
-		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		// 未分类错误只写服务端日志：err.Error() 可能带出服务器的绝对路径等信息
+		log.Printf("zfook: 内部错误: %v", err)
+		writeErr(w, http.StatusInternalServerError, "internal", "服务器内部错误")
 	}
 }
+
+// errBodyTooLarge 请求体超过上限。调用方用 readJSONOrErr 把它映射成 413。
+var errBodyTooLarge = errors.New("body too large")
 
 func readJSON(r *http.Request, maxBytes int64, dst any) error {
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
@@ -165,7 +197,7 @@ func readJSON(r *http.Request, maxBytes int64, dst any) error {
 		return err
 	}
 	if int64(len(body)) > maxBytes {
-		return fmt.Errorf("body too large")
+		return errBodyTooLarge
 	}
 	if len(strings.TrimSpace(string(body))) == 0 {
 		return nil
@@ -174,6 +206,21 @@ func readJSON(r *http.Request, maxBytes int64, dst any) error {
 		return fmt.Errorf("invalid json: %w", err)
 	}
 	return nil
+}
+
+// readJSONOrErr 读 JSON 请求体并顺便把错误写成 HTTP 响应：
+// 超限 → 413 too_large，其余（非法 JSON 等）→ 400 bad_request。
+// 返回 false 表示已经写过错误响应，调用方直接 return 即可。
+func readJSONOrErr(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any) bool {
+	if err := readJSON(r, maxBytes, dst); err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "too_large", "请求内容过大")
+			return false
+		}
+		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
+		return false
+	}
+	return true
 }
 
 func wildcardID(r *http.Request) string {
@@ -251,8 +298,7 @@ type createReq struct {
 
 func (h *handler) createNote(w http.ResponseWriter, r *http.Request) {
 	var req createReq
-	if err := readJSON(r, 8<<20, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
+	if !readJSONOrErr(w, r, 8<<20, &req) {
 		return
 	}
 	n, err := h.s.CreateNote(req.Dir, req.Content, req.Tags, req.Title)
@@ -280,8 +326,7 @@ type updateReq struct {
 
 func (h *handler) updateNote(w http.ResponseWriter, r *http.Request) {
 	var req updateReq
-	if err := readJSON(r, 8<<20, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
+	if !readJSONOrErr(w, r, 8<<20, &req) {
 		return
 	}
 	var tags []string
@@ -313,8 +358,7 @@ func (h *handler) moveNote(w http.ResponseWriter, r *http.Request) {
 		Dir   string `json:"dir"`
 		Index int    `json:"index"`
 	}
-	if err := readJSON(r, 1<<20, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
+	if !readJSONOrErr(w, r, 1<<20, &req) {
 		return
 	}
 	n, err := h.s.MoveNote(req.ID, req.Dir, req.Index)
@@ -331,8 +375,7 @@ func (h *handler) moveDir(w http.ResponseWriter, r *http.Request) {
 		Parent string `json:"parent"`
 		Index  int    `json:"index"`
 	}
-	if err := readJSON(r, 1<<20, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
+	if !readJSONOrErr(w, r, 1<<20, &req) {
 		return
 	}
 	newPath, err := h.s.MoveDir(req.Path, req.Parent, req.Index)
@@ -347,8 +390,7 @@ func (h *handler) createDir(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Path string `json:"path"`
 	}
-	if err := readJSON(r, 1<<20, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
+	if !readJSONOrErr(w, r, 1<<20, &req) {
 		return
 	}
 	clean, err := h.s.CreateDir(req.Path)
@@ -371,8 +413,7 @@ func (h *handler) renameDir(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		To string `json:"to"`
 	}
-	if err := readJSON(r, 1<<20, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
+	if !readJSONOrErr(w, r, 1<<20, &req) {
 		return
 	}
 	to, err := h.s.RenameDir(wildcardID(r), req.To)
@@ -405,8 +446,7 @@ func (h *handler) restoreTrash(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ID string `json:"id"`
 	}
-	if err := readJSON(r, 1<<20, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
+	if !readJSONOrErr(w, r, 1<<20, &req) {
 		return
 	}
 	n, err := h.s.RestoreTrash(req.ID)
@@ -484,7 +524,13 @@ func (h *handler) upload(w http.ResponseWriter, r *http.Request) {
 	if f, hdr, err := r.FormFile("file"); err == nil {
 		defer f.Close()
 		name = hdr.Filename
-		data, _ = io.ReadAll(f)
+		var rerr error
+		data, rerr = io.ReadAll(f)
+		if rerr != nil {
+			// 读一半失败（连接断了 / 超过 MaxBytesReader 上限）：不能把半截数据当图片存下去
+			writeErr(w, http.StatusBadRequest, "bad_request", "读取上传文件失败")
+			return
+		}
 	} else if r.MultipartForm != nil {
 		// 退而求其次：取第一个上传文件
 	outer:
@@ -495,8 +541,12 @@ func (h *handler) upload(w http.ResponseWriter, r *http.Request) {
 				if err != nil {
 					continue
 				}
-				data, _ = io.ReadAll(file)
+				data, err = io.ReadAll(file)
 				file.Close()
+				if err != nil {
+					writeErr(w, http.StatusBadRequest, "bad_request", "读取上传文件失败")
+					return
+				}
 				break outer
 			}
 		}

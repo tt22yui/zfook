@@ -2,8 +2,10 @@ package store
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -65,9 +67,9 @@ func TestTitleAndTags(t *testing.T) {
 		"# 标题\n正文":            "标题",
 		"> 引用首行":              "引用首行",
 		"- 列表首行":              "列表首行",
-		"- [ ] 任务首行":           "任务首行",
-		"- [x] 已完成任务":          "已完成任务",
-		"1. [ ] 有序任务":          "有序任务",
+		"- [ ] 任务首行":          "任务首行",
+		"- [x] 已完成任务":         "已完成任务",
+		"1. [ ] 有序任务":         "有序任务",
 		"1. 有序首行":             "有序首行",
 		"[链接](http://x) 首行":   "链接 首行",
 		"\n\n  第二行才是标题  \n后面": "第二行才是标题",
@@ -749,6 +751,16 @@ func TestManifestReconcileSelfHeal(t *testing.T) {
 	if tree[0].Count != 2 {
 		t.Fatalf("rebuilt tree inbox count = %d", tree[0].Count)
 	}
+
+	// 损坏的原文件必须留一份备份：目录层级 / 排序 / 回收站归属只在 dirs.json 里，
+	// 覆盖掉就永远找不回来，至少得让人能手抄回来。
+	backups, _ := filepath.Glob(mfPath + ".corrupt-*")
+	if len(backups) != 1 {
+		t.Fatalf("dirs.json 损坏后应保留一份备份，实际 %v", backups)
+	}
+	if got, err := os.ReadFile(backups[0]); err != nil || string(got) != "{broken" {
+		t.Fatalf("备份内容不对: %q err=%v", got, err)
+	}
 }
 
 func TestUIAndUpload(t *testing.T) {
@@ -770,5 +782,162 @@ func TestUIAndUpload(t *testing.T) {
 	}
 	if _, err := s.SaveUpload("x.exe", []byte("plain text")); err == nil {
 		t.Fatalf("non-image upload must be rejected")
+	}
+	// 超过 20MB 的合法图片：要和「格式不支持」区分开，返回 ErrUploadTooLarge
+	big := make([]byte, maxUploadBytes+1)
+	copy(big, png)
+	if _, err := s.SaveUpload("big.png", big); !errors.Is(err, ErrUploadTooLarge) {
+		t.Fatalf("oversize upload err = %v，期望 ErrUploadTooLarge", err)
+	}
+}
+
+// TestIndexMtimeMatchesDisk 索引里记的 mtime 必须等于磁盘文件的 mtime。
+// 之前写的是写入前内存里的 time.Now()，比文件 mtime 早几毫秒，导致每次启动
+// syncIndexLocked 都判定「mtime 变了」而把所有笔记全量重建一遍。
+func TestIndexMtimeMatchesDisk(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := s.CreateNote("inbox", "第一篇\n\n正文", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	notePath := filepath.Join(dir, NotesDirName, n.ID+".md")
+	info, err := os.Stat(notePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.idx.indexedMtimes()[n.ID]; got != info.ModTime().UnixNano() {
+		t.Fatalf("CreateNote 后索引 mtime = %d，磁盘 mtime = %d（应相等）", got, info.ModTime().UnixNano())
+	}
+
+	if _, err := s.UpdateNote(n.ID, "改过\n\n正文", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	info, err = os.Stat(notePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.idx.indexedMtimes()[n.ID]; got != info.ModTime().UnixNano() {
+		t.Fatalf("UpdateNote 后索引 mtime = %d，磁盘 mtime = %d（应相等）", got, info.ModTime().UnixNano())
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 重新打开：对账之后索引里依然等于磁盘 mtime（说明不需要靠重建来「追上」）
+	s2, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	info, err = os.Stat(notePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s2.idx.indexedMtimes()[n.ID]; got != info.ModTime().UnixNano() {
+		t.Fatalf("重新打开后索引 mtime = %d，磁盘 mtime = %d（应相等）", got, info.ModTime().UnixNano())
+	}
+	if hits, err := s2.Search("改过", 5); err != nil || len(hits) != 1 {
+		t.Fatalf("重开后可搜索: hits=%v err=%v", hits, err)
+	}
+}
+
+// TestTrashJanitorPurgesExpired 后台定时清理：不重启进程也能把到期的回收站笔记删掉。
+func TestTrashJanitorPurgesExpired(t *testing.T) {
+	dir := t.TempDir()
+	oldInterval := janitorInterval
+	janitorInterval = 20 * time.Millisecond
+	defer func() { janitorInterval = oldInterval }()
+
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	n, err := s.CreateNote("inbox", "到期该清理的笔记", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DeleteNote(n.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 把回收站文件里的 deleted 时间改成 31 天前，等后台 janitor 自己来清
+	p := filepath.Join(dir, TrashDirName, n.ID+".md")
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-(TrashKeepDays + 1) * 24 * time.Hour).Format(time.RFC3339)
+	patched := regexp.MustCompile(`(?m)^deleted: .*$`).ReplaceAllString(string(raw), "deleted: "+oldTime)
+	if patched == string(raw) {
+		t.Fatalf("回收站文件里没有 deleted 字段：%q", raw)
+	}
+	if err := os.WriteFile(p, []byte(patched), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, err := os.Stat(p); errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("过期回收站文件没被后台清理删掉")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// manifest 里的回收站条目也要一起清掉，否则 ListTrash / 恢复会看到幽灵条目
+	s.mu.RLock()
+	_, still := s.mf.Trash[n.ID]
+	s.mu.RUnlock()
+	if still {
+		t.Fatalf("manifest 里的回收站条目没被清掉")
+	}
+	if items, err := s.ListTrash(); err != nil || len(items) != 0 {
+		t.Fatalf("清理后回收站应为空: items=%v err=%v", items, err)
+	}
+}
+
+// TestTagSanitizeKeepsFrontMatterIntact 非法标签（换行 / 逗号 / 方括号）不能把
+// front matter 写坏——写坏的话下次读取会在「---」处提前闭合，正文被截断。
+func TestTagSanitizeKeepsFrontMatterIntact(t *testing.T) {
+	s := newTestStore(t)
+	body := "标题行\n\n正文 #正常标签 结尾"
+	n, err := s.CreateNote("inbox", body, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := []string{"a\n---\nb", "带,逗号", "带[方括号]", "#带井号", "   ", "带\t制表符", "正常标签"}
+	up, err := s.UpdateNote(n.ID, body, bad, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(up.Tags) == 0 {
+		t.Fatalf("标签被清空了：%v", up.Tags)
+	}
+	for _, tag := range up.Tags {
+		if tag == "" || strings.ContainsAny(tag, "\r\n\t,[]") || strings.HasPrefix(tag, "#") {
+			t.Fatalf("标签没被清洗干净：%q", tag)
+		}
+	}
+	// 关键：正文必须原封不动
+	got, err := s.ReadNote(n.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Content != body {
+		t.Fatalf("正文被 front matter 污染：%q，期望 %q", got.Content, body)
+	}
+	raw, err := os.ReadFile(filepath.Join(s.Root, NotesDirName, n.ID+".md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(raw), "\n---\n") != 1 {
+		t.Fatalf("front matter 结构被破坏：%q", raw)
 	}
 }
