@@ -1978,6 +1978,149 @@ async function main() {
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.waitForTimeout(600);
 
+  console.log('\n[16] 编辑器交互对齐主流：空行 / 空文档 / 失焦工具条 / 光标 / 表格 / 列表键盘');
+  const putCaretInText = (text, offset) =>
+    page.evaluate(
+      ({ text, offset }) => {
+        const el = document.querySelector('#edVditor .vditor-ir pre.vditor-reset');
+        el.focus();
+        const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, {
+          acceptNode(n) {
+            if (n.parentElement && n.parentElement.closest('.vditor-ir__marker')) return NodeFilter.FILTER_REJECT;
+            return n.nodeValue.includes(text) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+          },
+        });
+        const n = walker.nextNode();
+        if (!n) return false;
+        const r = document.createRange();
+        r.setStart(n, n.nodeValue.indexOf(text) + offset);
+        r.collapse(true);
+        const s = getSelection();
+        s.removeAllRanges();
+        s.addRange(r);
+        return true;
+      },
+      { text, offset }
+    );
+  const pickList = async (kind) => {
+    await page.click('.tb[data-md="list"]');
+    await page.waitForTimeout(150);
+    await page.click(`#listMenu [data-kind="${kind}"]`);
+    await page.waitForTimeout(300);
+  };
+
+  // 16.1 空行点击列表 / 引用：直接出现空列表项，输入文字后落盘
+  await resetAndOpen(page, noteId, '第一段\n\n第二段\n');
+  await selectOffsets(page, 3, 3);
+  await page.keyboard.press('Enter');
+  await page.waitForTimeout(250);
+  await pickList('ul');
+  const emptyLi = await page.evaluate(() => {
+    const lis = document.querySelectorAll('#edVditor .vditor-ir pre.vditor-reset > ul > li');
+    return lis.length === 1 && lis[0].textContent.trim() === '';
+  });
+  await page.keyboard.type('条目');
+  await page.waitForTimeout(250);
+  const emptyLineMd = await saveAndGet(page, noteId);
+  check(
+    '空行点击无序列表：显示空列表项，输入后可落盘',
+    emptyLi && emptyLineMd === '第一段\n\n- 条目\n\n第二段\n',
+    { emptyLi, emptyLineMd }
+  );
+
+  // 16.2 空文档新草稿点有序列表：不用先输入文字
+  await resetAndOpen(page, noteId, '基线\n');
+  await page.click('#newBtn');
+  await page.waitForTimeout(600);
+  await pickList('ol');
+  const draftOl = await page.evaluate(() => {
+    const li = document.querySelector('#edVditor .vditor-ir pre.vditor-reset > ol > li');
+    return !!li && li.textContent.trim() === '';
+  });
+  await page.keyboard.type('第一项');
+  await page.keyboard.press('Enter');
+  await page.keyboard.type('第二项');
+  await page.waitForTimeout(300);
+  const draftOlItems = await page.evaluate(() =>
+    [...document.querySelectorAll('#edVditor .vditor-ir pre.vditor-reset > ol > li')].map((li) => li.textContent.trim())
+  );
+  check(
+    '新草稿空文档点击有序列表：直接生成序号并可续写',
+    draftOl && draftOlItems.join('|') === '第一项|第二项',
+    { draftOl, draftOlItems }
+  );
+
+  // 16.3 焦点在标题栏时点工具条：恢复上次编辑光标并生效
+  await resetAndOpen(page, noteId, '目标文字\n');
+  await putCaretInText('目标文字', 2);
+  await page.waitForTimeout(80);
+  await page.click('#noteTitle');
+  await page.waitForTimeout(150);
+  await pickList('ul');
+  const blurredCaret = await page.evaluate(() => {
+    const s = getSelection();
+    if (!s.rangeCount) return null;
+    const r = s.getRangeAt(0);
+    return { offset: r.startOffset, collapsed: r.collapsed };
+  });
+  const blurredMd = await saveAndGet(page, noteId);
+  check(
+    '焦点在标题栏时点列表仍生效，并保持上次光标偏移',
+    blurredMd === '- 目标文字\n' && blurredCaret && blurredCaret.collapsed && blurredCaret.offset === 2,
+    { blurredMd, blurredCaret }
+  );
+
+  // 16.4 空行插入表格：渲染为表格而不是裸 Markdown 文本，占位可直接输入替换
+  await resetAndOpen(page, noteId, '第一段\n\n第二段\n');
+  await selectOffsets(page, 3, 3);
+  await page.keyboard.press('Enter');
+  await page.waitForTimeout(250);
+  await page.click('.tb[data-md="table"]');
+  await page.waitForTimeout(150);
+  await page.click('#tableMenu .tcell[data-r="2"][data-c="2"]');
+  await page.waitForTimeout(300);
+  const tableState = await page.evaluate(() => {
+    const pre = document.querySelector('#edVditor .vditor-ir pre.vditor-reset');
+    return {
+      table: !!pre.querySelector('table'),
+      raw: pre.innerText.includes('| 列 1'),
+      selected: getSelection().toString(),
+    };
+  });
+  await page.keyboard.type('A');
+  await page.waitForTimeout(250);
+  const tableMd = await saveAndGet(page, noteId);
+  check(
+    '空行插入表格：渲染为表格、无裸 Markdown 文本、占位可直接替换',
+    tableState.table && !tableState.raw && tableState.selected === '列 1' && tableMd.startsWith('第一段\n') && tableMd.includes('| A | 列 2 |'),
+    { tableState, tableMd }
+  );
+
+  // 16.5 列表键盘：Tab / Shift+Tab 缩进，行首 Backspace 取消列表不吞并
+  await resetAndOpen(page, noteId, '- 父项\n- 子项\n');
+  await putCaretInText('子项', 2);
+  await page.waitForTimeout(80);
+  await page.keyboard.press('Tab');
+  await page.waitForTimeout(300);
+  const indentMd = await saveAndGet(page, noteId);
+  await page.keyboard.press('Shift+Tab');
+  await page.waitForTimeout(300);
+  const outdentMd = await saveAndGet(page, noteId);
+  check(
+    '列表项末尾按 Tab 缩进、Shift+Tab 反缩进',
+    indentMd === '- 父项\n  - 子项\n' && outdentMd === '- 父项\n- 子项\n',
+    { indentMd, outdentMd }
+  );
+  await resetAndOpen(page, noteId, '- 甲\n- 乙\n');
+  await putCaretInText('乙', 0);
+  await page.waitForTimeout(80);
+  await page.keyboard.press('Backspace');
+  await page.waitForTimeout(300);
+  const backspaceMd = await saveAndGet(page, noteId);
+  check('第二项行首 Backspace：变回普通段落，不与上一项合并文字', backspaceMd === '- 甲\n\n乙\n', backspaceMd);
+
+  await resetAndOpen(page, noteId, BASE_MD);
+
   check('全程无控制台错误 / 4xx / 5xx', errors.length === 0, [...new Set(errors)].slice(0, 8));
 
   console.log(`\n结果：${passed} 通过，${failed} 失败`);

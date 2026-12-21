@@ -19,7 +19,15 @@ import type { Note } from '../types'
 import { api as http } from '../api'
 import { isMobile } from '../lib/viewport'
 import { fullTime, words } from '../lib/utils'
-import { insertImage, runAction, type MdAction, type TableSize } from './editor/commands'
+import {
+  handleListBackspace,
+  handleListTab,
+  insertImage,
+  rememberEditorSelection,
+  runAction,
+  type MdAction,
+  type TableSize,
+} from './editor/commands'
 
 const mountRef = ref<HTMLElement | null>(null)
 const tagInput = ref('')
@@ -271,6 +279,42 @@ function clearEditorSelection() {
   if (sel) sel.removeAllRanges()
 }
 
+/** 持续记录编辑区最近一次选区（点标题栏 / 标签等失焦后再点工具条可恢复到上次光标） */
+function onSelectionChange() {
+  if (!ready || !vd || state.sourceMode) return
+  rememberEditorSelection(irRootEl())
+}
+
+/**
+ * 捕获阶段处理列表键盘交互（先于 Vditor 自己的 keydown）：
+ * Tab / Shift+Tab 任意光标位置都能缩进 / 反缩进当前列表项；
+ * 行首 Backspace 取消列表标记而不是与上一项合并文字。
+ */
+function onEditorKeydownCapture(e: KeyboardEvent) {
+  if (!ready || !vd || state.sourceMode || !state.note || e.isComposing) return
+  if (isMobile.value && locked.value) return
+  if (e.ctrlKey || e.metaKey || e.altKey) return
+  if (e.key === 'Tab') {
+    if (handleListTab(vd, e.shiftKey)) {
+      e.preventDefault()
+      e.stopPropagation()
+    }
+    return
+  }
+  if (e.key === 'Backspace' && !e.shiftKey) {
+    if (handleListBackspace(vd)) {
+      e.preventDefault()
+      e.stopPropagation()
+    }
+  }
+}
+
+/** 鼠标 / 键盘操作后立刻记下光标，避免紧接着点标题栏时 selectionchange 还没来得及触发 */
+function onEditorCaretSettled() {
+  if (!ready || !vd || state.sourceMode) return
+  rememberEditorSelection(irRootEl())
+}
+
 /** 切到别的应用 / 标签页 / 页面被隐藏：把编辑器里残留的选区一并清掉 */
 function onWindowBlur() {
   clearEditorSelection()
@@ -396,7 +440,8 @@ function onEditorFocusOut(e: FocusEvent) {
   if (!root) return
   const next = e.relatedTarget as Node | null
   if (next && root.contains(next)) return
-  // 焦点离开编辑器：先清掉残留选区（回来时不再整片高亮），再落盘一次
+  // 焦点离开编辑器：先记下最后的编辑光标（下次点工具条能接着用），清掉残留选区，再落盘一次
+  if (!state.sourceMode) rememberEditorSelection(irRootEl())
   clearEditorSelection()
   // 手机端：焦点离开就回到锁定只读态（再点一下才继续写）
   if (isMobile.value && !locked.value) {
@@ -411,8 +456,13 @@ onMounted(() => {
   window.addEventListener('resize', onWinResize)
   window.addEventListener('blur', onWindowBlur)
   document.addEventListener('visibilitychange', onVisibilityChange)
+  document.addEventListener('selectionchange', onSelectionChange)
   if (!mountRef.value) return
   mountRef.value.addEventListener('focusout', onEditorFocusOut)
+  mountRef.value.addEventListener('keyup', onEditorCaretSettled)
+  mountRef.value.addEventListener('mouseup', onEditorCaretSettled)
+  // 捕获阶段：列表项 Tab / 行首 Backspace 先于 Vditor 原生按键处理
+  mountRef.value.addEventListener('keydown', onEditorKeydownCapture, true)
   // 捕获阶段：锁定态下任何点击都先走「解锁 + 定位光标」
   mountRef.value.addEventListener('click', onLockedClick, true)
   const theme = resolvedTheme()
@@ -581,7 +631,11 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', onWinResize)
   window.removeEventListener('blur', onWindowBlur)
   document.removeEventListener('visibilitychange', onVisibilityChange)
+  document.removeEventListener('selectionchange', onSelectionChange)
   mountRef.value?.removeEventListener('focusout', onEditorFocusOut)
+  mountRef.value?.removeEventListener('keyup', onEditorCaretSettled)
+  mountRef.value?.removeEventListener('mouseup', onEditorCaretSettled)
+  mountRef.value?.removeEventListener('keydown', onEditorKeydownCapture, true)
   mountRef.value?.removeEventListener('click', onLockedClick, true)
   bindEditor(null)
   ready = false
