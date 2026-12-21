@@ -136,7 +136,15 @@ End-to-end acceptance: start the server pointed at a temporary data directory, t
 > PDF export goes through `POST /api/export/pdf`: the server lays the Markdown out as an A4
 > document (`server/pdf`, with NotoSansSC embedded; images are read from the local
 > `attachments/` only) and the browser downloads the `.pdf` directly — no print dialog.
+> Emoji in the body are drawn as embedded Twemoji bitmaps (no network access at render time).
 
 ## License
 
 [Apache License 2.0](LICENSE)
+
+### Third-party assets
+
+- Noto Sans SC (`server/pdf/fonts/`): SIL Open Font License 1.1, see `server/pdf/fonts/OFL.txt`.
+- Twemoji graphics (`server/pdf/emoji/`, used to render emoji inside exported PDFs):
+  Copyright 2020 Twitter, Inc and other contributors, graphics licensed under **CC-BY 4.0**,
+  see `server/pdf/emoji/LICENSE-GRAPHICS`.

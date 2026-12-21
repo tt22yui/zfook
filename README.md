@@ -130,7 +130,15 @@ cd web && npm install && npm run dev
 >
 > 导出 PDF 走 `POST /api/export/pdf`：后台把 Markdown 排成 A4 文档（`server/pdf`，内嵌
 > 思源黑体 NotoSansSC，图片只读本地 `attachments/`），直接下载 `.pdf`，不弹打印对话框。
+> 正文里的 emoji 会按 Twemoji 位图原样贴进 PDF（不联网、资源内嵌）。
 
 ## License
 
 [Apache License 2.0](LICENSE)
+
+### 第三方资源
+
+- 思源黑体 Noto Sans SC（`server/pdf/fonts/`）：SIL Open Font License 1.1，见
+  `server/pdf/fonts/OFL.txt`。
+- Twemoji 图形（`server/pdf/emoji/`，用于在 PDF 里渲染 emoji）：Copyright 2020 Twitter, Inc
+  and other contributors，图形按 **CC-BY 4.0** 授权，见 `server/pdf/emoji/LICENSE-GRAPHICS`。
