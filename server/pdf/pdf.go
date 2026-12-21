@@ -187,6 +187,10 @@ type renderer struct {
 	// （例如超高表格行溢出页底、超多列表格文字越出右边距）。
 	lowestDrawn float64
 	widestText  float64
+
+	// emojiImgs 本次渲染里各 emoji 位图的注册状态（name → 是否可用），
+	// 同一个 emoji 只读盘 + 注册一次。
+	emojiImgs map[string]bool
 }
 
 // noteBottom 记录绘制到达的最低纵向位置（mm）。

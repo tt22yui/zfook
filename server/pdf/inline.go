@@ -4,6 +4,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/rivo/uniseg"
 	"github.com/yuin/goldmark/ast"
 	extensionast "github.com/yuin/goldmark/extension/ast"
 	"github.com/yuin/goldmark/util"
@@ -31,9 +32,12 @@ type span struct {
 }
 
 // lineSpan 是排好行后的一段文本（同一行里样式不同的片段）。
+// emoji != "" 时这段不是文字而是一张 emoji 位图，emojiW 是它在行里的绘制宽度（mm）。
 type lineSpan struct {
-	text  string
-	flags spanFlags
+	text   string
+	flags  spanFlags
+	emoji  string
+	emojiW float64
 }
 
 // 行首禁则：这些标点不能出现在行首，排版时与前一个词元合并。
@@ -150,17 +154,23 @@ func isWide(c rune) bool {
 
 /* ---------------- 词元化与折行 ---------------- */
 
-// token 是不可再分的排版单元：一个全角字符、一个西文单词或一个空白。
+// token 是不可再分的排版单元：一个全角字符、一个西文单词、一个空白
+// 或一个 emoji（emoji != "" 时代替文字，由词元宽度与贴图渲染负责）。
 type token struct {
 	text  string
 	flags spanFlags
-	space bool // 纯空白词元：行首丢弃，行尾悬浮时丢弃
+	space bool   // 纯空白词元：行首丢弃，行尾悬浮时丢弃
+	emoji string // emoji 资源名（不为空时 text 为空，绘制阶段贴位图）
 }
 
 // buildTokens 把同样式片段切成可断行的词元序列。
-// 所有进入排版的文字都在这里统一过滤非 BMP 字符（emoji / 生僻字），
-// 保证词元、宽度、发给 fpdf 的字符串里都不会出现 r > 0xFFFF 的字符。
-func buildTokens(spans []span) []token {
+// 普通文字在这里统一过滤非 BMP 字符（生僻字等），保证词元、宽度、发给 fpdf 的
+// 字符串里都不会出现 r > 0xFFFF 的字符；Twemoji 收录的 emoji 则转成 emoji 词元贴图。
+func buildTokens(spans []span) []token { return buildTokensWith(spans, true) }
+
+// buildTokensWith 同 buildTokens；allowEmoji=false 时不做 emoji 识别
+// （代码块保持原样：emoji 按非 BMP 字符丢掉，不贴图）。
+func buildTokensWith(spans []span, allowEmoji bool) []token {
 	out := make([]token, 0, len(spans)*2)
 	glue := false // 上一个字符是开括号 / 开引号：禁止在其后断行
 
@@ -171,20 +181,16 @@ func buildTokens(spans []span) []token {
 		out = append(out, token{text: text, flags: flags})
 	}
 	merge := func(text string, flags spanFlags) {
-		if n := len(out); n > 0 && out[n-1].text != "\n" && !out[n-1].space {
+		if n := len(out); n > 0 && out[n-1].text != "\n" && !out[n-1].space && out[n-1].emoji == "" {
 			out[n-1].text += text
 			return
 		}
 		add(text, flags)
 	}
 
-	for _, s := range spans {
-		if s.flags&flagHardBreak != 0 {
-			add("\n", s.flags)
-			glue = false
-			continue
-		}
-		rs := []rune(sanitizeText(s.text))
+	// emitText 把一段纯文字切成词元（全角逐字、西文按词、空白压缩）。
+	emitText := func(text string, flags spanFlags) {
+		rs := []rune(text)
 		for i := 0; i < len(rs); {
 			c := rs[i]
 			if unicode.IsSpace(c) {
@@ -193,8 +199,8 @@ func buildTokens(spans []span) []token {
 					j++
 				}
 				// 连续空白压成一个空格词元；行首（前面没有内容）不产生词元
-				if n := len(out); n > 0 && !out[n-1].space && out[n-1].text != "\n" {
-					out = append(out, token{text: " ", flags: s.flags, space: true})
+				if n := len(out); n > 0 && !out[n-1].space && out[n-1].text != "\n" && out[n-1].emoji == "" {
+					out = append(out, token{text: " ", flags: flags, space: true})
 				}
 				glue = false
 				i = j
@@ -202,9 +208,9 @@ func buildTokens(spans []span) []token {
 			}
 			if isWide(c) {
 				if glue || strings.ContainsRune(noBreakBefore, c) {
-					merge(string(c), s.flags)
+					merge(string(c), flags)
 				} else {
-					add(string(c), s.flags)
+					add(string(c), flags)
 				}
 				glue = strings.ContainsRune(noBreakAfter, c)
 				i++
@@ -217,12 +223,45 @@ func buildTokens(spans []span) []token {
 			}
 			word := string(rs[i:j])
 			if glue || strings.IndexByte(noBreakBefore, word[0]) >= 0 {
-				merge(word, s.flags)
+				merge(word, flags)
 			} else {
-				add(word, s.flags)
+				add(word, flags)
 			}
 			glue = strings.IndexByte(noBreakAfter, word[len(word)-1]) >= 0
 			i = j
+		}
+	}
+
+	for _, s := range spans {
+		if s.flags&flagHardBreak != 0 {
+			add("\n", s.flags)
+			glue = false
+			continue
+		}
+		// 纯 ASCII 不可能有 emoji（键帽 / 变体选择符 / ZWJ 都是非 ASCII），直接走老路
+		if !allowEmoji || !mayContainEmoji(s.text) {
+			emitText(sanitizeText(s.text), s.flags)
+			continue
+		}
+		// 按 grapheme cluster 切：emoji 组合（肤色 / ZWJ / 键帽 / 国旗）必须整簇判断
+		var buf strings.Builder
+		gr := uniseg.NewGraphemes(s.text)
+		for gr.Next() {
+			cl := gr.Str()
+			if name := emojiAssetName(cl); name != "" {
+				if buf.Len() > 0 {
+					emitText(sanitizeText(buf.String()), s.flags)
+					buf.Reset()
+				}
+				// emoji 词元独立成 token：不参与 merge，也不受禁则粘连
+				out = append(out, token{emoji: name, flags: s.flags})
+				glue = false
+				continue
+			}
+			buf.WriteString(cl)
+		}
+		if buf.Len() > 0 {
+			emitText(sanitizeText(buf.String()), s.flags)
 		}
 	}
 	return out
@@ -254,6 +293,28 @@ func (r *renderer) wrapTokens(tokens []token, base, maxWidth float64) [][]lineSp
 			continue
 		}
 		style, size := r.spanFont(t.flags, base)
+		// emoji 词元：宽度 = 字号 × 1.12，按普通词元参与断行；不参与 hardSplit。
+		// 极窄容器（超多列表格的列）连一个 emoji 都放不下时，等比缩小绘制宽度到可用宽，
+		// 保证既不越框也一定推进（不死循环）。
+		if t.emoji != "" {
+			w := r.emojiWidth(size)
+			if w > maxWidth {
+				w = maxWidth
+			}
+			if curW+w <= maxWidth || len(cur) == 0 {
+				cur = append(cur, lineSpan{emoji: t.emoji, emojiW: w, flags: t.flags})
+				curW += w
+				i++
+				continue
+			}
+			if hasContent(cur) {
+				flush()
+			} else {
+				cur = cur[:0]
+				curW = 0
+			}
+			continue
+		}
 		w := r.textWidth(t.text, style, size)
 		if t.space {
 			// 行首空白丢弃；放不下的行尾空白也丢弃
@@ -261,13 +322,13 @@ func (r *renderer) wrapTokens(tokens []token, base, maxWidth float64) [][]lineSp
 				i++
 				continue
 			}
-			cur = appendLineSpan(cur, t)
+			cur = appendLineSpan(cur, t, 0)
 			curW += w
 			i++
 			continue
 		}
 		if curW+w <= maxWidth {
-			cur = appendLineSpan(cur, t)
+			cur = appendLineSpan(cur, t, 0)
 			curW += w
 			i++
 			continue
@@ -288,7 +349,7 @@ func (r *renderer) wrapTokens(tokens []token, base, maxWidth float64) [][]lineSp
 			if k > 0 {
 				flush()
 			}
-			cur = appendLineSpan(cur, token{text: p, flags: t.flags})
+			cur = appendLineSpan(cur, token{text: p, flags: t.flags}, 0)
 			curW = r.textWidth(p, style, size)
 		}
 		i++
@@ -300,18 +361,25 @@ func (r *renderer) wrapTokens(tokens []token, base, maxWidth float64) [][]lineSp
 }
 
 // appendLineSpan 追加一段文本；样式相同就并进当前片段（少画几个 Cell）。
-func appendLineSpan(cur []lineSpan, t token) []lineSpan {
-	if n := len(cur); n > 0 && cur[n-1].flags == t.flags {
+// emoji 片段永远独立成段（不并进文字，也不让文字并进来）。
+func appendLineSpan(cur []lineSpan, t token, emojiW float64) []lineSpan {
+	if t.emoji != "" {
+		return append(cur, lineSpan{emoji: t.emoji, emojiW: emojiW, flags: t.flags})
+	}
+	if n := len(cur); n > 0 && cur[n-1].flags == t.flags && cur[n-1].emoji == "" {
 		cur[n-1].text += t.text
 		return cur
 	}
 	return append(cur, lineSpan{text: t.text, flags: t.flags})
 }
 
-// trimTrailingSpace 去掉行尾的空白片段。
+// trimTrailingSpace 去掉行尾的空白片段（emoji 片段不算空白）。
 func trimTrailingSpace(spans []lineSpan) []lineSpan {
 	for len(spans) > 0 {
 		last := spans[len(spans)-1]
+		if last.emoji != "" {
+			break
+		}
 		trimmed := strings.TrimRight(last.text, " \t")
 		if trimmed == "" {
 			spans = spans[:len(spans)-1]
@@ -323,10 +391,10 @@ func trimTrailingSpace(spans []lineSpan) []lineSpan {
 	return spans
 }
 
-// hasContent 行里是否有可见内容（不只是空白）。
+// hasContent 行里是否有可见内容（不只是空白；emoji 也算内容）。
 func hasContent(spans []lineSpan) bool {
 	for _, s := range spans {
-		if strings.TrimSpace(s.text) != "" {
+		if s.emoji != "" || strings.TrimSpace(s.text) != "" {
 			return true
 		}
 	}
@@ -414,12 +482,24 @@ func (r *renderer) drawLines(lines [][]lineSpan, o lineOpts) {
 	}
 }
 
+// spanWidth 一个行内片段的宽度：文字按字宽算，emoji 用排好的绘制宽度。
+// 与 wrapTokens 的量宽保持同一套公式，折行结果才和实际绘制对得上。
+func (r *renderer) spanWidth(s lineSpan, base float64) float64 {
+	style, size := r.spanFont(s.flags, base)
+	if s.emoji != "" {
+		if s.emojiW > 0 {
+			return s.emojiW
+		}
+		return r.emojiWidth(size)
+	}
+	return r.textWidth(s.text, style, size)
+}
+
 // drawLineInBox 在 [x, x+width] 内按 o.align 画一行（不推进游标、不分页）。
 func (r *renderer) drawLineInBox(spans []lineSpan, x, y, width float64, o lineOpts) {
 	w := 0.0
 	for _, s := range spans {
-		style, size := r.spanFont(s.flags, o.base)
-		w += r.textWidth(s.text, style, size)
+		w += r.spanWidth(s, o.base)
 	}
 	start := x
 	switch o.align {
@@ -440,6 +520,20 @@ func (r *renderer) drawLineInBox(spans []lineSpan, x, y, width float64, o lineOp
 // 混排不同字号时用 0.3*(基准字号-本段字号) 补偿，保证同一行基线对齐。
 func (r *renderer) drawLineSpansAt(spans []lineSpan, x, y float64, o lineOpts) float64 {
 	for _, s := range spans {
+		// emoji 片段：贴位图，宽度与折行阶段一致；不参与下划线 / 删除线等文字装饰
+		if s.emoji != "" {
+			_, esize := r.spanFont(s.flags, o.base)
+			w := s.emojiW
+			if w <= 0 {
+				w = r.emojiWidth(esize)
+			}
+			r.drawEmoji(s.emoji, x, y, w, esize, o)
+			if x+w > r.widestText {
+				r.widestText = x + w
+			}
+			x += w
+			continue
+		}
 		text := sanitizeText(s.text)
 		if text == "" {
 			continue

@@ -279,7 +279,8 @@ func (r *renderer) renderCodeBlock(n ast.Node) {
 	r.codeRowBg(x0, w, padV)
 	r.y += padV
 	for _, row := range rows {
-		wrapped := r.wrapTokens(buildTokens([]span{{text: row}}), size, inner)
+		// 代码块不做 emoji 贴图（保持原有行为：非 BMP 字符按文字通道丢掉）
+		wrapped := r.wrapTokens(buildTokensWith([]span{{text: row}}, false), size, inner)
 		if len(wrapped) == 0 {
 			wrapped = [][]lineSpan{{}}
 		}
