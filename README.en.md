@@ -36,7 +36,7 @@ it with `git` whenever you like, or open it directly in Obsidian or VSCode.
 - [x] Image button opens your photo album / file picker and inserts the chosen images directly (always on a new line); pasted screenshots are also saved to `attachments/`
 - [x] Dark / light / auto (follow system) themes
 - [x] Print button in the top-right corner with a print stylesheet for the current note
-- [x] Export menu in the topbar (download arrow next to New): export Markdown (`.md`, downloads the current note as-is, file name = sanitized note title) or PDF (reuses the print stylesheet; the page title is temporarily set to the note title so "Save as PDF" in the print dialog defaults to it)
+- [x] Export menu in the topbar (download arrow next to New): export Markdown (`.md`, downloads the current note as-is, file name = sanitized note title) or PDF (`.pdf`, rendered server-side from the Markdown into an A4 document and downloaded directly — no print dialog; file name = sanitized note title)
 - [x] One container; up and running with a single docker command
 
 ## UI map
@@ -72,7 +72,7 @@ Overlays and popups:
 | <img src="docs/screenshots/context-menu.png" width="440"> | **Note context menu** · right-click a note in the tree<br>Duplicate (creates a ` - 复制` copy in the same folder), Delete (goes straight to trash, toast offers Undo) |
 | <img src="docs/screenshots/trash.png" width="440"> | **Trash view** · Settings → Trash<br>Takes over the main area; notes can be restored within 30 days or deleted permanently (with a second confirmation) |
 
-Other overlays: heading menu (toolbar `H`, levels 1–5 and paragraph), export menu (topbar download arrow: `.md` downloads the raw note, `.pdf` goes through the print pipeline and you pick "Save as PDF" in the dialog), move-to-folder (folder button at top of editor, includes new folder…), About & shortcuts (Settings → About & shortcuts), confirm dialog, toast, print view (print button, renders only the current note).
+Other overlays: heading menu (toolbar `H`, levels 1–5 and paragraph), export menu (topbar download arrow: `.md` downloads the raw note, `.pdf` is generated server-side and downloaded directly), move-to-folder (folder button at top of editor, includes new folder…), About & shortcuts (Settings → About & shortcuts), confirm dialog, toast, print view (print button, renders only the current note).
 
 ## Quick start
 
@@ -132,6 +132,10 @@ End-to-end acceptance: start the server pointed at a temporary data directory, t
 > re-flowed, trailing newline added, hard line breaks made with trailing spaces are lost). Leave
 > a blank line between paragraphs. Every note's body is a plain Markdown `.md` file; the folder
 > tree and custom order live in `dirs.json` (rebuilt from notes on startup if missing or corrupt).
+>
+> PDF export goes through `POST /api/export/pdf`: the server lays the Markdown out as an A4
+> document (`server/pdf`, with NotoSansSC embedded; images are read from the local
+> `attachments/` only) and the browser downloads the `.pdf` directly — no print dialog.
 
 ## License
 
