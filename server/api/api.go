@@ -23,7 +23,7 @@ import (
 	"github.com/tt22yui/zfook/store"
 )
 
-const Version = "0.1.10"
+const Version = "0.2.1"
 
 // New 组装全部 /api 路由、附件静态服务与前端 SPA 兜底。
 func New(s *store.Store, dist fs.FS) http.Handler {
