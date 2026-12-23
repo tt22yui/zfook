@@ -1791,7 +1791,7 @@ async function main() {
     kind: document.querySelector('#noteCtx')?.dataset.kind,
     acts: [...document.querySelectorAll('#noteCtx .ctx-item')].map((b) => b.dataset.act),
   }));
-  check('目录右键菜单：新建子目录 / 重命名 / 删除', dirMenu.kind === 'dir' && dirMenu.acts.join(',') === 'new-subdir,rename,delete', dirMenu);
+  check('目录右键菜单：新建子目录 / 重命名 / 导入到此处 / 删除', dirMenu.kind === 'dir' && dirMenu.acts.join(',') === 'new-subdir,rename,import,delete', dirMenu);
   await page.click('#noteCtx [data-act="rename"]');
   await page.waitForTimeout(200);
   const renameBox = await page.evaluate(() => {
@@ -1816,7 +1816,7 @@ async function main() {
   const rootMenu = await page.evaluate(() =>
     [...document.querySelectorAll('#noteCtx .ctx-item')].map((b) => [b.dataset.act, !!b.disabled])
   );
-  check('根目录右键：重命名 / 删除置灰不可用', JSON.stringify(rootMenu) === JSON.stringify([['new-subdir', false], ['rename', true], ['delete', true]]), rootMenu);
+  check('根目录右键：重命名 / 删除置灰不可用', JSON.stringify(rootMenu) === JSON.stringify([['new-subdir', false], ['rename', true], ['import', false], ['delete', true]]), rootMenu);
   await page.keyboard.press('Escape');
   await page.waitForTimeout(150);
   await page.click('.tree-dir[data-dir="inbox/e2e改名目录"]', { button: 'right' });
@@ -2295,6 +2295,84 @@ async function main() {
       codeBlockMd.includes('```js'),
     { codeBlockState, codeBlockMd }
   );
+
+  // [17] 导入笔记（Markdown / TXT）：三步向导、预览、冲突加序号、跳过、撤销
+  console.log('\n[17] 导入笔记（OneNote / Markdown / TXT）');
+  {
+    const os = require('os');
+    const path = require('path');
+    const impDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zfook-imp-'));
+    const mdA = '---\ntitle: 导入测试A\ntags: [导入]\n---\n# 第一章\n\n正文A\n';
+    const mdB = '# 导入测试B\n\n正文B\n';
+    const txt = '导入测试TXT\n\n第一段\n第二行\n\n第二段';
+    fs.writeFileSync(path.join(impDir, 'a.md'), mdA);
+    fs.writeFileSync(path.join(impDir, 'b.md'), mdB);
+    fs.writeFileSync(path.join(impDir, 't.txt'), txt);
+
+    await page.click('#importBtn');
+    await page.waitForTimeout(150);
+    check('导入弹窗从侧栏按钮打开', await page.locator('#importOverlay.open').isVisible());
+    check('未选文件时下一步禁用', await page.locator('#impNext').isDisabled());
+    await page.setInputFiles('#importDlg input[accept=".md,.markdown"]', [path.join(impDir, 'a.md'), path.join(impDir, 'b.md')]);
+    await page.setInputFiles('#importDlg input[accept=".txt"]', path.join(impDir, 't.txt'));
+    await page.waitForTimeout(120);
+    check('已选文件列出 3 个', (await page.locator('#impPickedList .imp-frow').count()) === 3);
+    await page.click('#impNext');
+    await page.waitForSelector('#impPreviewList', { timeout: 15000 });
+    await page.waitForTimeout(150);
+    check('预览 3 篇', (await page.locator('#impPreviewList .imp-frow').count()) === 3);
+    const prevText = await page.locator('#impPreviewList').innerText();
+    check('预览显示标题/目录/字数', prevText.includes('导入测试A') && prevText.includes('inbox') && prevText.includes('导入测试TXT'), prevText.slice(0, 200));
+    await page.click('#impNext');
+    await page.waitForSelector('#impResultList', { timeout: 15000 });
+    await page.waitForTimeout(250);
+    const doneText = (await page.locator('#impDoneSummary').innerText()).replace(/\s+/g, ' ');
+    check('导入完成 3 篇', doneText.includes('已导入 3 篇'), doneText);
+    await page.click('#impDone');
+    await page.waitForTimeout(400);
+    const treeTxt = await page.locator('#tree').innerText();
+    check('导入的笔记出现在目录树', treeTxt.includes('导入测试A') && treeTxt.includes('导入测试B') && treeTxt.includes('导入测试TXT'), treeTxt.slice(0, 200));
+    const noteA = await apiGet(page, '/api/tree').then(async () => {
+      const tree = await page.evaluate(() => fetch('/api/tree').then((r) => r.json()));
+      const inbox = (tree.roots || []).find((r) => r.path === 'inbox');
+      const hit = (inbox?.notes || []).find((n) => n.title === '导入测试A');
+      return hit ? apiGet(page, '/api/notes/' + hit.id) : null;
+    });
+    check('Markdown front matter title/tags 保留', !!noteA && noteA.body?.title === '导入测试A' && (noteA.body?.tags || []).includes('导入') && noteA.body?.content?.includes('# 第一章'), noteA && noteA.body);
+
+    // 再次导入同名 txt：预览默认自动加序号；切跳过预览显示跳过
+    await page.click('#importBtn');
+    await page.waitForTimeout(120);
+    await page.setInputFiles('#importDlg input[accept=".txt"]', path.join(impDir, 't.txt'));
+    await page.click('#impNext');
+    await page.waitForSelector('#impPreviewList', { timeout: 15000 });
+    await page.waitForTimeout(150);
+    check('重名预览：自动加序号', (await page.locator('#impSummary').innerText()).includes('自动加序号') && (await page.locator('#impPreviewList').innerText()).includes('导入测试TXT (2)'));
+    await page.locator('#importDlg input[type="radio"][value="skip"]').check();
+    await page.waitForTimeout(100);
+    check('重名预览：跳过', (await page.locator('#impSummary').innerText()).includes('跳过'));
+    await page.locator('#importDlg input[type="radio"][value="rename"]').check();
+    await page.click('#impNext');
+    await page.waitForSelector('#impResultList', { timeout: 15000 });
+    await page.waitForTimeout(200);
+    check('导入后标题自动加序号', (await page.locator('#impResultList').innerText()).includes('导入测试TXT (2)'));
+    await page.click('#impUndo');
+    await page.waitForFunction(() => !document.querySelector('#tree').innerText.includes('导入测试TXT (2)'), null, { timeout: 8000 }).catch(() => {});
+    check('撤销本次导入：笔记移入回收站', !(await page.locator('#tree').innerText()).includes('导入测试TXT (2)'));
+    await page.click('#impDone');
+    await page.waitForTimeout(150);
+
+    // 目录右键「导入到此处…」入口：打开弹窗并取消
+    await page.click('.tree-dir[data-dir="inbox"]', { button: 'right' });
+    await page.waitForTimeout(150);
+    await page.click('#noteCtx [data-act="import"]');
+    await page.waitForTimeout(150);
+    check('目录右键入口打开导入弹窗', await page.locator('#importOverlay.open').isVisible());
+    await page.click('#importDlg .imp-foot .plain-btn:not(.primary)');
+    await page.waitForTimeout(120);
+    check('取消后导入弹窗关闭', !(await page.locator('#importOverlay.open').isVisible()));
+    fs.rmSync(impDir, { recursive: true, force: true });
+  }
 
   await resetAndOpen(page, noteId, BASE_MD);
 

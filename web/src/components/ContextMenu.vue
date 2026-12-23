@@ -4,6 +4,7 @@ import {
   closeNoteCtx,
   deleteNoteById,
   duplicateNote,
+  openImport,
   requestDeleteDir,
   startNewDir,
   startRenameDir,
@@ -14,7 +15,7 @@ import {
 const pos = computed(() => {
   const m = state.ctxMenu
   const w = 160
-  const h = m.kind === 'dir' ? 118 : 86
+  const h = m.kind === 'dir' ? 150 : 86
   const vw = typeof window !== 'undefined' ? window.innerWidth : 1024
   const vh = typeof window !== 'undefined' ? window.innerHeight : 768
   return {
@@ -45,6 +46,12 @@ function onDirRename() {
   const m = state.ctxMenu
   closeNoteCtx()
   if (m.path && !m.isRoot) startRenameDir(m.path)
+}
+
+function onDirImport() {
+  const p = state.ctxMenu.path
+  closeNoteCtx()
+  if (p) openImport(p)
 }
 
 function onDirDelete() {
@@ -81,6 +88,10 @@ function onDirDelete() {
       >
         <svg class="i"><use href="#i-edit"></use></svg>
         <span>重命名</span>
+      </button>
+      <button class="ctx-item" role="menuitem" data-act="import" @click="onDirImport">
+        <svg class="i"><use href="#i-import"></use></svg>
+        <span>导入到此处…</span>
       </button>
       <div class="ctx-sep"></div>
       <button

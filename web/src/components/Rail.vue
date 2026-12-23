@@ -4,6 +4,7 @@ import {
   createDir,
   foldAll,
   newDraft,
+  openImport,
   refreshTree,
   state,
   toast,
@@ -72,6 +73,15 @@ function toggleSettingsBtn() {
         <b>泽波笔记</b>
       </div>
       <span class="spacer"></span>
+      <button
+        class="icon-btn"
+        id="importBtn"
+        title="导入笔记"
+        aria-label="导入笔记"
+        @click.stop="openImport()"
+      >
+        <svg class="i"><use href="#i-import"></use></svg>
+      </button>
       <button
         class="icon-btn"
         id="setBtn"

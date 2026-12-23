@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -55,6 +56,8 @@ func New(s *store.Store, dist fs.FS) http.Handler {
 		r.Post("/upload", h.upload)
 		r.Post("/reindex", h.reindex)
 		r.Post("/export/pdf", h.exportPDF)
+		r.Post("/import/analyze", h.importAnalyze)
+		r.Post("/import/commit", h.importCommit)
 		r.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "不支持的请求方法")
 		})
@@ -145,6 +148,9 @@ func cacheControlFor(clean string) string {
 
 type handler struct {
 	s *store.Store
+
+	importMu sync.Mutex
+	imports  map[string]*importSession
 }
 
 /* ---------------- helpers ---------------- */

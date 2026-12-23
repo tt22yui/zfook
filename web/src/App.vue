@@ -23,6 +23,7 @@ import AboutSheet from './components/AboutSheet.vue'
 import ConfirmDialog from './components/ConfirmDialog.vue'
 import ToastBar from './components/ToastBar.vue'
 import ContextMenu from './components/ContextMenu.vue'
+import ImportDialog from './components/ImportDialog.vue'
 
 const showEmpty = computed(() => state.ready && state.view === 'editor' && !state.note)
 
@@ -72,6 +73,10 @@ function onKeydown(e: KeyboardEvent) {
     }
     if (state.paletteOpen) {
       state.paletteOpen = false
+      return
+    }
+    if (state.importOpen) {
+      state.importOpen = false
       return
     }
     if (state.dirPopOpen) {
@@ -185,6 +190,7 @@ onBeforeUnmount(() => {
   <AboutSheet />
   <ConfirmDialog />
   <ContextMenu />
+  <ImportDialog />
   <ToastBar />
   <div id="printDoc" class="md" aria-hidden="true" v-html="state.printHTML"></div>
 </template>

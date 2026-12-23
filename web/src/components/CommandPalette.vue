@@ -4,6 +4,7 @@ import { api } from '../api'
 import {
   newDraft,
   openDirInput,
+  openImport,
   openNote,
   selectTag,
   showTrash,
@@ -96,6 +97,15 @@ async function load(q: string) {
           },
         })
       })
+    if ('导入笔记'.includes(lower) || 'import'.includes(lower) || 'onenote'.includes(lower)) {
+      out.push({
+        type: 'cmd',
+        icon: 'import',
+        title: '导入笔记…',
+        sub: 'OneNote / Markdown / TXT',
+        run: () => openImport(),
+      })
+    }
     out.push({
       type: 'cmd',
       icon: 'plus',
@@ -134,6 +144,13 @@ async function load(q: string) {
       title: '新建目录',
       sub: '在 ' + (state.prefs.dir || 'inbox') + ' 下',
       run: () => openDirInput(),
+    })
+    out.push({
+      type: 'cmd',
+      icon: 'import',
+      title: '导入笔记…',
+      sub: 'OneNote / Markdown / TXT · 导入到 ' + (state.prefs.dir || 'inbox'),
+      run: () => openImport(),
     })
     out.push({
       type: 'cmd',

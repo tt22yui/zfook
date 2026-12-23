@@ -37,6 +37,7 @@ it with `git` whenever you like, or open it directly in Obsidian or VSCode.
 - [x] Dark / light / auto (follow system) themes
 - [x] Print button in the top-right corner with a print stylesheet for the current note
 - [x] Export menu in the topbar (download arrow next to New): export Markdown (`.md`, downloads the current note as-is, file name = sanitized note title) or PDF (`.pdf`, rendered server-side from the Markdown into an A4 document and downloaded directly, with task-list checkboxes drawn natively — no print dialog; file name = sanitized note title)
+- [x] **Import notes**: import button at the top of the sidebar (or type "导入" in the command palette, or right-click a folder → "导入到此处…") opens a three-step wizard — source → preview → result. Supports OneNote (`.one` / `.onepkg`: one note per page, sections become subfolders, to-do tags become task lists, images go to `attachments/`), Markdown (keeps body, front matter title/tags, relative images) and TXT (auto-detects UTF-8 / GB18030, blank-line paragraphs, hard line breaks inside paragraphs). Pick multiple files, a folder, or drop whole folders; one note per file, no merging; name conflicts default to auto-numbering `(2)` or can be skipped; optionally keep original timestamps; an import can be undone in one click (notes move to trash)
 - [x] One container; up and running with a single docker command
 
 ## UI map
@@ -108,6 +109,12 @@ Build: `cd web && npm run build` (also syncs the output to `server/web/dist` for
 > A fresh clone has no `server/web/dist`, so `go vet` / `go test` fail with
 > `pattern all:web/dist: no matching files found`. Run the frontend build once first
 > (CI works around it with a placeholder file).
+
+OneNote import relies on the [one2html](https://github.com/msiemens/one2html) CLI (bundled in the Docker image). When running from source, install it locally or point `ZFOOK_ONE2HTML` at the binary:
+
+```bash
+cargo install --locked --no-default-features --features bin,onepkg one2html --version 2.0.1
+```
 
 End-to-end acceptance: start the server pointed at a temporary data directory, then run
 `cd web && npm run test:e2e` (see the header of `web/tests/e2e.cjs`).

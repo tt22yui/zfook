@@ -47,6 +47,8 @@ export const state = reactive({
   settingsOpen: false,
   aboutOpen: false,
   paletteOpen: false,
+  importOpen: false,
+  importDir: 'inbox',
   dirPopOpen: false,
   dirInputNonce: 0,
   printHTML: '',
@@ -1074,6 +1076,21 @@ export function openDirCtx(e: MouseEvent, node: TreeNode, root: boolean) {
 
 export function closeNoteCtx() {
   state.ctxMenu.show = false
+}
+
+/* ---------------- 导入笔记弹窗 ---------------- */
+
+/** 打开导入弹窗；dir 为空时落在当前选中的目录（C 方案：目录右键「导入到此处…」传目录路径） */
+export function openImport(dir?: string) {
+  closeNoteCtx()
+  state.settingsOpen = false
+  state.paletteOpen = false
+  state.importDir = dir || state.prefs.dir || 'inbox'
+  state.importOpen = true
+}
+
+export function closeImport() {
+  state.importOpen = false
 }
 
 /** 目录就地重命名：展开目标目录的父级（保证输入行可见）并打开输入框 */

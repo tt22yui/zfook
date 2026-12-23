@@ -49,7 +49,7 @@ jobs:
   release:
     name: 构建 / 推送 / 出包 / 闸门 / 发布
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       # 先把 tag 规范化成几个值，后面所有步骤都只引用 steps.vars.outputs.*，
       # 免得 tag 里的字符在别处拼出奇怪的东西。

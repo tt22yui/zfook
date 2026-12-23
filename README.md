@@ -35,6 +35,7 @@
 - [x] 深色 / 浅色 / 自动（跟随系统）主题
 - [x] 右上角打印按钮，按打印版式输出当前笔记
 - [x] 顶栏导出菜单（新建右边的下载箭头）：导出 Markdown（`.md`，直接下载当前笔记原文，文件名 = 清洗后的笔记标题）或 PDF（`.pdf`，由后台把 Markdown 排成 A4 文档后直接下载，支持任务列表复选框绘制；文件名 = 清洗后的笔记标题，不弹打印对话框）
+- [x] **导入笔记**：侧栏顶部的导入按钮（或命令面板输入「导入」、目录右键「导入到此处…」）打开三步向导——来源 → 预览确认 → 结果。支持 OneNote（`.one` / `.onepkg`，每页一篇笔记、节名变子目录、待办标记转任务列表、图片收进 `attachments/`）、Markdown（保留原文 / front matter 的 title 与 tags / 相对路径图片）、TXT（自动识别 UTF-8 / GB18030，空行分段、段内换行保留为硬换行）；可多选文件、选文件夹或整文件夹拖入，每文件一篇不合并；重名默认自动加序号 `(2)` 或跳过；可保留原文件时间；导入结果可一键撤销（移入回收站）
 - [x] 单容器，一条 docker 命令起来
 
 ## 界面地图
@@ -105,6 +106,12 @@ cd web && npm install && npm run dev
 
 > 新鲜 clone 里没有 `server/web/dist`，此时 `go vet` / `go test` 会报
 > `pattern all:web/dist: no matching files found`。先跑一次前端构建即可（CI 里用占位文件绕过）。
+
+OneNote 导入依赖 [one2html](https://github.com/msiemens/one2html) 命令行（Docker 镜像里已内置）；从源码运行时需要本机装好它，或用 `ZFOOK_ONE2HTML` 指向可执行文件：
+
+```bash
+cargo install --locked --no-default-features --features bin,onepkg one2html --version 2.0.1
+```
 
 端到端验收：先起一个指向临时数据目录的服务，再 `cd web && npm run test:e2e`（见 `web/tests/e2e.cjs` 头部说明）。
 
