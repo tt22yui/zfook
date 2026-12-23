@@ -20,6 +20,7 @@ import { api as http } from '../api'
 import { isMobile } from '../lib/viewport'
 import { fullTime, words } from '../lib/utils'
 import {
+  duplicateLine,
   handleListBackspace,
   handleListTab,
   insertImage,
@@ -151,6 +152,40 @@ function onSrcInput(e: Event) {
 function onSrcScroll() {
   const ta = srcRef.value
   gutterShift.value = ta ? ta.scrollTop : 0
+}
+
+/** 源码模式 Ctrl+D：复制光标所在行（选中多行时复制这几行），光标落到复制出的行 */
+function onSrcKeydown(e: KeyboardEvent) {
+  const mod = e.ctrlKey || e.metaKey
+  if (!mod || e.altKey || e.shiftKey) return
+  if (e.key.toLowerCase() !== 'd') return
+  const ta = srcRef.value
+  if (!ta) return
+  e.preventDefault()
+  const val = ta.value
+  const s = ta.selectionStart ?? 0
+  const en = ta.selectionEnd ?? s
+  const lineStart = s > 0 ? val.lastIndexOf('\n', s - 1) + 1 : 0
+  let lineEnd = val.indexOf('\n', en)
+  if (lineEnd < 0) lineEnd = val.length
+  const chunk = val.slice(lineStart, lineEnd)
+  const insert = '\n' + chunk
+  const col = s - lineStart
+  ta.focus()
+  ta.setSelectionRange(lineEnd, lineEnd)
+  // 优先用 execCommand 走原生输入管线，保留 textarea 的撤销栈
+  let ok = false
+  try {
+    ok = document.execCommand('insertText', false, insert)
+  } catch {
+    ok = false
+  }
+  if (!ok) {
+    ta.setRangeText(insert, lineEnd, lineEnd, 'end')
+    ta.dispatchEvent(new Event('input', { bubbles: true }))
+  }
+  const pos = lineEnd + 1 + col
+  ta.setSelectionRange(pos, pos)
 }
 
 /* ---------------- 标题栏（元信息行内标题输入） ---------------- */
@@ -536,6 +571,10 @@ onMounted(() => {
       } else if (k === 'i') {
         e.preventDefault()
         if (vd) runAction(vd, 'italic')
+      } else if (k === 'd' && !e.shiftKey) {
+        // 拦截浏览器「加入书签」：改为复制光标所在行
+        e.preventDefault()
+        if (vd && ready) duplicateLine(vd)
       } else if (k === 'z' && !e.shiftKey) {
         // Vditor 的撤销快照按 undoDelay 防抖入栈：输入后立刻 Ctrl+Z 时，最新一次编辑
         // 还没入栈，撤销会连同上一次编辑一起回退（多撤一次）。这里先把当前状态
@@ -802,6 +841,7 @@ async function onPickImages(e: Event) {
             @input="onSrcInput"
             @blur="onSrcBlur"
             @scroll="onSrcScroll"
+            @keydown="onSrcKeydown"
           ></textarea>
         </div>
       </div>
@@ -822,6 +862,7 @@ async function onPickImages(e: Event) {
       <div v-if="state.note" class="editor-hint">
         <span><kbd>Ctrl</kbd>+<kbd>K</kbd> 搜索</span>
         <span><kbd>Ctrl</kbd>+<kbd>E</kbd> {{ state.sourceMode ? '返回编辑' : '源码模式' }}</span>
+        <span><kbd>Ctrl</kbd>+<kbd>D</kbd> 复制行</span>
         <span><kbd>Ctrl</kbd>+<kbd>S</kbd> 立即保存</span>
         <span>图片按钮选图 / 粘贴截图 → attachments/</span>
       </div>

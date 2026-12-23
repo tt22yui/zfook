@@ -928,6 +928,74 @@ export function insertImage(vd: Vditor, url: string, alt = '图片'): boolean {
   return true
 }
 
+/**
+ * Ctrl+D：复制光标所在行。
+ * 列表 / 引用按行复制（保持缩进与标记，有序列表由 Lute 重新编号），
+ * 段落 / 标题整块复制一份；复制出的内容紧跟原内容之后，光标落到新行 / 新块。
+ * 表格不处理（返回 false），代码块等受保护块整块复制一份。
+ */
+export function duplicateLine(vd: Vditor): boolean {
+  if (!vd || !vd.vditor || !vd.vditor.ir) return false
+  const el = editorEl(vd)
+  // 先收口此前防抖中的输入，复制才能作为独立一步撤销
+  commitPendingUndo(vd)
+  const r = currentRange(el)
+  if (!r) return false
+  const block = topBlock(el, r.startContainer)
+  if (!block) return false
+  const tag = block.tagName
+  if (tag === 'TABLE' || tag === 'HR') return false
+  const blocks = topBlocks(el)
+  const blockIdx = blocks.indexOf(block)
+  const md = blockMd(vd, block)
+
+  // 列表：复制光标所在列表项
+  if (tag === 'UL' || tag === 'OL') {
+    const li = closestLi(block, r.startContainer)
+    if (!li) return false
+    const lines = md.split('\n')
+    const lineIdx = listItemLineIndex(lines, block, li)
+    if (lineIdx < 0) return false
+    const all = Array.from(el.querySelectorAll('li')) as HTMLElement[]
+    const liIdx = all.indexOf(li)
+    const offset = visibleOffset(li, r.startContainer, r.startOffset)
+    lines.splice(lineIdx + 1, 0, lines[lineIdx])
+    replaceBlocks(vd, [block], lines.join('\n') + WBR, false)
+    restoreCaretInLi(el, liIdx + 1, offset)
+    return true
+  }
+
+  // 引用：复制光标所在行
+  if (tag === 'BLOCKQUOTE') {
+    const leaf = caretLeaf(block, r.startContainer)
+    if (!leaf || leaf === block) return false
+    const lines = md.split('\n')
+    const lineIdx = locateLine(block, leaf, lines)
+    if (lineIdx == null) return false
+    const kidEls = (b: HTMLElement) =>
+      Array.from(b.children).filter(
+        (c) => c.tagName === 'P' || /^H[1-6]$/.test(c.tagName)
+      ) as HTMLElement[]
+    const kidIdx = kidEls(block).indexOf(leaf)
+    const offset = visibleOffset(leaf, r.startContainer, r.startOffset)
+    lines.splice(lineIdx + 1, 0, lines[lineIdx])
+    replaceBlocks(vd, [block], lines.join('\n') + WBR, false)
+    const nb = topBlocks(el)[blockIdx]
+    const target = nb ? kidEls(nb)[kidIdx + 1] : null
+    if (target) placeCaretAtVisibleOffset(target, offset)
+    return true
+  }
+
+  // 代码块 / 数学块 / HTML 块 / 段落 / 标题：整块复制一份
+  const snap = snapshotCaret(el, r)
+  replaceBlocks(vd, [block], md + '\n\n' + md + WBR, false)
+  if (r.collapsed) {
+    const nb = topBlocks(el)[blockIdx + 1]
+    if (nb) placeCaretAtVisibleOffset(nb, snap?.offset ?? 0)
+  }
+  return true
+}
+
 export function runAction(vd: Vditor, kind: MdAction, arg?: TableSize): void {
   if (!vd || !vd.vditor || !vd.vditor.ir) return
   const el = editorEl(vd)
