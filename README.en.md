@@ -20,7 +20,7 @@ it with `git` whenever you like, or open it directly in Obsidian or VSCode.
 - **zfook** — `zfoilbook` compressed to five letters: `z` + `f` (foil) + `ook` (book). Brand and
   code identifiers are one and the same now: `zfook` (module, image, CLI, env vars).
 
-## Features (v0.2.1)
+## Features (v0.2.2)
 
 - [x] Open and write; auto-saves every 5 minutes (1/5/10/30 configurable), and saves immediately when the cursor leaves the editor, you switch away, or press `Ctrl+S`
 - [x] Clickable save button showing saved / save / saving / empty states, handy for manual saving on mobile
@@ -81,7 +81,7 @@ Other overlays: heading menu (toolbar `H`, levels 1–5 and paragraph), export m
 docker run -d --name zfook -p 8080:8080 \
   -v /path/to/notes:/data \
   -e TZ=Asia/Shanghai \
-  zfook:0.2.1
+  zfook:0.2.2
 ```
 
 Open http://localhost:8080 in a browser.
@@ -132,7 +132,7 @@ End-to-end acceptance: start the server pointed at a temporary data directory, t
 
 ## Status
 
-**v0.2.1 implemented**: Go backend (`server/`, SQLite FTS5 index) + Vue3 / Vditor IR frontend
+**v0.2.2 implemented**: Go backend (`server/`, SQLite FTS5 index) + Vue3 / Vditor IR frontend
 (`web/`) + multi-stage `Dockerfile` / `docker-compose.yml`.
 
 > Editor round-trips are normalized by Lute (consecutive blank lines collapsed, tables

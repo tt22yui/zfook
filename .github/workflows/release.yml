@@ -138,7 +138,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          # 两个仓库共用同一批标签（0.2.1 / 0.2 / latest）。
+          # 两个仓库共用同一批标签（0.2.2 / 0.2 / latest）。
           # metadata-action 对多行 images 会分别生成完整的 tags 列表，
           # 所以 push 时两个仓库都能拿到全部标签，不需要写两遍语义规则。
           images: |
