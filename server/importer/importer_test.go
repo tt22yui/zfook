@@ -1,12 +1,16 @@
 package importer
 
 import (
+	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"golang.org/x/text/encoding/simplifiedchinese"
+
+	"github.com/abemedia/go-cabinet"
 
 	"github.com/tt22yui/zfook/store"
 )
@@ -226,7 +230,7 @@ func TestOneNoteSample(t *testing.T) {
 	if bridge == "" {
 		t.Skip("one2html not found")
 	}
-	res := Analyze([]InputFile{{Path: "样本.one", Data: data}}, bridge)
+	res := Analyze([]InputFile{{Path: filepath.Base(sample), Data: data}}, bridge)
 	defer res.Cleanup()
 	okN, errN := 0, 0
 	for _, it := range res.Items {
@@ -291,4 +295,67 @@ func openStore(t *testing.T) *store.Store {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	return st
+}
+
+func TestExtractPackage(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "test-*.cab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := cabinet.NewWriter(f)
+	for name, content := range map[string]string{
+		"ATECH.one":     "ONE-DATA",
+		"sub\\note.txt": "SUB-DATA",
+	} {
+		fw, err := w.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fw.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Seek(0, 0); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	entries, err := extractPackage(raw)
+	if err != nil {
+		t.Fatalf("extractPackage: %v", err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("entries = %d, want 2", len(entries))
+	}
+	got := map[string]string{}
+	for _, e := range entries {
+		got[e.name] = string(e.data)
+	}
+	if got["ATECH.one"] != "ONE-DATA" || got["sub/note.txt"] != "SUB-DATA" {
+		t.Fatalf("entries = %#v", got)
+	}
+	if _, err := extractPackage([]byte("not a cab")); err == nil {
+		t.Fatal("expected error for non-cab data")
+	}
+}
+
+func TestSummarizeOneErr(t *testing.T) {
+	esc := string(rune(27))
+	raw := esc + "[35m/path/one2html-2.0.1/src/lib.rs" + esc + "[0m:" + esc + "[35m103" + esc + "[0m\n\n" +
+		"   0: Malformed OneNote package: package does not contain a .onetoc2 file\n\n" +
+		"Location:/n   /path/root.rs:38\n\n" +
+		"Backtrace omitted. Run with RUST_BACKTRACE=1 environment variable to display it.\n"
+	got := summarizeOneErr(raw)
+	if got != "Malformed OneNote package: package does not contain a .onetoc2 file" {
+		t.Fatalf("summarizeOneErr = %q", got)
+	}
+	if got := summarizeOneErr(esc + "[31mboom" + esc + "[0m"); strings.Contains(got, "31m") {
+		t.Fatalf("ansi not stripped: %q", got)
+	}
 }

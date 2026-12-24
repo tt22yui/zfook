@@ -11,11 +11,12 @@ import (
 
 // mdConverter 把 one2html 输出的单页 HTML 转成 Markdown 子集。
 // 页面结构（one2html 固定输出）：
-//   body
-//     div.title                     页面标题 → 丢弃（笔记标题单独存）
-//     div.container-outline         大纲块
-//       div.outline-element         段落/标题/列表项/图片
-//         p / h1..h6 / span / img / table / ul / ol
+//
+//	body
+//	  div.title                     页面标题 → 丢弃（笔记标题单独存）
+//	  div.container-outline         大纲块
+//	    div.outline-element         段落/标题/列表项/图片
+//	      p / h1..h6 / span / img / table / ul / ol
 type mdConverter struct {
 	pageDir string
 	lookup  func(key string) bool

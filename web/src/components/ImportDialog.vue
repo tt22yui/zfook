@@ -36,9 +36,7 @@ const commitRes = ref<ImportCommitResp | null>(null)
 const undoBusy = ref(false)
 const undone = ref(false)
 
-const oneInput = ref<HTMLInputElement | null>(null)
-const mdInput = ref<HTMLInputElement | null>(null)
-const txtInput = ref<HTMLInputElement | null>(null)
+const fileInput = ref<HTMLInputElement | null>(null)
 const folderInput = ref<HTMLInputElement | null>(null)
 
 const NOTE_EXT = new Set(['md', 'markdown', 'txt', 'one', 'onepkg'])
@@ -166,6 +164,11 @@ const summaryText = computed(() => {
 
 const visibleRows = computed(() => previewRows.value.slice(0, 300))
 
+const firstError = computed(() => {
+  const hit = previewRows.value.find((r) => r.rowState === 'error')
+  return hit?.item.error || ''
+})
+
 function extOf(name: string): string {
   const i = name.lastIndexOf('.')
   return i >= 0 ? name.slice(i + 1).toLowerCase() : ''
@@ -216,10 +219,9 @@ function onPick(e: Event) {
   input.value = ''
 }
 
-function openPicker(which: 'one' | 'md' | 'txt') {
+function openFilePicker() {
   if (busy.value) return
-  const el = which === 'one' ? oneInput.value : which === 'md' ? mdInput.value : txtInput.value
-  el?.click()
+  fileInput.value?.click()
 }
 
 function openFolderPicker() {
@@ -487,46 +489,49 @@ async function openResult(id?: string) {
       >
         <!-- ============ 第 1 步：选择来源 ============ -->
         <template v-if="step === 1">
-          <div class="imp-src-grid">
-            <button type="button" class="imp-src" :class="{ on: counts.one > 0 }" data-src="one" @click="openPicker('one')">
-              <span class="ico one">1N</span>
-              <span class="imp-src-main">
-                <span class="nm">OneNote 笔记 <span class="tag">.one / .onepkg</span><span v-if="counts.one" class="chk">{{ counts.one }} 个</span></span>
-                <span class="ds">选 OneNote 导出的<b>笔记本包</b>或<b>节文件</b>：每页变一篇笔记，节名自动变子目录，待办标记转成 <b>- [ ] 任务列表</b>。</span>
-              </span>
+          <button type="button" class="imp-pick" id="impPick" @click="openFilePicker">
+            <span class="imp-pick-ico">
+              <svg class="i"><use href="#i-import"></use></svg>
+            </span>
+            <span class="imp-pick-main">
+              <span class="imp-pick-t">点击选择文件，或把文件 / 文件夹拖到这里</span>
+              <span class="imp-pick-s">按扩展名<b>自动识别格式并匹配解析方式</b>：OneNote <b>.one / .onepkg</b> · Markdown <b>.md / .markdown</b> · TXT <b>.txt</b></span>
+            </span>
+          </button>
+          <div class="imp-pick-actions">
+            <button type="button" class="imp-link" id="impFileBtn" @click="openFilePicker">
+              <svg class="i"><use href="#i-file"></use></svg>选择文件
             </button>
-            <button type="button" class="imp-src" :class="{ on: counts.md > 0 }" data-src="md" @click="openPicker('md')">
-              <span class="ico md">MD</span>
-              <span class="imp-src-main">
-                <span class="nm">Markdown <span class="tag">.md / .markdown</span><span v-if="counts.md" class="chk">{{ counts.md }} 个</span></span>
-                <span class="ds">保留原文、front matter 的 title / tags、<b>#标签</b> 与相对路径图片（收进 <b>attachments/</b>）。</span>
-              </span>
+            <span class="imp-sep">·</span>
+            <button type="button" class="imp-link" id="impFolderBtn" @click="openFolderPicker">
+              <svg class="i"><use href="#i-folder"></use></svg>选择文件夹（保留目录结构）
             </button>
-            <button type="button" class="imp-src" :class="{ on: counts.txt > 0 }" data-src="txt" @click="openPicker('txt')">
-              <span class="ico txt">TXT</span>
-              <span class="imp-src-main">
-                <span class="nm">纯文本 <span class="tag">.txt</span><span v-if="counts.txt" class="chk">{{ counts.txt }} 个</span></span>
-                <span class="ds">自动识别 <b>UTF-8 / GB18030</b>；空行分段、段内换行保留为硬换行，首行作标题。</span>
-              </span>
-            </button>
+            <span class="grow"></span>
+            <span class="imp-pick-tip">多种格式可一次混选，支持整文件夹拖入</span>
           </div>
 
-          <input ref="oneInput" type="file" accept=".one,.onepkg" multiple hidden @change="onPick" />
-          <input ref="mdInput" type="file" accept=".md,.markdown" multiple hidden @change="onPick" />
-          <input ref="txtInput" type="file" accept=".txt" multiple hidden @change="onPick" />
+          <input
+            ref="fileInput"
+            data-imp-file
+            type="file"
+            accept=".one,.onepkg,.md,.markdown,.txt,.png,.jpg,.jpeg,.gif,.webp"
+            multiple
+            hidden
+            @change="onPick"
+          />
           <input ref="folderInput" type="file" webkitdirectory multiple hidden @change="onPick" />
 
-          <div class="imp-drop-row">
-            <span class="imp-drop-hint">或把文件 / <b>整个文件夹</b>拖到这里（支持混合格式）</span>
-            <button type="button" class="imp-link" id="impFolderBtn" @click="openFolderPicker">
-              <svg class="i"><use href="#i-folder"></use></svg>选择文件夹
-            </button>
-          </div>
-
           <template v-if="picked.length || assets.length || ignoredLocal">
+            <div class="imp-detected" v-if="picked.length">
+              <span class="imp-det-label">自动识别</span>
+              <span v-if="counts.one" class="imp-chip one" data-fmt="one">1N OneNote 解析 · {{ counts.one }} 个</span>
+              <span v-if="counts.md" class="imp-chip md" data-fmt="md">MD Markdown 解析 · {{ counts.md }} 个</span>
+              <span v-if="counts.txt" class="imp-chip txt" data-fmt="txt">TXT 文本解析 · {{ counts.txt }} 个</span>
+              <span v-if="assets.length" class="imp-chip img">图片素材 · {{ assets.length }} 张</span>
+            </div>
             <div class="imp-picked-head">
               <span v-if="picked.length">已选 {{ picked.length }} 个文件<span v-if="assets.length"> · 含 {{ assets.length }} 张图片素材</span><span v-if="ignoredLocal"> · 忽略 {{ ignoredLocal }} 个不支持的文件</span></span>
-              <span v-else-if="assets.length">已选 {{ assets.length }} 张图片素材（还没有选择笔记文件）</span>
+              <span v-else-if="assets.length">只选了 {{ assets.length }} 张图片素材（还需要选择笔记文件）</span>
               <span v-else>忽略 {{ ignoredLocal }} 个不支持的文件</span>
               <span class="grow"></span>
               <button v-if="picked.length || assets.length" type="button" class="imp-link" @click="clearPicked">清空</button>
@@ -538,7 +543,7 @@ async function openResult(id?: string) {
                 </span>
                 <span class="info">
                   <span class="fname">{{ p.path }}</span>
-                  <span class="fmeta">{{ fmtSize(p.file.size) }}</span>
+                  <span class="fmeta">{{ fmtSize(p.file.size) }} · {{ extOf(p.path) === 'md' || extOf(p.path) === 'markdown' ? '将按 Markdown 解析' : extOf(p.path) === 'txt' ? '将按 TXT 解析' : '将按 OneNote 解析' }}</span>
                 </span>
                 <button type="button" class="imp-rm" aria-label="移除" @click="removePicked(p.path)">
                   <svg class="i"><use href="#i-x"></use></svg>
@@ -546,7 +551,9 @@ async function openResult(id?: string) {
               </div>
             </div>
           </template>
-          <div v-else class="imp-empty-hint">还没有选择文件。点上面的格式卡片选择文件，或把文件夹直接拖进来。</div>
+          <div v-else class="imp-empty-hint">
+            还没有选择文件。不用先挑格式——选好文件后会自动识别扩展名并匹配解析方式。
+          </div>
         </template>
 
         <!-- ============ 第 2 步：确认预览 ============ -->
@@ -604,6 +611,9 @@ async function openResult(id?: string) {
             </div>
           </div>
           <div class="imp-note" id="impSummary">{{ summaryText }}。</div>
+          <div v-if="sum.okCount === 0" class="imp-error" role="alert">
+            没有可导入的笔记{{ firstError ? '：' + firstError : '' }}
+          </div>
         </template>
 
         <!-- ============ 第 3 步：落盘结果 ============ -->
@@ -656,7 +666,7 @@ async function openResult(id?: string) {
           type="button"
           class="plain-btn primary"
           id="impNext"
-          :disabled="busy || (step === 1 && !picked.length)"
+          :disabled="busy || (step === 1 && !picked.length) || (step === 2 && sum.okCount === 0)"
           @click="onNext"
         >
           {{ busy ? (step === 1 ? '解析中…' : '导入中…') : step === 1 ? '下一步' : '开始导入' }}

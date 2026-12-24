@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,12 +19,18 @@ import (
 
 const one2htmlTimeout = 180 * time.Second
 
-// parseOneFile 调用 one2html 把一个 .one / .onepkg 转成 HTML，再把每页 HTML 转成一条待导入条目。
-// 解析失败的 OneNote 文件返回一条 error 条目，不打断同批其它文件。
+// parseOneFile 把一个 .one / .onepkg 转成待导入条目。
+//
+// · .one：直接交给 one2html；
+// · .onepkg：先用纯 Go 解 CAB —— 含 .onetoc2 的整本笔记本包交给 one2html 按笔记本解析；
+//
+//	只有 .one 的单分区包（OneNote「导出 → OneNote 包」常见产物）逐节解析。
+//
+// 解析失败的输入返回 error 条目，不打断同批其它文件。
 func parseOneFile(rel string, data []byte, bridge string, res *Result, usedAssets map[string]bool) []Item {
 	fail := func(msg string) []Item {
 		return []Item{{
-			Source: rel, Format: FormatOne, Title: stemTitle(rel), Dir: "", Size: len(data),
+			Source: rel, Format: FormatOne, Title: stemTitle(rel), Size: len(data),
 			Status: "error", Error: msg,
 		}}
 	}
@@ -33,18 +40,72 @@ func parseOneFile(rel string, data []byte, bridge string, res *Result, usedAsset
 	if len(data) == 0 {
 		return fail("文件为空")
 	}
+	ext := strings.ToLower(path.Ext(rel))
+	if ext != ".onepkg" {
+		return convertOneViaBridge(rel, path.Base(rel), data, bridge, res, usedAssets)
+	}
+
+	entries, err := extractPackage(data)
+	if err != nil {
+		return fail("OneNote 解析失败：" + err.Error())
+	}
+	hasTOC := false
+	var sections []pkgEntry
+	for _, e := range entries {
+		switch strings.ToLower(path.Ext(e.name)) {
+		case ".onetoc2":
+			hasTOC = true
+		case ".one":
+			sections = append(sections, e)
+		}
+	}
+	if hasTOC {
+		// 整本笔记本包：保持 one2html 原生的 onepkg 解析（目录名取包文件名）
+		return convertOneViaBridge(rel, path.Base(rel), data, bridge, res, usedAssets)
+	}
+	if len(sections) == 0 {
+		return fail("OneNote 解析失败：包内没有 .one 或 .onetoc2 文件")
+	}
+	// 单分区包：逐节解析，任一节失败不影响其它节
+	var out []Item
+	var firstErr string
+	for _, sec := range sections {
+		items := convertOneViaBridge(rel, path.Base(sec.name), sec.data, bridge, res, usedAssets)
+		for _, it := range items {
+			if it.Status == "error" && firstErr == "" {
+				firstErr = it.Error
+			}
+		}
+		out = append(out, items...)
+	}
+	if len(out) == 0 {
+		if firstErr != "" {
+			return fail(firstErr)
+		}
+		return fail("没有解析出任何页面")
+	}
+	return out
+}
+
+// convertOneViaBridge 写临时文件 → 调用 one2html → 把每页 HTML 转成一条待导入条目。
+// source 是展示给用户的来源路径；inputBase 用作临时文件名（one2html 对没有内嵌显示名的节会用文件名兜底）。
+func convertOneViaBridge(source, inputBase string, data []byte, bridge string, res *Result, usedAssets map[string]bool) []Item {
+	fail := func(msg string) []Item {
+		return []Item{{
+			Source: source, Format: FormatOne, Title: stemTitle(inputBase), Size: len(data),
+			Status: "error", Error: msg,
+		}}
+	}
 	tmp, err := os.MkdirTemp("", "zfook-one-*")
 	if err != nil {
 		return fail("创建临时目录失败：" + err.Error())
 	}
 	res.TempDirs = append(res.TempDirs, tmp)
 
-	// 用原始文件名写临时文件：one2html 对没有内嵌显示名的节/笔记本会用文件名兜底，
-	// 统一写成 input.one 会把目录名也变成 input。
-	base := path.Base(rel)
+	base := path.Base(inputBase)
 	ext := strings.ToLower(path.Ext(base))
 	if ext != ".one" && ext != ".onepkg" {
-		base = stemTitle(rel) + ".one"
+		base = stemTitle(base) + ".one"
 	}
 	inPath := filepath.Join(tmp, base)
 	if err := os.WriteFile(inPath, data, 0o600); err != nil {
@@ -80,9 +141,14 @@ func parseOneFile(rel string, data []byte, bridge string, res *Result, usedAsset
 	})
 	sort.Strings(pages)
 
-	// lookup：判断某个附件 key 对应的文件是否存在且是可上传的图片
+	// 每次转换的附件 key 带唯一前缀（临时目录名），避免多个文件/多个节里同名图片互相覆盖
+	runKey := path.Base(filepath.ToSlash(tmp))
 	lookup := func(key string) bool {
-		full := filepath.Join(outDir, filepath.FromSlash(key))
+		if !strings.HasPrefix(key, runKey+"/") {
+			return false
+		}
+		relKey := strings.TrimPrefix(key, runKey+"/")
+		full := filepath.Join(outDir, filepath.FromSlash(relKey))
 		st, err := os.Stat(full)
 		if err != nil || st.IsDir() || st.Size() == 0 || st.Size() > maxAssetBytes {
 			return false
@@ -110,13 +176,18 @@ func parseOneFile(rel string, data []byte, bridge string, res *Result, usedAsset
 		if err != nil {
 			continue
 		}
-		// 只处理页面文件：one2html 的 TOC（节/笔记本目录页）没有 X-Original-Page-Id
-		if pageMeta(doc, "X-Original-Page-Id") == "" {
+		// 跳过 TOC 页（节 / 笔记本目录页都带 <nav>）；页面本身没有 <nav>。
+		// 不再依赖 X-Original-Page-Id 非空——部分文件该 id 可能为空，会把整页漏掉。
+		if findHTMLNode(doc, "nav") != nil {
 			continue
 		}
-		pageDir := path.Dir(relHTML)
-		if pageDir == "." {
-			pageDir = ""
+		relDir := path.Dir(relHTML)
+		if relDir == "." {
+			relDir = ""
+		}
+		pageDir := runKey
+		if relDir != "" {
+			pageDir = runKey + "/" + relDir
 		}
 		title := pageTitle(doc)
 		if title == "" {
@@ -127,10 +198,10 @@ func parseOneFile(rel string, data []byte, bridge string, res *Result, usedAsset
 			usedAssets[k] = true
 		}
 		item := Item{
-			Source:  rel,
+			Source:  source,
 			Format:  FormatOne,
 			Title:   title,
-			Dir:     pageDir,
+			Dir:     relDir,
 			Chars:   charCount(md),
 			Images:  len(keys),
 			Size:    len(raw),
@@ -208,42 +279,75 @@ func charCount(md string) int {
 	return n
 }
 
+var reANSI = regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]`)
+
+// summarizeOneErr 从 one2html 的输出里提炼一行能看懂的错误原因。
+// color-eyre 的格式是「0: 错误正文 / Location: ... / Backtrace omitted...」，
+// 之前只取最后几行，结果把真正的错误原因截掉了。
 func summarizeOneErr(s string) string {
-	s = strings.Map(func(r rune) rune {
-		if r == '\x1b' || r == '\r' {
-			return -1
-		}
-		if r < 0x20 && r != '\n' && r != '\t' {
-			return -1
-		}
-		return r
-	}, s)
-	lines := strings.Split(s, "\n")
-	var picked []string
-	for _, l := range lines {
+	s = reANSI.ReplaceAllString(s, "")
+	s = strings.ReplaceAll(s, "\r", "")
+	var lines []string
+	for _, l := range strings.Split(s, "\n") {
+		l = strings.Map(func(r rune) rune {
+			if r < 0x20 && r != '\t' {
+				return -1
+			}
+			return r
+		}, l)
 		l = strings.TrimSpace(l)
 		if l == "" {
 			continue
 		}
-		// 进度条残片 / INFO 日志跳过
-		if strings.Contains(l, "[INFO]") {
+		// 跳过日志前缀（[INFO]/[WARN]）与 color-eyre 的噪音行
+		if strings.Contains(l, "[INFO]") || strings.Contains(l, "[WARN]") {
+			// 保留真正带 "Error" 字样的告警
+			if !strings.Contains(strings.ToLower(l), "error") {
+				continue
+			}
+		}
+		if strings.HasPrefix(l, "Location:") || strings.Contains(l, "Backtrace omitted") ||
+			strings.Contains(l, "Run with `RUST_BACKTRACE") || strings.Contains(l, "Backtrace:") ||
+			strings.Contains(l, "RUST_BACKTRACE=1") {
 			continue
 		}
-		picked = append(picked, l)
+		lines = append(lines, l)
 	}
-	if len(picked) == 0 {
+	if len(lines) == 0 {
 		return ""
 	}
-	// 取最后几行，最接近真正报错
-	if len(picked) > 3 {
-		picked = picked[len(picked)-3:]
+	// 优先取第一条真正的错误正文（形如 "0: Malformed ..."）
+	for _, l := range lines {
+		if strings.HasPrefix(l, "0:") {
+			l = strings.TrimSpace(strings.TrimPrefix(l, "0:"))
+			if i := strings.Index(l, " (in "); i > 0 {
+				l = l[:i]
+			}
+			return truncateRunes(l, 220)
+		}
 	}
-	msg := strings.Join(picked, " | ")
-	rs := []rune(msg)
-	if len(rs) > 240 {
-		msg = string(rs[:240]) + "…"
+	for _, l := range lines {
+		low := strings.ToLower(l)
+		if strings.Contains(low, "malformed") || strings.Contains(low, "invalid") || strings.Contains(low, "unsupported") ||
+			strings.Contains(low, "not contain") || strings.Contains(low, "failed") || strings.Contains(low, "error") {
+			if i := strings.Index(l, " (in "); i > 0 {
+				l = l[:i]
+			}
+			return truncateRunes(l, 220)
+		}
 	}
-	return msg
+	if i := strings.Index(lines[0], " (in "); i > 0 {
+		lines[0] = lines[0][:i]
+	}
+	return truncateRunes(lines[0], 220)
+}
+
+func truncateRunes(s string, n int) string {
+	rs := []rune(s)
+	if len(rs) <= n {
+		return s
+	}
+	return string(rs[:n]) + "…"
 }
 
 // isSupportedImage 与 store.SaveUpload 的类型校验保持一致（png / jpeg / gif / webp）。

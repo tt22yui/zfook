@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -102,7 +103,15 @@ func (h *handler) importAnalyze(w http.ResponseWriter, r *http.Request) {
 	}
 
 	bridge := importer.FindBridge()
+	if bridge == "" {
+		log.Printf("import analyze: OneNote 解析组件不可用：未找到 one2html（可用环境变量 ZFOOK_ONE2HTML 指定）")
+	}
 	res := importer.Analyze(inputs, bridge)
+	for _, it := range res.Items {
+		if it.Status == "error" {
+			log.Printf("import analyze: %s [%s] 解析失败：%s", it.Source, it.Format, it.Error)
+		}
+	}
 
 	id := newImportID()
 	h.importMu.Lock()
@@ -166,6 +175,9 @@ func (h *handler) importCommit(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		storeErr(w, err)
 		return
+	}
+	if summary.Failed > 0 {
+		log.Printf("import commit: 导入 %d 篇，跳过 %d 篇，失败 %d 篇", summary.Imported, summary.Skipped, summary.Failed)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"results": results,

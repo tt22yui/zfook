@@ -2313,10 +2313,11 @@ async function main() {
     await page.waitForTimeout(150);
     check('导入弹窗从侧栏按钮打开', await page.locator('#importOverlay.open').isVisible());
     check('未选文件时下一步禁用', await page.locator('#impNext').isDisabled());
-    await page.setInputFiles('#importDlg input[accept=".md,.markdown"]', [path.join(impDir, 'a.md'), path.join(impDir, 'b.md')]);
-    await page.setInputFiles('#importDlg input[accept=".txt"]', path.join(impDir, 't.txt'));
+    await page.setInputFiles('#importDlg input[data-imp-file]', [path.join(impDir, 'a.md'), path.join(impDir, 'b.md'), path.join(impDir, 't.txt')]);
     await page.waitForTimeout(120);
     check('已选文件列出 3 个', (await page.locator('#impPickedList .imp-frow').count()) === 3);
+    const chips = await page.locator('#importDlg .imp-chip').allInnerTexts();
+    check('按扩展名自动识别格式（Markdown 2 / TXT 1）', chips.some((t) => t.includes('Markdown') && t.includes('2')) && chips.some((t) => t.includes('TXT') && t.includes('1')), chips);
     await page.click('#impNext');
     await page.waitForSelector('#impPreviewList', { timeout: 15000 });
     await page.waitForTimeout(150);
@@ -2343,7 +2344,7 @@ async function main() {
     // 再次导入同名 txt：预览默认自动加序号；切跳过预览显示跳过
     await page.click('#importBtn');
     await page.waitForTimeout(120);
-    await page.setInputFiles('#importDlg input[accept=".txt"]', path.join(impDir, 't.txt'));
+    await page.setInputFiles('#importDlg input[data-imp-file]', path.join(impDir, 't.txt'));
     await page.click('#impNext');
     await page.waitForSelector('#impPreviewList', { timeout: 15000 });
     await page.waitForTimeout(150);
