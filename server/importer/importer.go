@@ -1,13 +1,18 @@
 // Package importer 负责把外部笔记（OneNote / Markdown / TXT）解析成待导入条目，
-// 以及把用户确认后的条目写成普通笔记。
+// 以及把解析结果写成普通笔记。
 //
-// 两阶段：Analyze 只解析、不落盘（附件也不写）；Commit 才写附件与笔记。
-// 图片在解析阶段先以占位符 ![alt](zfook-asset://<urlencoded-key>) 表示，
-// Commit 时统一存进 attachments/ 并替换成可访问地址。
+// 流程分两步，中间产物全部落盘（不常驻内存，大笔记本也能边解析边释放）：
+//  1. Parse：读 inputs/ 下的原件，正文写 parsed/notes/<idx>.md，图片写 parsed/assets/<key>，
+//     条目元数据写 parsed/items.json。正文里的图片先用占位符 ![alt](zfook-asset://<key>) 表示，
+//     落盘阶段再替换成真实附件地址。
+//  2. Commit：按重名策略确定目录与标题，存附件、替换图片地址、批量写笔记。
 package importer
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -25,56 +30,223 @@ import (
 	"github.com/tt22yui/zfook/store"
 )
 
-// InputFile 是前端上传的一个文件；Path 为相对路径（保留文件夹结构，用 / 分隔）。
-type InputFile struct {
-	Path string
-	Data []byte
-}
-
-// Item 是一个待导入条目（通常对应一篇笔记）。Status 为 ok / error。
-type Item struct {
-	Source string   `json:"source"`
-	Format string   `json:"format"` // one | md | txt
-	Title  string   `json:"title"`
-	Dir    string   `json:"dir"` // 相对目录（保留结构时用），空表示直接放目标目录
-	Chars  int      `json:"chars"`
-	Images int      `json:"images"`
-	Tags   []string `json:"tags,omitempty"`
-	Status string   `json:"status"`
-	Error  string   `json:"error,omitempty"`
-	Size   int      `json:"size"`
-	Note   string   `json:"note,omitempty"` // 附加说明（如 TXT 编码）
-
-	Content string    `json:"-"`
-	Created time.Time `json:"-"`
-	Updated time.Time `json:"-"`
-	assets  []string  // 本条引用到的附件 key（去重）
-}
-
-// Result 是一次解析的完整结果，会话期间常驻内存直到 Commit 或过期。
-type Result struct {
-	Items    []Item
-	Assets   map[string][]byte
-	Ignored  int
-	TempDirs []string
-}
-
-// Cleanup 删除解析阶段产生的临时目录。
-func (r *Result) Cleanup() {
-	if r == nil {
-		return
-	}
-	for _, d := range r.TempDirs {
-		_ = os.RemoveAll(d)
-	}
-	r.TempDirs = nil
-}
-
 const (
 	FormatOne = "one"
 	FormatMD  = "md"
 	FormatTXT = "txt"
 )
+
+// 解析产物目录结构（相对 parsed/）。
+const (
+	ItemsFileName = "items.json"
+	NotesSubDir   = "notes"
+	AssetsSubDir  = "assets"
+)
+
+// ParsedItem 是一个待导入条目的元数据（写入 parsed/items.json）。
+// 正文不含在这里，存在 parsed/<NoteFile> 里；图片用占位符引用 parsed/assets/<key>。
+type ParsedItem struct {
+	Index    int       `json:"index"`
+	Source   string    `json:"source"` // 用户看到的来源（相对路径）
+	Format   string    `json:"format"` // one | md | txt
+	Title    string    `json:"title"`
+	Dir      string    `json:"dir"` // 相对目录（保留结构时用），空表示直接放目标目录
+	Chars    int       `json:"chars"`
+	Images   int       `json:"images"`
+	Tags     []string  `json:"tags,omitempty"`
+	Status   string    `json:"status"` // ok | error
+	Error    string    `json:"error,omitempty"`
+	NoteFile string    `json:"noteFile"` // 相对 parsed/ 的正文文件，如 notes/0.md
+	Size     int64     `json:"size"`
+	Created  time.Time `json:"created"`
+	Updated  time.Time `json:"updated"`
+	Note     string    `json:"note,omitempty"` // 附加说明（如 TXT 编码）
+}
+
+// Progress 是解析阶段的进度（按输入文件计）。
+type Progress struct {
+	Done    int
+	Total   int
+	Current string // 当前文件名
+	Message string
+}
+
+// ParseOptions 是解析阶段的输入。
+type ParseOptions struct {
+	InputsDir  string          // 上传原件目录（递归扫描）
+	ParsedDir  string          // 解析产物目录
+	Bridge     string          // one2html 可执行文件路径，空表示不可用
+	Ctx        context.Context // 取消信号（解析 one2html 子进程时可中断）
+	OnProgress func(Progress)  // 进度回调（可为 nil）
+}
+
+// Parse 逐文件解析 InputsDir 下的全部支持格式，把正文与图片写到 ParsedDir 并写 items.json。
+// 单个文件/页面失败只把该条目标记为 error，不影响其它文件；ctx 取消时返回已解析的条目与 ctx 的错误。
+func Parse(opt ParseOptions) ([]ParsedItem, error) {
+	ctx := opt.Ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s := &parseSession{
+		ctx:        ctx,
+		inputsDir:  opt.InputsDir,
+		parsedDir:  opt.ParsedDir,
+		notesDir:   filepath.Join(opt.ParsedDir, NotesSubDir),
+		assetsDir:  filepath.Join(opt.ParsedDir, AssetsSubDir),
+		bridge:     opt.Bridge,
+		assetBySrc: map[string]string{},
+	}
+	for _, d := range []string{s.notesDir, s.assetsDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return nil, err
+		}
+	}
+
+	rels, err := scanInputs(opt.InputsDir)
+	if err != nil {
+		return nil, err
+	}
+	type noteFile struct {
+		rel    string
+		format string
+	}
+	var files []noteFile
+	for _, rel := range rels {
+		if format, ok := SupportedNoteExt(rel); ok {
+			files = append(files, noteFile{rel: rel, format: format})
+		}
+	}
+
+	total := len(files)
+	report := func(done int, current string) {
+		if opt.OnProgress != nil {
+			opt.OnProgress(Progress{Done: done, Total: total, Current: current})
+		}
+	}
+	report(0, "")
+	for i, f := range files {
+		if err := ctx.Err(); err != nil {
+			return s.items, err
+		}
+		abs := filepath.Join(opt.InputsDir, filepath.FromSlash(f.rel))
+		switch f.format {
+		case FormatMD:
+			s.parseMarkdown(f.rel, abs)
+		case FormatTXT:
+			s.parseTXT(f.rel, abs)
+		case FormatOne:
+			s.parseOne(f.rel, abs)
+		}
+		report(i+1, path.Base(f.rel))
+	}
+	if err := ctx.Err(); err != nil {
+		return s.items, err
+	}
+
+	items := s.items
+	if items == nil {
+		items = []ParsedItem{}
+	}
+	b, err := json.MarshalIndent(items, "", " ")
+	if err != nil {
+		return items, err
+	}
+	if err := store.WriteFileAtomic(filepath.Join(opt.ParsedDir, ItemsFileName), append(b, '\n')); err != nil {
+		return items, err
+	}
+	return items, nil
+}
+
+// ReadItems 读取 parsed/items.json 里的条目元数据（落盘阶段与重启续跑用）。
+func ReadItems(parsedDir string) ([]ParsedItem, error) {
+	b, err := os.ReadFile(filepath.Join(parsedDir, ItemsFileName))
+	if err != nil {
+		return nil, err
+	}
+	var items []ParsedItem
+	if err := json.Unmarshal(b, &items); err != nil {
+		return nil, err
+	}
+	if items == nil {
+		items = []ParsedItem{}
+	}
+	return items, nil
+}
+
+// scanInputs 递归列出 InputsDir 下的文件（相对路径，/ 分隔，按路径排序）。
+func scanInputs(dir string) ([]string, error) {
+	if _, err := os.Stat(dir); err != nil {
+		return nil, err
+	}
+	var out []string
+	err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil // 单个条目读不了就跳过
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, rerr := filepath.Rel(dir, p)
+		if rerr != nil {
+			return nil
+		}
+		rel = filepath.ToSlash(rel)
+		if _, ok := CleanRelPath(rel); ok {
+			out = append(out, rel)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// parseSession 是一次解析的运行状态：产物目录、资产命名与已解析条目。
+type parseSession struct {
+	ctx        context.Context
+	inputsDir  string
+	parsedDir  string
+	notesDir   string
+	assetsDir  string
+	bridge     string
+	items      []ParsedItem
+	assetSeq   int
+	assetBySrc map[string]string // 源标识 → 资产 key（同一张图被多处引用时复用）
+}
+
+// storeAsset 把一张图片写到 parsed/assets/<aN.ext>，返回资产 key。
+// srcKey 标识图片来源（同一 srcKey 只落一份）。
+func (s *parseSession) storeAsset(srcKey string, data []byte, nameForExt string) (string, error) {
+	if k, ok := s.assetBySrc[srcKey]; ok {
+		return k, nil
+	}
+	s.assetSeq++
+	key := fmt.Sprintf("a%d%s", s.assetSeq, imageExt(nameForExt, data))
+	// 资产文件名由我们自己生成（aN.ext），不含用户路径，杜绝目录穿越
+	if err := os.WriteFile(filepath.Join(s.assetsDir, key), data, 0o600); err != nil {
+		return "", err
+	}
+	s.assetBySrc[srcKey] = key
+	return key, nil
+}
+
+// addItem 给条目分配序号、把正文写到 parsed/notes/<idx>.md，并登记到 items 里。
+func (s *parseSession) addItem(it ParsedItem, content string) {
+	idx := len(s.items)
+	it.Index = idx
+	if it.Status == "" {
+		it.Status = "ok"
+	}
+	name := fmt.Sprintf("%d.md", idx)
+	it.NoteFile = path.Join(NotesSubDir, name)
+	if err := os.WriteFile(filepath.Join(s.notesDir, name), []byte(content), 0o600); err != nil {
+		it.Status = "error"
+		it.Error = "写入解析结果失败"
+	}
+	s.items = append(s.items, it)
+}
 
 // SupportedNoteExt 判断是否为可导入的笔记后缀，并返回对应格式。
 func SupportedNoteExt(name string) (string, bool) {
@@ -113,67 +285,28 @@ func CleanRelPath(p string) (string, bool) {
 		if seg == "" || strings.HasPrefix(seg, ".") || seg == "__MACOSX" {
 			return "", false
 		}
+		if !validPathSegment(seg) {
+			return "", false
+		}
 	}
 	return p, true
 }
 
-// Analyze 解析一批上传文件。单个文件失败只标记该条目为 error，不影响其它文件。
-// one2html 是 OneNote 解析器可执行文件路径，空表示不可用。
-func Analyze(files []InputFile, one2html string) *Result {
-	res := &Result{Assets: map[string][]byte{}}
-	// 先登记所有图片附件（Markdown 的相对路径图片可能先于/后于 md 文件上传）
-	type normFile struct {
-		rel  string
-		data []byte
+// validPathSegment 挡掉不能落盘的段名：冒号（Windows 盘符 `C:` / NTFS 备用数据流 `a:b`）、
+// `< > " | ? *`、控制字符，以及 Windows 会悄悄抹掉的段尾空格与点（否则落盘名与记录不一致）。
+func validPathSegment(seg string) bool {
+	if strings.ContainsAny(seg, `:<>"|?*`) {
+		return false
 	}
-	var notes []normFile
-	for _, f := range files {
-		rel, ok := CleanRelPath(f.Path)
-		if !ok {
-			res.Ignored++
-			continue
-		}
-		if IsAssetExt(rel) {
-			if len(f.Data) > 0 && len(f.Data) <= maxAssetBytes {
-				res.Assets[rel] = f.Data
-			}
-			continue
-		}
-		if _, ok := SupportedNoteExt(rel); !ok {
-			res.Ignored++
-			continue
-		}
-		notes = append(notes, normFile{rel: rel, data: f.Data})
-	}
-	// 稳定排序：同一目录下的 md/txt 按路径排序，结果可预期
-	sort.SliceStable(notes, func(i, j int) bool { return notes[i].rel < notes[j].rel })
-
-	usedAssets := map[string]bool{}
-	for _, nf := range notes {
-		format, _ := SupportedNoteExt(nf.rel)
-		switch format {
-		case FormatMD:
-			items, keys := parseMarkdownItem(nf.rel, nf.data, res.Assets)
-			for _, k := range keys {
-				usedAssets[k] = true
-			}
-			res.Items = append(res.Items, items...)
-		case FormatTXT:
-			res.Items = append(res.Items, parseTXTItem(nf.rel, nf.data))
-		case FormatOne:
-			res.Items = append(res.Items, parseOneFile(nf.rel, nf.data, one2html, res, usedAssets)...)
+	for _, r := range seg {
+		if r < 0x20 || r == 0x7f {
+			return false
 		}
 	}
-	// 只保留被引用到的附件，避免把无关图片常驻内存
-	for k := range res.Assets {
-		if !usedAssets[k] {
-			delete(res.Assets, k)
-		}
+	if strings.HasSuffix(seg, " ") || strings.HasSuffix(seg, ".") {
+		return false
 	}
-	if res.Items == nil {
-		res.Items = []Item{}
-	}
-	return res
+	return true
 }
 
 // maxAssetBytes 与 store.SaveUpload 的单张图片上限保持一致。
@@ -270,22 +403,28 @@ func parseFlexTime(v string) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("invalid time")
 }
 
-func parseMarkdownItem(rel string, data []byte, assets map[string][]byte) ([]Item, []string) {
-	src := rel
-	bodyRaw := strings.TrimPrefix(string(data), "\uFEFF")
-	fm, body := parseLocalFrontMatter(bodyRaw)
-	body = strings.ReplaceAll(body, "\r\n", "\n")
+// parseMarkdown 解析一个 .md：front matter 的 title/tags/时间保留，相对路径图片从 inputs 复制成资产。
+func (s *parseSession) parseMarkdown(rel, abs string) {
+	data, err := os.ReadFile(abs)
+	if err != nil {
+		s.addItem(ParsedItem{Source: rel, Format: FormatMD, Title: stemTitle(rel), Status: "error", Error: "读取文件失败"}, "")
+		return
+	}
 	baseDir := path.Dir(rel)
 	if baseDir == "." {
 		baseDir = ""
 	}
+	bodyRaw := strings.TrimPrefix(string(data), "\uFEFF")
+	fm, body := parseLocalFrontMatter(bodyRaw)
+	body = strings.ReplaceAll(body, "\r\n", "\n")
+
 	used := map[string]bool{}
 	var order []string
 	content := reMDImage.ReplaceAllStringFunc(body, func(m string) string {
 		sm := reMDImage.FindStringSubmatch(m)
 		alt := sm[1]
 		target := strings.Trim(sm[2], "<>")
-		key, ok := resolveMDRef(baseDir, target, assets)
+		key, ok := s.resolveLocalAsset(baseDir, target)
 		if !ok {
 			return m
 		}
@@ -303,15 +442,15 @@ func parseMarkdownItem(rel string, data []byte, assets map[string][]byte) ([]Ite
 			title = stemTitle(rel)
 		}
 	}
-	item := Item{
-		Source:  src,
+	item := ParsedItem{
+		Source:  rel,
 		Format:  FormatMD,
 		Title:   title,
 		Dir:     baseDir,
 		Chars:   store.Words(content),
 		Images:  len(order),
 		Tags:    fm.Tags,
-		Size:    len(data),
+		Size:    int64(len(data)),
 		Created: fm.Created,
 		Updated: fm.Updated,
 	}
@@ -321,13 +460,11 @@ func parseMarkdownItem(rel string, data []byte, assets map[string][]byte) ([]Ite
 	} else {
 		item.Status = "ok"
 	}
-	item.Content = content
-	item.assets = order
-	return []Item{item}, order
+	s.addItem(item, content)
 }
 
-// resolveMDRef 把 Markdown 里的相对图片路径解析为上传集合中的附件 key。
-func resolveMDRef(baseDir, ref string, assets map[string][]byte) (string, bool) {
+// resolveLocalAsset 把 Markdown 里的相对图片路径解析成 inputs 里的真实文件，并复制成资产返回 key。
+func (s *parseSession) resolveLocalAsset(baseDir, ref string) (string, bool) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
 		return "", false
@@ -346,16 +483,31 @@ func resolveMDRef(baseDir, ref string, assets map[string][]byte) (string, bool) 
 	}
 	for _, c := range cands {
 		c = strings.ReplaceAll(c, "\\", "/")
-		if strings.HasPrefix(c, "/") {
-			c = strings.TrimPrefix(c, "/")
-		}
+		c = strings.TrimPrefix(c, "/")
 		key := path.Clean(path.Join(baseDir, c))
-		if strings.HasPrefix(key, "../") || key == ".." {
+		if key == "" || key == "." || key == ".." || strings.HasPrefix(key, "../") {
 			continue
 		}
-		if _, ok := assets[key]; ok {
-			return key, true
+		if _, ok := CleanRelPath(key); !ok {
+			continue
 		}
+		if !IsAssetExt(key) {
+			continue
+		}
+		full := filepath.Join(s.inputsDir, filepath.FromSlash(key))
+		info, err := os.Stat(full)
+		if err != nil || info.IsDir() || info.Size() == 0 || info.Size() > maxAssetBytes {
+			continue
+		}
+		raw, err := os.ReadFile(full)
+		if err != nil || !isSupportedImage(raw) {
+			continue
+		}
+		assetKey, err := s.storeAsset("in:"+key, raw, key)
+		if err != nil {
+			continue
+		}
+		return assetKey, true
 	}
 	return "", false
 }
@@ -375,8 +527,12 @@ func stemTitle(rel string) string {
 
 /* ---------------- TXT ---------------- */
 
-func parseTXTItem(rel string, data []byte) Item {
-	src := rel
+func (s *parseSession) parseTXT(rel, abs string) {
+	data, err := os.ReadFile(abs)
+	if err != nil {
+		s.addItem(ParsedItem{Source: rel, Format: FormatTXT, Title: stemTitle(rel), Status: "error", Error: "读取文件失败"}, "")
+		return
+	}
 	text, enc := decodeText(data)
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 	text = strings.ReplaceAll(text, "\r", "\n")
@@ -388,18 +544,18 @@ func parseTXTItem(rel string, data []byte) Item {
 	if r := []rune(title); len(r) > 80 {
 		title = string(r[:80])
 	}
-	item := Item{
-		Source:  src,
-		Format:  FormatTXT,
-		Title:   title,
-		Dir:     path.Dir(rel),
-		Chars:   store.Words(content),
-		Size:    len(data),
-		Note:    enc,
-		Content: content,
+	dir := path.Dir(rel)
+	if dir == "." {
+		dir = ""
 	}
-	if item.Dir == "." {
-		item.Dir = ""
+	item := ParsedItem{
+		Source: rel,
+		Format: FormatTXT,
+		Title:  title,
+		Dir:    dir,
+		Chars:  store.Words(content),
+		Size:   int64(len(data)),
+		Note:   enc,
 	}
 	if strings.TrimSpace(content) == "" {
 		item.Status = "error"
@@ -407,7 +563,7 @@ func parseTXTItem(rel string, data []byte) Item {
 	} else {
 		item.Status = "ok"
 	}
-	return item
+	s.addItem(item, content)
 }
 
 // decodeText 依次尝试 UTF-8（含 BOM）与 GB18030；都失败则退回 UTF-8 容错替换。
@@ -461,6 +617,42 @@ func txtToMarkdown(text string) (string, string) {
 
 func collapseSpaces(s string) string {
 	return strings.Join(strings.Fields(s), " ")
+}
+
+/* ---------------- 图片类型 ---------------- */
+
+// isSupportedImage 与 store.SaveUpload 的类型校验保持一致（png / jpeg / gif / webp）。
+func isSupportedImage(data []byte) bool {
+	switch http.DetectContentType(data) {
+	case "image/png", "image/jpeg", "image/gif", "image/webp":
+		return true
+	}
+	return false
+}
+
+// imageExt 决定资产后缀：优先用原文件名后缀，其次按内容嗅探，最后兜底 .png。
+func imageExt(name string, data []byte) string {
+	switch strings.ToLower(path.Ext(name)) {
+	case ".png":
+		return ".png"
+	case ".jpg", ".jpeg":
+		return ".jpg"
+	case ".gif":
+		return ".gif"
+	case ".webp":
+		return ".webp"
+	}
+	switch http.DetectContentType(data) {
+	case "image/png":
+		return ".png"
+	case "image/jpeg":
+		return ".jpg"
+	case "image/gif":
+		return ".gif"
+	case "image/webp":
+		return ".webp"
+	}
+	return ".png"
 }
 
 /* ---------------- OneNote 解析器定位 ---------------- */

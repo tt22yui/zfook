@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -31,7 +30,9 @@ func New(s *store.Store, dist fs.FS) http.Handler {
 	r.Use(middleware.Recoverer)
 	r.Use(securityHeaders)
 
-	h := &handler{s: s}
+	h := &handler{s: s, imports: newImportManager(s)}
+	// 导入任务的后台 worker：懒启动一次，顺带恢复上次没跑完的任务
+	h.imports.start()
 
 	r.Route("/api", func(r chi.Router) {
 		r.Get("/health", h.health)
@@ -56,8 +57,11 @@ func New(s *store.Store, dist fs.FS) http.Handler {
 		r.Post("/upload", h.upload)
 		r.Post("/reindex", h.reindex)
 		r.Post("/export/pdf", h.exportPDF)
-		r.Post("/import/analyze", h.importAnalyze)
-		r.Post("/import/commit", h.importCommit)
+		r.Post("/import/jobs", h.importCreateJob)
+		r.Get("/import/jobs", h.importListJobs)
+		r.Get("/import/jobs/{id}", h.importGetJob)
+		r.Post("/import/jobs/{id}/cancel", h.importCancelJob)
+		r.Post("/import/jobs/{id}/undo", h.importUndoJob)
 		r.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "不支持的请求方法")
 		})
@@ -149,8 +153,8 @@ func cacheControlFor(clean string) string {
 type handler struct {
 	s *store.Store
 
-	importMu sync.Mutex
-	imports  map[string]*importSession
+	// imports 管理后台导入任务（状态在 <data>/.imports/<id>/job.json）
+	imports *importManager
 }
 
 /* ---------------- helpers ---------------- */

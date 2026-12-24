@@ -256,6 +256,12 @@ func writeAtomic(path string, data []byte) error {
 	return nil
 }
 
+// WriteFileAtomic 原子写一个普通文件（同目录临时文件 → fsync → rename）。
+// 导出给导入任务写 job.json 之类的非笔记文件复用同一套原子写逻辑。
+func WriteFileAtomic(path string, data []byte) error {
+	return writeAtomic(path, data)
+}
+
 // fileModTime 取文件真实的修改时间（拿不到时退回 fallback）。
 // 索引对账（syncIndexLocked）是拿索引里记的 mtime 和磁盘文件的 ModTime 比，
 // 所以这里必须用磁盘上的时间，不能用写入前内存里的 time.Now()——否则每次启动都会

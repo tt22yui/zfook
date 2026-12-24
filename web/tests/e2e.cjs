@@ -2296,7 +2296,7 @@ async function main() {
     { codeBlockState, codeBlockMd }
   );
 
-  // [17] 导入笔记（Markdown / TXT）：三步向导、预览、冲突加序号、跳过、撤销
+  // [17] 导入笔记（Markdown / TXT）：上传即后台解析并自动落盘、断线恢复、重名策略、撤销
   console.log('\n[17] 导入笔记（OneNote / Markdown / TXT）');
   {
     const os = require('os');
@@ -2312,23 +2312,25 @@ async function main() {
     await page.click('#importBtn');
     await page.waitForTimeout(150);
     check('导入弹窗从侧栏按钮打开', await page.locator('#importOverlay.open').isVisible());
-    check('未选文件时下一步禁用', await page.locator('#impNext').isDisabled());
+    check('未选文件时开始导入禁用', await page.locator('#impNext').isDisabled());
     await page.setInputFiles('#importDlg input[data-imp-file]', [path.join(impDir, 'a.md'), path.join(impDir, 'b.md'), path.join(impDir, 't.txt')]);
     await page.waitForTimeout(120);
     check('已选文件列出 3 个', (await page.locator('#impPickedList .imp-frow').count()) === 3);
     const chips = await page.locator('#importDlg .imp-chip').allInnerTexts();
     check('按扩展名自动识别格式（Markdown 2 / TXT 1）', chips.some((t) => t.includes('Markdown') && t.includes('2')) && chips.some((t) => t.includes('TXT') && t.includes('1')), chips);
+    check(
+      '第 1 步就给出导入选项（目标目录 / 重名策略 / 保留结构 / 保留时间）',
+      (await page.locator('#impTarget').isVisible()) &&
+        (await page.locator('#importDlg input[type="radio"][value="skip"]').isVisible()) &&
+        (await page.locator('#importDlg input[type="checkbox"]').count()) === 2
+    );
+    check('第 1 步主按钮文案为「开始导入」', (await page.locator('#impNext').innerText()).trim() === '开始导入');
     await page.click('#impNext');
-    await page.waitForSelector('#impPreviewList', { timeout: 15000 });
-    await page.waitForTimeout(150);
-    check('预览 3 篇', (await page.locator('#impPreviewList .imp-frow').count()) === 3);
-    const prevText = await page.locator('#impPreviewList').innerText();
-    check('预览显示标题/目录/字数', prevText.includes('导入测试A') && prevText.includes('inbox') && prevText.includes('导入测试TXT'), prevText.slice(0, 200));
-    await page.click('#impNext');
-    await page.waitForSelector('#impResultList', { timeout: 15000 });
+    // 上传完即在后台解析并自动落盘，这里直接等进入第 3 步结果页
+    await page.waitForSelector('#impResultList', { timeout: 30000 });
     await page.waitForTimeout(250);
     const doneText = (await page.locator('#impDoneSummary').innerText()).replace(/\s+/g, ' ');
-    check('导入完成 3 篇', doneText.includes('已导入 3 篇'), doneText);
+    check('后台自动导入完成 3 篇', doneText.includes('已导入 3 篇'), doneText);
     await page.click('#impDone');
     await page.waitForTimeout(400);
     const treeTxt = await page.locator('#tree').innerText();
@@ -2341,25 +2343,58 @@ async function main() {
     });
     check('Markdown front matter title/tags 保留', !!noteA && noteA.body?.title === '导入测试A' && (noteA.body?.tags || []).includes('导入') && noteA.body?.content?.includes('# 第一章'), noteA && noteA.body);
 
-    // 再次导入同名 txt：预览默认自动加序号；切跳过预览显示跳过
+    // 再次导入同名 txt：重名策略选「跳过」
     await page.click('#importBtn');
-    await page.waitForTimeout(120);
+    await page.waitForTimeout(180);
     await page.setInputFiles('#importDlg input[data-imp-file]', path.join(impDir, 't.txt'));
-    await page.click('#impNext');
-    await page.waitForSelector('#impPreviewList', { timeout: 15000 });
-    await page.waitForTimeout(150);
-    check('重名预览：自动加序号', (await page.locator('#impSummary').innerText()).includes('自动加序号') && (await page.locator('#impPreviewList').innerText()).includes('导入测试TXT (2)'));
-    await page.locator('#importDlg input[type="radio"][value="skip"]').check();
     await page.waitForTimeout(100);
-    check('重名预览：跳过', (await page.locator('#impSummary').innerText()).includes('跳过'));
+    await page.locator('#importDlg input[type="radio"][value="skip"]').check();
+    await page.click('#impNext');
+    await page.waitForSelector('#impResultList', { timeout: 30000 });
+    await page.waitForTimeout(200);
+    const skipText = (await page.locator('#impDoneSummary').innerText()).replace(/\s+/g, ' ');
+    check('重名跳过：跳过 1 篇', skipText.includes('跳过 1 篇') && skipText.includes('已导入 0 篇'), skipText);
+    check('跳过条目给出原因', (await page.locator('#impResultList').innerText()).includes('已存在同名笔记'));
+
+    // 再导入一批（第 3 步 → 第 1 步），这次重名策略用「自动加序号」
+    await page.click('#impAgain');
+    await page.waitForTimeout(150);
+    check(
+      '再导入一批回到第 1 步（已选文件已清空）',
+      (await page.locator('#impPick').isVisible()) && (await page.locator('#impNext').innerText()).trim() === '开始导入'
+    );
+    await page.setInputFiles('#importDlg input[data-imp-file]', path.join(impDir, 't.txt'));
+    await page.waitForTimeout(100);
     await page.locator('#importDlg input[type="radio"][value="rename"]').check();
     await page.click('#impNext');
-    await page.waitForSelector('#impResultList', { timeout: 15000 });
+    await page.waitForSelector('#impResultList', { timeout: 30000 });
     await page.waitForTimeout(200);
     check('导入后标题自动加序号', (await page.locator('#impResultList').innerText()).includes('导入测试TXT (2)'));
     await page.click('#impUndo');
-    await page.waitForFunction(() => !document.querySelector('#tree').innerText.includes('导入测试TXT (2)'), null, { timeout: 8000 }).catch(() => {});
+    await page.waitForFunction(() => !document.querySelector('#tree').innerText.includes('导入测试TXT (2)'), null, { timeout: 10000 }).catch(() => {});
     check('撤销本次导入：笔记移入回收站', !(await page.locator('#tree').innerText()).includes('导入测试TXT (2)'));
+    await page.click('#impDone');
+    await page.waitForTimeout(150);
+
+    // 断线恢复：上传后立刻关掉弹窗（任务在后台继续），再次打开不选文件也能看到任务与结果
+    await page.click('#importBtn');
+    await page.waitForTimeout(180);
+    await page.setInputFiles('#importDlg input[data-imp-file]', path.join(impDir, 'a.md'));
+    await page.waitForTimeout(100);
+    await page.click('#impNext');
+    await page.waitForTimeout(60);
+    await page.click('.imp-x'); // 处理中允许关闭：关掉弹窗，任务继续
+    await page.waitForTimeout(150);
+    check('处理中可以直接关闭弹窗（后台继续）', !(await page.locator('#importOverlay.open').isVisible()));
+    await page.click('#importBtn');
+    await page.waitForSelector('#impProgress, #impResultList', { timeout: 30000 });
+    const resumed = await page.locator('#importOverlay').isVisible();
+    await page.waitForSelector('#impResultList', { timeout: 30000 });
+    await page.waitForTimeout(250);
+    const resumeText = (await page.locator('#impDoneSummary').innerText()).replace(/\s+/g, ' ');
+    check('重新打开弹窗恢复显示任务结果（无需重新选文件）', resumed && resumeText.includes('已导入 1 篇'), resumeText);
+    await page.waitForFunction(() => document.querySelector('#tree').innerText.includes('导入测试A (2)'), null, { timeout: 10000 }).catch(() => {});
+    check('后台任务结束后新笔记进目录树', (await page.locator('#tree').innerText()).includes('导入测试A (2)'));
     await page.click('#impDone');
     await page.waitForTimeout(150);
 
@@ -2367,10 +2402,10 @@ async function main() {
     await page.click('.tree-dir[data-dir="inbox"]', { button: 'right' });
     await page.waitForTimeout(150);
     await page.click('#noteCtx [data-act="import"]');
-    await page.waitForTimeout(150);
+    await page.waitForTimeout(250);
     check('目录右键入口打开导入弹窗', await page.locator('#importOverlay.open').isVisible());
     await page.click('#importDlg .imp-foot .plain-btn:not(.primary)');
-    await page.waitForTimeout(120);
+    await page.waitForTimeout(150);
     check('取消后导入弹窗关闭', !(await page.locator('#importOverlay.open').isVisible()));
     fs.rmSync(impDir, { recursive: true, force: true });
   }

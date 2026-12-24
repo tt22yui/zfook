@@ -1,6 +1,7 @@
 package importer
 
 import (
+	"context"
 	"io"
 	"os"
 	"path/filepath"
@@ -14,6 +15,63 @@ import (
 
 	"github.com/tt22yui/zfook/store"
 )
+
+// writeInputs 把一组输入文件按相对路径写进一个临时 inputs 目录。
+func writeInputs(t *testing.T, files map[string][]byte) string {
+	t.Helper()
+	inputs := t.TempDir()
+	for rel, data := range files {
+		p := filepath.Join(inputs, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return inputs
+}
+
+// parseFiles 跑一遍 Parse，返回解析产物目录与条目。
+func parseFiles(t *testing.T, files map[string][]byte, bridge string) (string, []ParsedItem) {
+	t.Helper()
+	inputs := writeInputs(t, files)
+	parsed := filepath.Join(t.TempDir(), "parsed")
+	items, err := Parse(ParseOptions{InputsDir: inputs, ParsedDir: parsed, Bridge: bridge})
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	return parsed, items
+}
+
+// readNote 读回解析阶段的正文文件。
+func readNote(t *testing.T, parsedDir string, it ParsedItem) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(parsedDir, filepath.FromSlash(it.NoteFile)))
+	if err != nil {
+		t.Fatalf("read note file %s: %v", it.NoteFile, err)
+	}
+	return string(b)
+}
+
+// commitAll 跑一遍 Commit 并收集全部结果行。
+func commitAll(t *testing.T, st *store.Store, parsedDir string, items []ParsedItem, opt CommitOptions) ([]CommitResult, error) {
+	t.Helper()
+	var out []CommitResult
+	err := Commit(st, parsedDir, items, opt, CommitHooks{
+		OnResults: func(rows []CommitResult) { out = append(out, rows...) },
+	})
+	return out, err
+}
+
+func resultByTitle(results []CommitResult, title string) *CommitResult {
+	for i := range results {
+		if results[i].Title == title {
+			return &results[i]
+		}
+	}
+	return nil
+}
 
 func TestCleanRelPath(t *testing.T) {
 	cases := []struct {
@@ -30,6 +88,21 @@ func TestCleanRelPath(t *testing.T) {
 		{"../evil.md", "", false},
 		{"__MACOSX/a.md", "", false},
 		{"", "", false},
+		// Windows 盘符 / 冒号（NTFS 备用数据流）/ 其它非法文件名字符：一律忽略，别落盘成怪路径或 500
+		{"C:/Users/x/note.md", "", false},
+		{"C:////Users////x////note.md", "", false},
+		{"weird:name.md", "", false},
+		{"a/b:c.md", "", false},
+		{"bad<name>.md", "", false},
+		{"bad>name.md", "", false},
+		{"bad|name.md", "", false},
+		{"bad?name.md", "", false},
+		{"bad*name.md", "", false},
+		{"quote\"name.md", "", false},
+		{"a\tb.md", "", false},
+		// Windows 会悄悄抹掉段尾空格 / 点，落盘名会与记录不一致
+		{"dir /a.md", "", false},
+		{"dir./a.md", "", false},
 	}
 	for _, c := range cases {
 		got, ok := CleanRelPath(c.in)
@@ -39,51 +112,53 @@ func TestCleanRelPath(t *testing.T) {
 	}
 }
 
-func TestAnalyzeMarkdownWithImage(t *testing.T) {
+func TestParseMarkdownWithImage(t *testing.T) {
 	png := mustPNG(t)
 	md := "---\ntitle: 读书笔记\ntags: [阅读, 摘要]\n---\n# 第一章\n\n看图：\n\n![图一](./img/a.png)\n\n外链 ![](https://example.com/x.png)\n"
-	res := Analyze([]InputFile{
-		{Path: "读书/读书笔记.md", Data: []byte(md)},
-		{Path: "读书/img/a.png", Data: png},
-		{Path: "读书/.obsidian/app.json", Data: []byte("{}")},
+	parsedDir, items := parseFiles(t, map[string][]byte{
+		"读书/读书笔记.md":            []byte(md),
+		"读书/img/a.png":          png,
+		"读书/.obsidian/app.json": []byte("{}"),
 	}, "")
-	if len(res.Items) != 1 {
-		t.Fatalf("items = %d, want 1", len(res.Items))
+	if len(items) != 1 {
+		t.Fatalf("items = %d, want 1", len(items))
 	}
-	it := res.Items[0]
+	it := items[0]
 	if it.Status != "ok" || it.Title != "读书笔记" || it.Dir != "读书" {
 		t.Fatalf("item = %+v", it)
 	}
-	if it.Images != 1 || len(it.assets) != 1 || it.assets[0] != "读书/img/a.png" {
-		t.Fatalf("assets = %v images=%d", it.assets, it.Images)
+	if it.Images != 1 || it.Index != 0 || it.NoteFile != "notes/0.md" {
+		t.Fatalf("images=%d index=%d noteFile=%q", it.Images, it.Index, it.NoteFile)
 	}
-	if len(it.Tags) != 2 || res.Ignored != 1 {
-		t.Fatalf("tags=%v ignored=%d", it.Tags, res.Ignored)
+	if len(it.Tags) != 2 {
+		t.Fatalf("tags=%v", it.Tags)
 	}
-	if !strings.Contains(it.Content, "![图一](zfook-asset://") {
-		t.Fatalf("placeholder missing: %s", it.Content)
+	content := readNote(t, parsedDir, it)
+	if !strings.Contains(content, "![图一](zfook-asset://a1.png)") {
+		t.Fatalf("placeholder missing: %s", content)
 	}
-	if !strings.Contains(it.Content, "https://example.com/x.png") {
-		t.Fatalf("external link should be kept: %s", it.Content)
+	if !strings.Contains(content, "https://example.com/x.png") {
+		t.Fatalf("external link should be kept: %s", content)
 	}
-	if _, ok := res.Assets["读书/img/a.png"]; !ok {
-		t.Fatalf("asset not kept: %v", res.Assets)
+	asset, err := os.ReadFile(filepath.Join(parsedDir, "assets", "a1.png"))
+	if err != nil || len(asset) != len(png) {
+		t.Fatalf("asset not written: %v (%d bytes)", err, len(asset))
 	}
 }
 
-func TestAnalyzeTXTBatchNoMerge(t *testing.T) {
+func TestParseTXTBatchNoMerge(t *testing.T) {
 	gbk, err := simplifiedchinese.GB18030.NewEncoder().Bytes([]byte("灵感碎片\n\n第一段第一行\n第一段第二行\n\n第二段"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	res := Analyze([]InputFile{
-		{Path: "a/灵感碎片.txt", Data: gbk},
-		{Path: "a/英文.txt", Data: []byte("Hello\n\nWorld")},
+	parsedDir, items := parseFiles(t, map[string][]byte{
+		"a/灵感碎片.txt": gbk,
+		"a/英文.txt":   []byte("Hello\n\nWorld"),
 	}, "")
-	if len(res.Items) != 2 {
-		t.Fatalf("items = %d, want 2（每文件一篇，不合并）", len(res.Items))
+	if len(items) != 2 {
+		t.Fatalf("items = %d, want 2（每文件一篇，不合并）", len(items))
 	}
-	it := res.Items[0] // a/灵感碎片.txt 排在前面
+	it := items[0] // a/灵感碎片.txt 排在前面
 	if it.Format != FormatTXT || it.Title != "灵感碎片" || it.Dir != "a" {
 		t.Fatalf("item = %+v", it)
 	}
@@ -91,11 +166,46 @@ func TestAnalyzeTXTBatchNoMerge(t *testing.T) {
 		t.Fatalf("encoding = %q", it.Note)
 	}
 	want := "灵感碎片\n\n第一段第一行  \n第一段第二行\n\n第二段"
-	if it.Content != want {
-		t.Fatalf("content = %q, want %q", it.Content, want)
+	if got := readNote(t, parsedDir, it); got != want {
+		t.Fatalf("content = %q, want %q", got, want)
 	}
-	if res.Items[1].Title != "Hello" || res.Items[1].Content != "Hello\n\nWorld" {
-		t.Fatalf("item2 = %+v", res.Items[1])
+	if items[1].Title != "Hello" || readNote(t, parsedDir, items[1]) != "Hello\n\nWorld" {
+		t.Fatalf("item2 = %+v", items[1])
+	}
+}
+
+func TestParseIndexPersisted(t *testing.T) {
+	parsedDir, items := parseFiles(t, map[string][]byte{
+		"a.md":  []byte("# 甲\n\n正文"),
+		"b.txt": []byte("乙\n\n正文"),
+	}, "")
+	// items.json 必须能读回来，且与返回的条目一致（服务重启后续跑落盘阶段要用）
+	got, err := ReadItems(parsedDir)
+	if err != nil {
+		t.Fatalf("read items.json: %v", err)
+	}
+	if len(got) != len(items) || len(got) != 2 {
+		t.Fatalf("items.json = %+v", got)
+	}
+	for i := range got {
+		if got[i].Index != i || got[i].Title != items[i].Title || got[i].NoteFile != items[i].NoteFile {
+			t.Fatalf("item[%d] = %+v, want %+v", i, got[i], items[i])
+		}
+	}
+}
+
+func TestParseCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	inputs := writeInputs(t, map[string][]byte{"a.md": []byte("正文")})
+	items, err := Parse(ParseOptions{
+		InputsDir: inputs, ParsedDir: filepath.Join(t.TempDir(), "parsed"), Ctx: ctx,
+	})
+	if err == nil {
+		t.Fatal("expected cancel error")
+	}
+	if len(items) != 0 {
+		t.Fatalf("items = %+v, want none", items)
 	}
 }
 
@@ -114,7 +224,12 @@ func TestHTMLToMarkdown(t *testing.T) {
 <div class="outline-element"><p> </p></div>
 </div></body></html>`
 	doc := mustParse(t, page)
-	md, keys := convertHTMLPage(doc, "笔记本/节", func(k string) bool { return k == "笔记本/节/pic.png" })
+	md, keys := convertHTMLPage(doc, "笔记本/节", func(k string) (string, bool) {
+		if k == "笔记本/节/pic.png" {
+			return "a7.png", true
+		}
+		return "", false
+	})
 	wants := []string{
 		"## Todo",
 		"- [x] 已完成 **重点**",
@@ -123,7 +238,7 @@ func TestHTMLToMarkdown(t *testing.T) {
 		"*斜体* 与 [链接](https://example.com/a%20b)",
 		"1. 第一",
 		"2. 第二",
-		"![示意图](zfook-asset://",
+		"![示意图](zfook-asset://a7.png)",
 		"| 列A | 列B\\|竖线 |",
 		"| --- | --- |",
 		"| 1 | 2 |",
@@ -136,7 +251,7 @@ func TestHTMLToMarkdown(t *testing.T) {
 	if strings.Contains(md, "项目周会") {
 		t.Errorf("title block should be dropped:\n%s", md)
 	}
-	if len(keys) != 1 || keys[0] != "笔记本/节/pic.png" {
+	if len(keys) != 1 || keys[0] != "a7.png" {
 		t.Errorf("keys = %v", keys)
 	}
 }
@@ -153,28 +268,32 @@ func TestCommitConflictRenameSkipAndKeepTimes(t *testing.T) {
 	png := mustPNG(t)
 	created := time.Date(2024, 5, 1, 10, 0, 0, 0, time.Local)
 	updated := time.Date(2024, 5, 2, 11, 0, 0, 0, time.Local)
-	res := Analyze([]InputFile{
-		{Path: "周报/周会.md", Data: []byte("---\ntitle: 周会\ncreated: 2024-05-01T10:00:00+08:00\nupdated: 2024-05-02T11:00:00+08:00\n---\n新版周会\n\n![x](a.png)\n")},
-		{Path: "周报/a.png", Data: png},
-		{Path: "周报/第二篇.md", Data: []byte("# 第二篇\n\n正文")},
+	parsedDir, items := parseFiles(t, map[string][]byte{
+		"周报/周会.md":  []byte("---\ntitle: 周会\ncreated: 2024-05-01T10:00:00+08:00\nupdated: 2024-05-02T11:00:00+08:00\n---\n新版周会\n\n![x](a.png)\n"),
+		"周报/a.png":  png,
+		"周报/第二篇.md": []byte("# 第二篇\n\n正文"),
 	}, "")
-	items, sum, err := Commit(st, res, CommitOptions{TargetDir: "inbox", Conflict: "rename", KeepDirs: true, KeepMtime: true})
+	results, err := commitAll(t, st, parsedDir, items, CommitOptions{TargetDir: "inbox", Conflict: "rename", KeepDirs: true, KeepMtime: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sum.Imported != 2 || sum.Failed != 0 {
-		t.Fatalf("summary = %+v results=%+v", sum, items)
+	if sum := SummaryOf(results); sum.Imported != 2 || sum.Failed != 0 {
+		t.Fatalf("summary = %+v results=%+v", sum, results)
 	}
 	// 第一轮：周会 → 周会 (2)
-	n0, err := st.ReadNote(items[0].ID)
+	r := resultByTitle(results, "周会 (2)")
+	if r == nil || r.Status != "created" || r.Dir != "inbox/周报" || r.Images != 1 {
+		t.Fatalf("renamed result = %+v (all=%+v)", r, results)
+	}
+	n0, err := st.ReadNote(r.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if n0.Title != "周会 (2)" || n0.Dir != "inbox/周报" {
 		t.Fatalf("note0 title=%q dir=%q", n0.Title, n0.Dir)
 	}
-	if !strings.Contains(n0.Content, "/attachments/") || items[0].Images != 1 {
-		t.Fatalf("asset not resolved: %s images=%d", n0.Content, items[0].Images)
+	if !strings.Contains(n0.Content, "/attachments/") || strings.Contains(n0.Content, assetScheme) {
+		t.Fatalf("asset not resolved: %s", n0.Content)
 	}
 	if !n0.Created.Equal(created) {
 		t.Fatalf("created = %v want %v", n0.Created, created)
@@ -184,39 +303,122 @@ func TestCommitConflictRenameSkipAndKeepTimes(t *testing.T) {
 	}
 
 	// 再导入到 inbox/周报：skip 模式跳过已存在标题
-	res2 := Analyze([]InputFile{{Path: "周报/周会.md", Data: []byte("---\ntitle: 周会\n---\n重复")}}, "")
-	items2, sum2, err := Commit(st, res2, CommitOptions{TargetDir: "inbox", Conflict: "skip", KeepDirs: true})
+	parsed2, items2 := parseFiles(t, map[string][]byte{
+		"周报/周会.md": []byte("---\ntitle: 周会\n---\n重复"),
+	}, "")
+	results2, err := commitAll(t, st, parsed2, items2, CommitOptions{TargetDir: "inbox", Conflict: "skip", KeepDirs: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = items2
-	if sum2.Skipped != 1 {
-		t.Fatalf("skip failed: %+v %+v", items2, sum2)
+	if sum := SummaryOf(results2); sum.Skipped != 1 {
+		t.Fatalf("skip failed: %+v %+v", results2, sum)
 	}
+
 	// 已有 周会 / 周会 (2) → 下一个是 周会 (3)
-	res3 := Analyze([]InputFile{{Path: "周会2.md", Data: []byte("---\ntitle: 周会\n---\n第三")}}, "")
-	items3, _, err := Commit(st, res3, CommitOptions{TargetDir: "inbox", Conflict: "rename"})
+	parsed3, items3 := parseFiles(t, map[string][]byte{
+		"周报/周会.md": []byte("---\ntitle: 周会\n---\n第四"),
+	}, "")
+	results3, err := commitAll(t, st, parsed3, items3, CommitOptions{TargetDir: "inbox", Conflict: "rename", KeepDirs: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if items3[0].Title != "周会" {
-		// 根目录 inbox 没有「周会」，所以这里不冲突
-		t.Fatalf("root title = %q, want 周会", items3[0].Title)
+	if r := resultByTitle(results3, "周会 (3)"); r == nil || r.Dir != "inbox/周报" {
+		t.Fatalf("results3 = %+v, want 周会 (3) in inbox/周报", results3)
 	}
-	// 不保留目录结构 → 落在 inbox 根目录；再导一篇同名到 inbox/周报 走 rename → 周会 (3)
-	res4 := Analyze([]InputFile{{Path: "周报/周会.md", Data: []byte("---\ntitle: 周会\n---\n第四")}}, "")
-	items4, _, err := Commit(st, res4, CommitOptions{TargetDir: "inbox", Conflict: "rename", KeepDirs: true})
+
+	// 不保留目录结构 → 落在 inbox 根目录（根目录没有「周会」，不冲突）
+	parsed4, items4 := parseFiles(t, map[string][]byte{
+		"周报/周会.md": []byte("---\ntitle: 周会\n---\n第五"),
+	}, "")
+	results4, err := commitAll(t, st, parsed4, items4, CommitOptions{TargetDir: "inbox", Conflict: "rename"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if items4[0].Title != "周会 (3)" || items4[0].Dir != "inbox/周报" {
-		t.Fatalf("title=%q dir=%q, want 周会 (3) in inbox/周报", items4[0].Title, items4[0].Dir)
+	if r := resultByTitle(results4, "周会"); r == nil || r.Dir != "inbox" {
+		t.Fatalf("results4 = %+v, want 周会 in inbox", results4)
 	}
 }
 
-// TestOneNoteSample 用真实的 .one 样本验证 one2html 链路（样本不入库，通过环境变量指定）。
+func TestCommitResumeSkipsExisting(t *testing.T) {
+	st := openStore(t)
+	parsedDir, items := parseFiles(t, map[string][]byte{
+		"a.md": []byte("# 甲\n\n正文"),
+		"b.md": []byte("# 乙\n\n正文"),
+	}, "")
+	// 先只写第一篇（模拟服务重启前已完成的部分结果）
+	var first []CommitResult
+	err := Commit(st, parsedDir, items, CommitOptions{TargetDir: "inbox", Conflict: "rename"}, CommitHooks{
+		BatchSize: 1,
+		OnResults: func(rows []CommitResult) {
+			if len(first) == 0 {
+				first = append(first, rows...)
+			}
+		},
+		Ctx: nil,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first) != 1 || first[0].Index != 0 {
+		t.Fatalf("first batch = %+v", first)
+	}
+	if len(st.AllNoteMeta()) != 2 {
+		t.Fatalf("notes = %d, want 2", len(st.AllNoteMeta()))
+	}
+
+	// 续跑：index 0 已有结果，只需补 index 1（这里已全部写完，续跑应不产生新笔记）
+	before := len(st.AllNoteMeta())
+	var again []CommitResult
+	err = Commit(st, parsedDir, items, CommitOptions{TargetDir: "inbox", Conflict: "rename"}, CommitHooks{
+		Existing:  map[int]bool{0: true, 1: true},
+		OnResults: func(rows []CommitResult) { again = append(again, rows...) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(again) != 0 {
+		t.Fatalf("resume produced %+v", again)
+	}
+	if len(st.AllNoteMeta()) != before {
+		t.Fatalf("notes changed on empty resume: %d → %d", before, len(st.AllNoteMeta()))
+	}
+}
+
+// TestCommitReportsProgressBeforeResults 验证每批先回调进度再回调结果：
+// 调用方通常在 OnResults 里落盘，这样同一批的进度与结果才能一次写下去（不会进度落后一批）。
+func TestCommitReportsProgressBeforeResults(t *testing.T) {
+	st := openStore(t)
+	parsedDir, items := parseFiles(t, map[string][]byte{
+		"a.md": []byte("# 甲\n\n正文"),
+		"b.md": []byte("# 乙\n\n正文"),
+		"c.md": []byte("# 丙\n\n正文"),
+		"d.md": []byte("# 丁\n\n正文"),
+	}, "")
+	lastDone := 0
+	var doneAtResults []int
+	processed := 0
+	err := Commit(st, parsedDir, items, CommitOptions{TargetDir: "inbox", Conflict: "rename"}, CommitHooks{
+		BatchSize:  2,
+		OnProgress: func(done, total int, current string) { lastDone = done },
+		OnResults: func(rows []CommitResult) {
+			doneAtResults = append(doneAtResults, lastDone)
+			processed += len(rows)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(doneAtResults) != 2 || doneAtResults[0] != 2 || doneAtResults[1] != 4 {
+		t.Fatalf("progress when results reported = %v, want [2 4]", doneAtResults)
+	}
+	if processed != 4 {
+		t.Fatalf("processed = %d, want 4", processed)
+	}
+}
+
+// TestOneNoteSample 用真实的 .one/.onepkg 样本验证 one2html 链路（样本不入库，通过环境变量指定）。
 //
-//	ZFOOK_TEST_ONE=<sample.one> ZFOOK_ONE2HTML=<one2html 路径> go test ./importer -run OneNote -v
+//	ZFOOK_TEST_ONE=<sample.onepkg> ZFOOK_ONE2HTML=<one2html 路径> go test ./importer -run OneNote -v
 func TestOneNoteSample(t *testing.T) {
 	sample := os.Getenv("ZFOOK_TEST_ONE")
 	if sample == "" {
@@ -230,29 +432,34 @@ func TestOneNoteSample(t *testing.T) {
 	if bridge == "" {
 		t.Skip("one2html not found")
 	}
-	res := Analyze([]InputFile{{Path: filepath.Base(sample), Data: data}}, bridge)
-	defer res.Cleanup()
+	parsedDir, items := parseFiles(t, map[string][]byte{filepath.Base(sample): data}, bridge)
 	okN, errN := 0, 0
-	for _, it := range res.Items {
+	for _, it := range items {
 		if it.Status == "ok" {
 			okN++
 		} else {
 			errN++
 		}
-		t.Logf("item: title=%q dir=%q images=%d chars=%d status=%s err=%s\n%s", it.Title, it.Dir, it.Images, it.Chars, it.Status, it.Error, truncate(it.Content, 500))
+		t.Logf("item: index=%d title=%q dir=%q images=%d chars=%d status=%s err=%s",
+			it.Index, it.Title, it.Dir, it.Images, it.Chars, it.Status, it.Error)
+		if it.Status == "ok" {
+			if strings.Contains(readNote(t, parsedDir, it), assetScheme) {
+				t.Logf("  (has asset placeholder)")
+			}
+		}
 	}
 	if okN == 0 {
-		t.Fatalf("no ok items (errors=%d): %+v", errN, res.Items)
+		t.Fatalf("no ok items (errors=%d): %+v", errN, items)
 	}
 	st := openStore(t)
-	items, sum, err := Commit(st, res, CommitOptions{TargetDir: "inbox", Conflict: "rename", KeepDirs: true})
+	results, err := commitAll(t, st, parsedDir, items, CommitOptions{TargetDir: "inbox", Conflict: "rename", KeepDirs: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sum.Imported != okN {
-		t.Fatalf("imported=%d want %d (%+v)", sum.Imported, okN, items)
+	if sum := SummaryOf(results); sum.Imported != okN {
+		t.Fatalf("imported=%d want %d (%+v)", sum.Imported, okN, results)
 	}
-	for _, it := range items {
+	for _, it := range results {
 		if it.Status != "created" {
 			continue
 		}
@@ -266,16 +473,107 @@ func TestOneNoteSample(t *testing.T) {
 		if strings.Contains(n.Content, assetScheme) {
 			t.Fatalf("unresolved asset placeholder in %s", n.Title)
 		}
-		t.Logf("created note: id=%s dir=%s title=%q\n%s", n.ID, n.Dir, n.Title, truncate(n.Content, 300))
+		t.Logf("created note: id=%s dir=%s title=%q chars=%d", n.ID, n.Dir, n.Title, len(n.Content))
 	}
 }
 
-func truncate(s string, n int) string {
-	r := []rune(s)
-	if len(r) <= n {
-		return s
+func TestPackageEntries(t *testing.T) {
+	dir := t.TempDir()
+	build := func(name string, files map[string]string) string {
+		p := filepath.Join(dir, name)
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := cabinet.NewWriter(f)
+		for fn, content := range files {
+			fw, err := w.Create(fn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fw.Write([]byte(content)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Seek(0, 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadAll(f); err != nil {
+			t.Fatal(err)
+		}
+		_ = f.Close()
+		return p
 	}
-	return string(r[:n]) + "…"
+
+	// 单分区包（只有 .one）
+	secPkg := build("section.cab", map[string]string{
+		"ATECH.one":     "ONE-DATA",
+		"sub\\note.txt": "SUB-DATA",
+	})
+	pkg, err := openPackage(secPkg)
+	if err != nil {
+		t.Fatalf("openPackage: %v", err)
+	}
+	if pkg.HasTOC() {
+		t.Fatal("HasTOC = true, want false")
+	}
+	secs := pkg.Sections()
+	if len(secs) != 1 || secs[0].name != "ATECH.one" {
+		t.Fatalf("sections = %+v", secs)
+	}
+	dst := filepath.Join(t.TempDir(), "ATECH.one")
+	if err := pkg.Extract(secs[0], dst); err != nil {
+		t.Fatalf("Extract: %v", err)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "ONE-DATA" {
+		t.Fatalf("extracted = %q", got)
+	}
+	_ = pkg.Close()
+
+	// 整本笔记本包（含 .onetoc2）
+	nbPkg := build("notebook.cab", map[string]string{
+		"open.onetoc2": "TOC",
+		"a.one":        "A",
+	})
+	pkg2, err := openPackage(nbPkg)
+	if err != nil {
+		t.Fatalf("openPackage(notebook): %v", err)
+	}
+	if !pkg2.HasTOC() {
+		t.Fatal("HasTOC = false, want true")
+	}
+	_ = pkg2.Close()
+
+	// 非 CAB 数据
+	bad := filepath.Join(t.TempDir(), "bad.onepkg")
+	if err := os.WriteFile(bad, []byte("not a cab"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openPackage(bad); err == nil {
+		t.Fatal("expected error for non-cab data")
+	}
+}
+
+func TestSummarizeOneErr(t *testing.T) {
+	esc := string(rune(27))
+	raw := esc + "[35m/path/one2html-2.0.1/src/lib.rs" + esc + "[0m:" + esc + "[35m103" + esc + "[0m\n\n" +
+		"   0: Malformed OneNote package: package does not contain a .onetoc2 file\n\n" +
+		"Location:/n   /path/root.rs:38\n\n" +
+		"Backtrace omitted. Run with RUST_BACKTRACE=1 environment variable to display it.\n"
+	got := summarizeOneErr(raw)
+	if got != "Malformed OneNote package: package does not contain a .onetoc2 file" {
+		t.Fatalf("summarizeOneErr = %q", got)
+	}
+	if got := summarizeOneErr(esc + "[31mboom" + esc + "[0m"); strings.Contains(got, "31m") {
+		t.Fatalf("ansi not stripped: %q", got)
+	}
 }
 
 func mustPNG(t *testing.T) []byte {
@@ -295,67 +593,4 @@ func openStore(t *testing.T) *store.Store {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	return st
-}
-
-func TestExtractPackage(t *testing.T) {
-	f, err := os.CreateTemp(t.TempDir(), "test-*.cab")
-	if err != nil {
-		t.Fatal(err)
-	}
-	w := cabinet.NewWriter(f)
-	for name, content := range map[string]string{
-		"ATECH.one":     "ONE-DATA",
-		"sub\\note.txt": "SUB-DATA",
-	} {
-		fw, err := w.Create(name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := fw.Write([]byte(content)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.Seek(0, 0); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := io.ReadAll(f)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = f.Close()
-	entries, err := extractPackage(raw)
-	if err != nil {
-		t.Fatalf("extractPackage: %v", err)
-	}
-	if len(entries) != 2 {
-		t.Fatalf("entries = %d, want 2", len(entries))
-	}
-	got := map[string]string{}
-	for _, e := range entries {
-		got[e.name] = string(e.data)
-	}
-	if got["ATECH.one"] != "ONE-DATA" || got["sub/note.txt"] != "SUB-DATA" {
-		t.Fatalf("entries = %#v", got)
-	}
-	if _, err := extractPackage([]byte("not a cab")); err == nil {
-		t.Fatal("expected error for non-cab data")
-	}
-}
-
-func TestSummarizeOneErr(t *testing.T) {
-	esc := string(rune(27))
-	raw := esc + "[35m/path/one2html-2.0.1/src/lib.rs" + esc + "[0m:" + esc + "[35m103" + esc + "[0m\n\n" +
-		"   0: Malformed OneNote package: package does not contain a .onetoc2 file\n\n" +
-		"Location:/n   /path/root.rs:38\n\n" +
-		"Backtrace omitted. Run with RUST_BACKTRACE=1 environment variable to display it.\n"
-	got := summarizeOneErr(raw)
-	if got != "Malformed OneNote package: package does not contain a .onetoc2 file" {
-		t.Fatalf("summarizeOneErr = %q", got)
-	}
-	if got := summarizeOneErr(esc + "[31mboom" + esc + "[0m"); strings.Contains(got, "31m") {
-		t.Fatalf("ansi not stripped: %q", got)
-	}
 }

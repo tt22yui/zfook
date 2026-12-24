@@ -3,7 +3,6 @@ package importer
 import (
 	"context"
 	"errors"
-	"net/http"
 	"os"
 	"os/exec"
 	"path"
@@ -19,114 +18,149 @@ import (
 
 const one2htmlTimeout = 180 * time.Second
 
-// parseOneFile 把一个 .one / .onepkg 转成待导入条目。
-//
-// · .one：直接交给 one2html；
-// · .onepkg：先用纯 Go 解 CAB —— 含 .onetoc2 的整本笔记本包交给 one2html 按笔记本解析；
-//
-//	只有 .one 的单分区包（OneNote「导出 → OneNote 包」常见产物）逐节解析。
-//
-// 解析失败的输入返回 error 条目，不打断同批其它文件。
-func parseOneFile(rel string, data []byte, bridge string, res *Result, usedAssets map[string]bool) []Item {
-	fail := func(msg string) []Item {
-		return []Item{{
-			Source: rel, Format: FormatOne, Title: stemTitle(rel), Size: len(data),
-			Status: "error", Error: msg,
-		}}
+// parseOne 解析一个 .one / .onepkg 输入文件（abs 是 inputs 里的真实文件）。
+// .one 直接交给 one2html（用原件路径，不复制内容）。
+// .onepkg 只用 CAB 目录项判断有没有 .onetoc2：有则把原包直接交给 one2html 按笔记本解析；
+// 只有 .one 的单分区包（OneNote「导出 → OneNote 包」常见产物）逐节流式解包到临时目录解析，
+// 每节解析完立刻删临时目录。
+// 解析失败的输入写成 error 条目，不打断同批其它文件。
+func (s *parseSession) parseOne(rel, abs string) {
+	fail := func(msg string) {
+		s.addItem(ParsedItem{
+			Source: rel, Format: FormatOne, Title: stemTitle(rel), Status: "error", Error: msg,
+		}, "")
 	}
-	if bridge == "" {
-		return fail("OneNote 解析组件不可用（未找到 one2html）")
+	info, err := os.Stat(abs)
+	if err != nil {
+		fail("读取文件失败")
+		return
 	}
-	if len(data) == 0 {
-		return fail("文件为空")
+	if info.Size() == 0 {
+		fail("文件为空")
+		return
 	}
-	ext := strings.ToLower(path.Ext(rel))
-	if ext != ".onepkg" {
-		return convertOneViaBridge(rel, path.Base(rel), data, bridge, res, usedAssets)
+	base := path.Base(rel)
+	if s.bridge == "" {
+		s.addItem(ParsedItem{
+			Source: rel, Format: FormatOne, Title: stemTitle(base), Size: info.Size(),
+			Status: "error", Error: "OneNote 解析组件不可用（未找到 one2html）",
+		}, "")
+		return
+	}
+	if !strings.EqualFold(path.Ext(base), ".onepkg") {
+		s.convertOneFile(rel, abs, info.Size())
+		return
 	}
 
-	entries, err := extractPackage(data)
+	pkg, err := openPackage(abs)
 	if err != nil {
-		return fail("OneNote 解析失败：" + err.Error())
+		fail("OneNote 解析失败：" + err.Error())
+		return
 	}
-	hasTOC := false
-	var sections []pkgEntry
-	for _, e := range entries {
-		switch strings.ToLower(path.Ext(e.name)) {
-		case ".onetoc2":
-			hasTOC = true
-		case ".one":
-			sections = append(sections, e)
-		}
+	defer pkg.Close()
+	if pkg.HasTOC() {
+		// 整本笔记本包：直接把原包路径交给 one2html（一个条目都不解进内存）
+		s.convertOneFile(rel, abs, info.Size())
+		return
 	}
-	if hasTOC {
-		// 整本笔记本包：保持 one2html 原生的 onepkg 解析（目录名取包文件名）
-		return convertOneViaBridge(rel, path.Base(rel), data, bridge, res, usedAssets)
-	}
+	sections := pkg.Sections()
 	if len(sections) == 0 {
-		return fail("OneNote 解析失败：包内没有 .one 或 .onetoc2 文件")
+		fail("OneNote 解析失败：包内没有 .one 或 .onetoc2 文件")
+		return
 	}
-	// 单分区包：逐节解析，任一节失败不影响其它节
-	var out []Item
-	var firstErr string
 	for _, sec := range sections {
-		items := convertOneViaBridge(rel, path.Base(sec.name), sec.data, bridge, res, usedAssets)
-		for _, it := range items {
-			if it.Status == "error" && firstErr == "" {
-				firstErr = it.Error
-			}
+		if s.ctx.Err() != nil {
+			return // 取消：剩下的节不再解析
 		}
-		out = append(out, items...)
-	}
-	if len(out) == 0 {
-		if firstErr != "" {
-			return fail(firstErr)
+		tmp, err := os.MkdirTemp("", "zfook-onepkg-*")
+		if err != nil {
+			fail("创建临时目录失败：" + err.Error())
+			return
 		}
-		return fail("没有解析出任何页面")
+		dst := filepath.Join(tmp, sectionFileName(sec.name))
+		err = pkg.Extract(sec, dst)
+		if err != nil {
+			_ = os.RemoveAll(tmp)
+			s.addItem(ParsedItem{
+				Source: rel, Format: FormatOne, Title: stemTitle(sec.name), Status: "error",
+				Error: "解包失败：" + err.Error(),
+			}, "")
+			continue
+		}
+		var size int64
+		if st, err := os.Stat(dst); err == nil {
+			size = st.Size()
+		}
+		s.convertOneFile(rel, dst, size)
+		// 这一节的临时文件用完立刻删，不累积
+		_ = os.RemoveAll(tmp)
 	}
-	return out
 }
 
-// convertOneViaBridge 写临时文件 → 调用 one2html → 把每页 HTML 转成一条待导入条目。
-// source 是展示给用户的来源路径；inputBase 用作临时文件名（one2html 对没有内嵌显示名的节会用文件名兜底）。
-func convertOneViaBridge(source, inputBase string, data []byte, bridge string, res *Result, usedAssets map[string]bool) []Item {
-	fail := func(msg string) []Item {
-		return []Item{{
-			Source: source, Format: FormatOne, Title: stemTitle(inputBase), Size: len(data),
-			Status: "error", Error: msg,
-		}}
-	}
-	tmp, err := os.MkdirTemp("", "zfook-one-*")
-	if err != nil {
-		return fail("创建临时目录失败：" + err.Error())
-	}
-	res.TempDirs = append(res.TempDirs, tmp)
-
-	base := path.Base(inputBase)
+// sectionFileName 用包内条目名（去目录）作临时文件名：one2html 对没有内嵌显示名的节会用文件名兜底节名。
+func sectionFileName(entry string) string {
+	base := path.Base(strings.ReplaceAll(entry, "\\", "/"))
 	ext := strings.ToLower(path.Ext(base))
 	if ext != ".one" && ext != ".onepkg" {
 		base = stemTitle(base) + ".one"
 	}
-	inPath := filepath.Join(tmp, base)
-	if err := os.WriteFile(inPath, data, 0o600); err != nil {
-		return fail("写入临时文件失败：" + err.Error())
+	// 包内条目名来自外部文件，不能直接当文件名：路径分隔符与 Windows 非法字符一律换成下划线
+	base = strings.Map(func(r rune) rune {
+		switch r {
+		case '/', '\\', ':', '<', '>', '"', '|', '?', '*':
+			return '_'
+		}
+		if r < 0x20 || r == 0x7f {
+			return '_'
+		}
+		return r
+	}, base)
+	base = strings.TrimRight(base, " .")
+	if base == "" || base == "." || strings.HasPrefix(base, ".") {
+		base = "section.one"
 	}
-	outDir := filepath.Join(tmp, "out")
+	return base
+}
 
-	ctx, cancel := context.WithTimeout(context.Background(), one2htmlTimeout)
+// convertOneFile 调用 one2html 把磁盘上的一个 .one / .onepkg 转成待导入条目。
+// source 是展示给用户的来源路径；inputPath 是原件（inputs 里的文件或临时解包出的 .one）。
+func (s *parseSession) convertOneFile(source, inputPath string, size int64) {
+	base := path.Base(filepath.ToSlash(inputPath))
+	fail := func(msg string) {
+		s.addItem(ParsedItem{
+			Source: source, Format: FormatOne, Title: stemTitle(base), Size: size,
+			Status: "error", Error: msg,
+		}, "")
+	}
+
+	// 每次转换一个独立的输出目录，解析完立刻删除，不累积临时文件
+	outDir, err := os.MkdirTemp("", "zfook-one-*")
+	if err != nil {
+		fail("创建临时目录失败：" + err.Error())
+		return
+	}
+	defer func() { _ = os.RemoveAll(outDir) }()
+
+	ctx, cancel := context.WithTimeout(s.ctx, one2htmlTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bridge, "-i", inPath, "-o", outDir, "--note-tag-icons", "emoji")
+	cmd := exec.CommandContext(ctx, s.bridge, "-i", inputPath, "-o", outDir, "--note-tag-icons", "emoji")
 	// indicatif 进度条会往 stderr 写控制字符，这里只要错误摘要
 	outBytes, runErr := cmd.CombinedOutput()
 	if runErr != nil {
+		if s.ctx.Err() != nil {
+			// 被取消（不是解析失败）：不产生条目，由上层收尾
+			return
+		}
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return fail("OneNote 解析超时，文件可能过大")
+			fail("OneNote 解析超时，文件可能过大")
+			return
 		}
-		msg := summarizeOneErr(string(outBytes))
-		if msg != "" {
-			return fail("OneNote 解析失败：" + msg)
+		if msg := summarizeOneErr(string(outBytes)); msg != "" {
+			fail("OneNote 解析失败：" + msg)
+			return
 		}
-		return fail("OneNote 解析失败：" + runErr.Error())
+		fail("OneNote 解析失败：" + runErr.Error())
+		return
 	}
 
 	var pages []string
@@ -141,31 +175,37 @@ func convertOneViaBridge(source, inputBase string, data []byte, bridge string, r
 	})
 	sort.Strings(pages)
 
-	// 每次转换的附件 key 带唯一前缀（临时目录名），避免多个文件/多个节里同名图片互相覆盖
-	runKey := path.Base(filepath.ToSlash(tmp))
-	lookup := func(key string) bool {
+	// 附件 key 带本次输出目录名前缀（页面 HTML 里的图片 src 相对输出根目录）
+	runKey := path.Base(filepath.ToSlash(outDir))
+	lookup := func(key string) (string, bool) {
 		if !strings.HasPrefix(key, runKey+"/") {
-			return false
+			return "", false
 		}
 		relKey := strings.TrimPrefix(key, runKey+"/")
+		if relKey == "" || strings.Contains(relKey, "..") {
+			return "", false
+		}
 		full := filepath.Join(outDir, filepath.FromSlash(relKey))
 		st, err := os.Stat(full)
 		if err != nil || st.IsDir() || st.Size() == 0 || st.Size() > maxAssetBytes {
-			return false
-		}
-		if _, loaded := res.Assets[key]; loaded {
-			return true
+			return "", false
 		}
 		raw, err := os.ReadFile(full)
 		if err != nil || !isSupportedImage(raw) {
-			return false
+			return "", false
 		}
-		res.Assets[key] = raw
-		return true
+		assetKey, err := s.storeAsset("one:"+filepath.Clean(full), raw, relKey)
+		if err != nil {
+			return "", false
+		}
+		return assetKey, true
 	}
 
-	var items []Item
+	before := len(s.items)
 	for _, p := range pages {
+		if s.ctx.Err() != nil {
+			return
+		}
 		relHTML, _ := filepath.Rel(outDir, p)
 		relHTML = filepath.ToSlash(relHTML)
 		raw, err := os.ReadFile(p)
@@ -194,34 +234,28 @@ func convertOneViaBridge(source, inputBase string, data []byte, bridge string, r
 			title = stemTitle(relHTML)
 		}
 		md, keys := convertHTMLPage(doc, pageDir, lookup)
-		for _, k := range keys {
-			usedAssets[k] = true
-		}
-		item := Item{
+		item := ParsedItem{
 			Source:  source,
 			Format:  FormatOne,
 			Title:   title,
 			Dir:     relDir,
 			Chars:   charCount(md),
 			Images:  len(keys),
-			Size:    len(raw),
+			Size:    int64(len(raw)),
 			Created: unixMeta(pageMeta(doc, "X-Created-Time")),
 			Updated: unixMeta(pageMeta(doc, "X-Updated-Time")),
 		}
-		item.Content = md
 		if strings.TrimSpace(md) == "" {
 			item.Status = "error"
 			item.Error = "页面内容为空"
 		} else {
 			item.Status = "ok"
 		}
-		item.assets = keys
-		items = append(items, item)
+		s.addItem(item, md)
 	}
-	if len(items) == 0 {
-		return fail("没有解析出任何页面")
+	if len(s.items) == before {
+		fail("没有解析出任何页面")
 	}
-	return items
 }
 
 func pageMeta(doc *html.Node, name string) string {
@@ -348,13 +382,4 @@ func truncateRunes(s string, n int) string {
 		return s
 	}
 	return string(rs[:n]) + "…"
-}
-
-// isSupportedImage 与 store.SaveUpload 的类型校验保持一致（png / jpeg / gif / webp）。
-func isSupportedImage(data []byte) bool {
-	switch http.DetectContentType(data) {
-	case "image/png", "image/jpeg", "image/gif", "image/webp":
-		return true
-	}
-	return false
 }

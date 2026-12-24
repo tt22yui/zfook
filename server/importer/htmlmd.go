@@ -19,14 +19,14 @@ import (
 //	      p / h1..h6 / span / img / table / ul / ol
 type mdConverter struct {
 	pageDir string
-	lookup  func(key string) bool
+	lookup  func(key string) (string, bool)
 	assets  map[string]bool
 	order   []string
 }
 
 // convertHTMLPage 转换一页 HTML。pageDir 是页面 HTML 相对输出根目录的目录（用于解析图片 src）。
-// lookup 判断某个附件 key（相对输出根目录）是否可用。
-func convertHTMLPage(doc *html.Node, pageDir string, lookup func(key string) bool) (string, []string) {
+// lookup 把一个附件 key（相对输出根目录）换成最终资产 key；第二个返回值表示是否可用。
+func convertHTMLPage(doc *html.Node, pageDir string, lookup func(key string) (string, bool)) (string, []string) {
 	c := &mdConverter{pageDir: pageDir, lookup: lookup, assets: map[string]bool{}}
 	body := findHTMLNode(doc, "body")
 	if body == nil {
@@ -553,8 +553,12 @@ func (c *mdConverter) resolveAsset(src string) (string, bool) {
 		if strings.HasPrefix(key, "../") || key == ".." {
 			continue
 		}
-		if c.lookup != nil && c.lookup(key) {
-			return key, true
+		if c.lookup == nil {
+			continue
+		}
+		// lookup 顺带把图片落成资产文件，返回最终资产 key（aN.ext）
+		if assetKey, ok := c.lookup(key); ok && assetKey != "" {
+			return assetKey, true
 		}
 	}
 	return "", false

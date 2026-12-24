@@ -10,8 +10,8 @@ const DEFAULT_TIMEOUT_MS = 15000
 const UPLOAD_TIMEOUT_MS = 120000
 /** 后台生成 PDF 的超时（毫秒） */
 const EXPORT_TIMEOUT_MS = 60000
-/** 导入解析 / 落盘的超时（毫秒）：OneNote 大文件与批量子比较多，给足 */
-const IMPORT_TIMEOUT_MS = 300000
+/** 导入上传的超时（毫秒）：大 OneNote 包 + 慢网络，给足 10 分钟（解析在后台继续，不占请求） */
+const IMPORT_UPLOAD_TIMEOUT_MS = 600000
 /**
  * 浏览器对 keepalive 请求体有 64KiB 的硬上限（Fetch 规范：超过会被直接拒绝），
  * 留一点余量，超过就退回普通请求（宁可让浏览器可能在卸载时中断，也不要必然失败）。
@@ -248,76 +248,91 @@ export const api = {
     return req<{ ok: boolean }>('POST', '/api/reindex')
   },
   /**
-   * 导入第一步：上传文件并解析成待导入清单（不落盘）。
-   * paths 与 files 顺序一一对应，用于保留文件夹结构。
+   * 导入第一步：上传文件，落盘后立刻返回任务号（后台 worker 继续解析并写入笔记）。
+   * FormData 字段顺序有约定：每个文件先 paths 再 files，最后是选项字段（服务端按队列配对）。
+   * 用 XHR 是为了拿到上传进度（fetch 读不到 upload progress）。
    */
-  async importAnalyze(files: { path: string; file: File }[]): Promise<ImportAnalyzeResp> {
-    const fd = new FormData()
-    for (const f of files) {
-      fd.append('files', f.file, f.file.name || 'file')
-      fd.append('paths', f.path)
-    }
-    const abort = makeAbort(IMPORT_TIMEOUT_MS)
-    let res: Response
-    let text = ''
-    try {
-      try {
-        res = await fetch('/api/import/analyze', { method: 'POST', body: fd, signal: abort.signal })
-      } catch (e: any) {
-        throw new Error(timedOut(e) ? '解析超时，请稍后重试或减少文件数量' : '连接不上服务，请确认 zfook 正在运行')
+  importCreateJob(
+    files: { path: string; file: File }[],
+    options: ImportJobOptions,
+    onProgress?: (percent: number) => void
+  ): Promise<{ id: string }> {
+    return new Promise((resolve, reject) => {
+      const fd = new FormData()
+      for (const f of files) {
+        fd.append('paths', f.path)
+        fd.append('files', f.file, f.file.name || 'file')
       }
-      try {
-        text = await res.text()
-      } catch (e: any) {
-        throw new Error(timedOut(e) ? '解析超时，请稍后重试或减少文件数量' : '解析失败')
+      fd.append('targetDir', options.targetDir || 'inbox')
+      fd.append('conflict', options.conflict)
+      fd.append('keepDirs', options.keepDirs ? '1' : '0')
+      fd.append('keepMtime', options.keepMtime ? '1' : '0')
+
+      const xhr = new XMLHttpRequest()
+      xhr.open('POST', '/api/import/jobs')
+      xhr.timeout = IMPORT_UPLOAD_TIMEOUT_MS
+      if (onProgress) {
+        xhr.upload.onprogress = (e: ProgressEvent) => {
+          if (!e.lengthComputable || e.total <= 0) return
+          onProgress(Math.max(0, Math.min(100, Math.round((e.loaded / e.total) * 100))))
+        }
       }
-    } finally {
-      abort.done()
-    }
-    let data: any = null
-    try {
-      data = text ? JSON.parse(text) : null
-    } catch {
-      data = null
-    }
-    if (!res.ok) {
-      const err = new Error(data?.error?.message || `解析失败（${res.status}）`) as HttpError
-      err.status = res.status
-      throw err
-    }
-    return data as ImportAnalyzeResp
+      xhr.onload = () => {
+        let data: any = null
+        try {
+          data = xhr.responseText ? JSON.parse(xhr.responseText) : null
+        } catch {
+          data = null
+        }
+        if (xhr.status >= 200 && xhr.status < 300 && typeof data?.id === 'string' && data.id) {
+          if (onProgress) onProgress(100)
+          resolve({ id: data.id as string })
+          return
+        }
+        const err = new Error(data?.error?.message || `上传失败（${xhr.status}）`) as HttpError
+        err.status = xhr.status
+        reject(err)
+      }
+      xhr.onerror = () => reject(new Error('连接不上服务，请确认 zfook 正在运行'))
+      xhr.ontimeout = () => reject(new Error('上传超时，请稍后重试或减少文件数量'))
+      xhr.onabort = () => reject(new Error('上传已取消'))
+      xhr.send(fd)
+    })
   },
-  async importCommit(reqBody: ImportCommitReq): Promise<ImportCommitResp> {
-    return req<ImportCommitResp>('POST', '/api/import/commit', reqBody, { timeoutMs: IMPORT_TIMEOUT_MS })
+  /** 读取导入任务状态（进度 / 结果）。 */
+  async importGetJob(id: string): Promise<ImportJob> {
+    return req<ImportJob>('GET', `/api/import/jobs/${encodeURIComponent(id)}`)
+  },
+  /** 当前还在排队/处理中的导入任务（用于刷新页面后恢复进度显示）。 */
+  async importActiveJobs(): Promise<ImportJobSummary[]> {
+    const data = await req<{ jobs: ImportJobSummary[] }>('GET', '/api/import/jobs?active=1')
+    return data.jobs || []
+  },
+  /** 取消导入任务（排队/解析/写入中都生效）。 */
+  async importCancelJob(id: string): Promise<ImportJob> {
+    return req<ImportJob>('POST', `/api/import/jobs/${encodeURIComponent(id)}/cancel`)
+  },
+  /** 撤销本次导入：把新建的笔记整体移入回收站（幂等）。 */
+  async importUndoJob(id: string): Promise<{ ok: boolean; trashed: number; ids: string[] }> {
+    return req<{ ok: boolean; trashed: number; ids: string[] }>(
+      'POST',
+      `/api/import/jobs/${encodeURIComponent(id)}/undo`
+    )
   },
 }
 
-export interface ImportItem {
-  source: string
-  format: 'one' | 'md' | 'txt'
-  title: string
-  dir: string
-  chars: number
-  images: number
-  tags?: string[]
-  status: 'ok' | 'error'
-  error?: string
-  size: number
-  note?: string
-}
-
-export interface ImportAnalyzeResp {
-  id: string
-  items: ImportItem[]
-  ignored: number
-}
-
-export interface ImportCommitReq {
-  id: string
+export interface ImportJobOptions {
   targetDir: string
   conflict: 'rename' | 'skip'
   keepDirs: boolean
   keepMtime: boolean
+}
+
+export interface ImportProgress {
+  done: number
+  total: number
+  current: string
+  message?: string
 }
 
 export interface ImportResultItem {
@@ -330,7 +345,22 @@ export interface ImportResultItem {
   reason?: string
 }
 
-export interface ImportCommitResp {
-  results: ImportResultItem[]
+/** 导入任务状态：queued → parsing → committing → done，另有 failed / cancelled。 */
+export type ImportJobStatus = 'queued' | 'parsing' | 'committing' | 'done' | 'failed' | 'cancelled'
+
+export interface ImportJobSummary {
+  id: string
+  createdAt: string
+  updatedAt: string
+  status: ImportJobStatus
+  phase: string
+  progress: ImportProgress
+  options: ImportJobOptions
   summary: { imported: number; skipped: number; failed: number }
+  error?: string
+  undone: boolean
+}
+
+export interface ImportJob extends ImportJobSummary {
+  results: ImportResultItem[]
 }

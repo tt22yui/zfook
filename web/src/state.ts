@@ -1093,6 +1093,22 @@ export function closeImport() {
   state.importOpen = false
 }
 
+/**
+ * 清空当前打开的笔记，回到空态。
+ * 导入撤销会把当前笔记一起移入回收站，这时要让编辑区回到空态，而不是继续显示已删的笔记。
+ */
+export function clearCurrentNote() {
+  if (!state.note) return
+  state.note = null
+  state.selected = null
+  state.prefs.selected = null
+  state.sourceMode = false
+  state.dirty = false
+  state.saveState = 'empty'
+  state.saveText = '空笔记 · 不会保存'
+  persistPrefs()
+}
+
 /** 目录就地重命名：展开目标目录的父级（保证输入行可见）并打开输入框 */
 export function startRenameDir(path: string) {
   if (!path || path === 'inbox' || path === 'notes') return
