@@ -3,8 +3,10 @@ package store
 import (
 	"database/sql"
 	"fmt"
+	"html"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -199,11 +201,99 @@ func (s *Store) folderOf(id string) string {
 	return s.mf.folderFor(id)
 }
 
+// snippet 标记用的哨兵字符：SQLite 的 snippet() 先写哨兵，输出前统一转义正文里的 HTML，
+// 再把哨兵换回 <mark></mark>。这样正文里的 <script> / <img onerror> 只会变成转义文本。
+const (
+	snipMarkStart = "\x01"
+	snipMarkEnd   = "\x02"
+)
+
+// normalizeSnippetText 把片段里的换行 / 制表符归一成空格，避免列表里出现折行。
+func normalizeSnippetText(s string) string {
+	return strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ", "\t", " ").Replace(s)
+}
+
+// escapeSnippet 转义正文里的 HTML，只保留自己注入的 <mark></mark> 标记。
+func escapeSnippet(raw string) string {
+	s := normalizeSnippetText(raw)
+	s = html.EscapeString(s)
+	s = strings.ReplaceAll(s, snipMarkStart, "<mark>")
+	s = strings.ReplaceAll(s, snipMarkEnd, "</mark>")
+	return s
+}
+
+// escapeLike 转义 LIKE 模式里的通配符（配合 ESCAPE '\' 使用），让 % / _ / \ 只匹配字面量。
+func escapeLike(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+}
+
+// likeSnippet 为 LIKE 短查询拼一个带 <mark> 的片段：
+// 取首个命中位置前后各约 40 个字符，窗口内所有命中都标记，正文其余内容全部 HTML 转义。
+func likeSnippet(body, q string) string {
+	q = strings.TrimSpace(q)
+	if q == "" || body == "" {
+		return ""
+	}
+	re, err := regexp.Compile("(?i)" + regexp.QuoteMeta(q))
+	if err != nil {
+		return ""
+	}
+	locs := re.FindAllStringIndex(body, -1)
+	if len(locs) == 0 {
+		return ""
+	}
+	first := locs[0]
+	prefixRunes := []rune(body[:first[0]])
+	startRune := len(prefixRunes) - 40
+	if startRune < 0 {
+		startRune = 0
+	}
+	startOff := len(string(prefixRunes[:startRune]))
+
+	suffixRunes := []rune(body[first[1]:])
+	endRunes := 40
+	if endRunes > len(suffixRunes) {
+		endRunes = len(suffixRunes)
+	}
+	endOff := first[1] + len(string(suffixRunes[:endRunes]))
+
+	window := normalizeSnippetText(body[startOff:endOff])
+	var b strings.Builder
+	if startOff > 0 {
+		b.WriteString("…")
+	}
+	last := 0
+	for _, m := range re.FindAllStringIndex(window, -1) {
+		if m[0] > last {
+			b.WriteString(html.EscapeString(window[last:m[0]]))
+		}
+		b.WriteString("<mark>")
+		b.WriteString(html.EscapeString(window[m[0]:m[1]]))
+		b.WriteString("</mark>")
+		last = m[1]
+	}
+	if last < len(window) {
+		b.WriteString(html.EscapeString(window[last:]))
+	}
+	if endOff < len(body) {
+		b.WriteString("…")
+	}
+	return b.String()
+}
+
 // Search 用 FTS5 搜索；查询短于 3 字符时退回 LIKE（trigram 索引匹配不了 1~2 字）。
 func (s *Store) Search(q string, limit int) ([]SearchHit, error) {
+	hits, _, err := s.SearchWithTotal(q, limit)
+	return hits, err
+}
+
+// SearchWithTotal 与 Search 相同，但额外返回命中总数（不受 limit 限制）。
+// 两种路径的 Snippet 都是「已转义 HTML、只保留 <mark> 标记」的安全片段：
+// 长查询走 FTS5 snippet()，短查询走 likeSnippet()；正文无命中（仅标题/标签命中）时为空字符串。
+func (s *Store) SearchWithTotal(q string, limit int) ([]SearchHit, int, error) {
 	q = strings.TrimSpace(q)
 	if q == "" {
-		return []SearchHit{}, nil
+		return []SearchHit{}, 0, nil
 	}
 	if limit <= 0 || limit > 50 {
 		limit = 20
@@ -212,8 +302,12 @@ func (s *Store) Search(q string, limit int) ([]SearchHit, error) {
 
 	if utf8.RuneCountInString(q) >= 3 {
 		phrase := `"` + strings.ReplaceAll(q, `"`, `""`) + `"`
+		total := 0
+		countErr := s.idx.db.QueryRow(`
+			SELECT count(*) FROM notes_fts JOIN note_cache c ON c.id = notes_fts.id
+			WHERE notes_fts MATCH ?`, phrase).Scan(&total)
 		rows, err := s.idx.db.Query(`
-			SELECT c.id, c.title, c.updated, snippet(notes_fts, 2, '<mark>', '</mark>', '…', 12)
+			SELECT c.id, c.title, c.updated, snippet(notes_fts, 2, char(1), char(2), '…', 12)
 			FROM notes_fts JOIN note_cache c ON c.id = notes_fts.id
 			WHERE notes_fts MATCH ? ORDER BY notes_fts.rank LIMIT ?`, phrase, limit)
 		if err == nil {
@@ -224,31 +318,52 @@ func (s *Store) Search(q string, limit int) ([]SearchHit, error) {
 					continue
 				}
 				t, _ := time.Parse(time.RFC3339, updated)
-				out = append(out, SearchHit{ID: id, Title: title, Dir: s.folderOf(id), Updated: t, Snippet: snippet})
+				out = append(out, SearchHit{
+					ID:      id,
+					Title:   title,
+					Dir:     s.folderOf(id),
+					Updated: t,
+					Snippet: escapeSnippet(snippet),
+				})
 			}
 			if len(out) > 0 {
-				return out, nil
+				if countErr != nil || total < len(out) {
+					total = len(out)
+				}
+				return out, total, nil
 			}
 		}
 	}
 
-	like := "%" + q + "%"
-	rows, err := s.idx.db.Query(`SELECT id, title, updated FROM note_cache
-		WHERE title LIKE ? OR body LIKE ? OR tags LIKE ?
+	like := "%" + escapeLike(q) + "%"
+	total := 0
+	countErr := s.idx.db.QueryRow(`SELECT count(*) FROM note_cache
+		WHERE title LIKE ? ESCAPE '\' OR body LIKE ? ESCAPE '\' OR tags LIKE ? ESCAPE '\'`, like, like, like).Scan(&total)
+	rows, err := s.idx.db.Query(`SELECT id, title, updated, body FROM note_cache
+		WHERE title LIKE ? ESCAPE '\' OR body LIKE ? ESCAPE '\' OR tags LIKE ? ESCAPE '\'
 		ORDER BY updated DESC LIMIT ?`, like, like, like, limit)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var id, title, updated string
-		if err := rows.Scan(&id, &title, &updated); err != nil {
+		var id, title, updated, body string
+		if err := rows.Scan(&id, &title, &updated, &body); err != nil {
 			continue
 		}
 		t, _ := time.Parse(time.RFC3339, updated)
-		out = append(out, SearchHit{ID: id, Title: title, Dir: s.folderOf(id), Updated: t, Snippet: ""})
+		out = append(out, SearchHit{
+			ID:      id,
+			Title:   title,
+			Dir:     s.folderOf(id),
+			Updated: t,
+			Snippet: likeSnippet(body, q),
+		})
 	}
-	return out, nil
+	if countErr != nil || total < len(out) {
+		total = len(out)
+	}
+	return out, total, nil
 }
 
 /* ---------------- list / tree / tags ---------------- */
@@ -296,6 +411,7 @@ type TreeNode struct {
 	Path  string      `json:"path"`
 	Name  string      `json:"name"`
 	Count int         `json:"total"`
+	Color string      `json:"color,omitempty"`
 	Dirs  []*TreeNode `json:"dirs"`
 	Notes []NoteMeta  `json:"notes"`
 }
@@ -324,8 +440,9 @@ func (s *Store) BuildTree(tag, q string) []*TreeNode {
 			if !strings.Contains(strings.ToLower(m.Title), q) {
 				// 标题没命中时，需要全文才能判断——交给索引
 				hit := false
-				rows, err := s.idx.db.Query(`SELECT 1 FROM note_cache WHERE id = ? AND (body LIKE ? OR tags LIKE ?) LIMIT 1`,
-					m.ID, "%"+q+"%", "%"+q+"%")
+				likeQ := "%" + escapeLike(q) + "%"
+				rows, err := s.idx.db.Query(`SELECT 1 FROM note_cache WHERE id = ? AND (body LIKE ? ESCAPE '\' OR tags LIKE ? ESCAPE '\') LIMIT 1`,
+					m.ID, likeQ, likeQ)
 				if err == nil {
 					hit = rows.Next()
 					rows.Close()
@@ -347,7 +464,7 @@ func (s *Store) BuildTree(tag, q string) []*TreeNode {
 		if !ok {
 			return nil
 		}
-		node := &TreeNode{Path: path, Name: baseOf(path), Dirs: []*TreeNode{}, Notes: []NoteMeta{}}
+		node := &TreeNode{Path: path, Name: baseOf(path), Color: e.Color, Dirs: []*TreeNode{}, Notes: []NoteMeta{}}
 		for _, id := range e.Notes {
 			if m, ok := byID[id]; ok {
 				node.Notes = append(node.Notes, m)

@@ -25,6 +25,8 @@ var (
 	ErrConflict   = errors.New("already exists")
 	// ErrDirNotEmpty 删除目录要求目录完全为空（没有笔记也没有子目录）。
 	ErrDirNotEmpty = errors.New("directory not empty")
+	// ErrInvalidColor 目录颜色不合法（只接受 #RGB / #RRGGBB 或空字符串表示清除）。
+	ErrInvalidColor = errors.New("invalid color")
 )
 
 // Store 是数据目录的唯一读写入口。所有磁盘操作都经过它。

@@ -28,6 +28,8 @@ const (
 type folderEntry struct {
 	Dirs  []string `json:"dirs"`
 	Notes []string `json:"notes"`
+	// Color 是目录颜色（#rrggbb 小写）；空字符串表示未设色（前端用默认色）。
+	Color string `json:"color,omitempty"`
 }
 
 // trashEntry 记录回收站里一篇笔记原来的位置，用于恢复时回到原目录与原位置。
@@ -464,6 +466,69 @@ func rewritePrefixList(list []string, from, to string) []string {
 		}
 	}
 	return out
+}
+
+// NormalizeDirColor 校验并归一化目录颜色。
+// 空字符串表示清除颜色（返回 ""）；接受 #RGB / #RRGGBB，统一输出 #rrggbb 小写。
+// 其它输入一律返回 ErrInvalidColor。
+func NormalizeDirColor(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	if !strings.HasPrefix(s, "#") {
+		return "", ErrInvalidColor
+	}
+	hex := strings.ToLower(s[1:])
+	if len(hex) == 3 {
+		hex = string([]byte{hex[0], hex[0], hex[1], hex[1], hex[2], hex[2]})
+	}
+	if len(hex) != 6 {
+		return "", ErrInvalidColor
+	}
+	for i := 0; i < len(hex); i++ {
+		c := hex[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return "", ErrInvalidColor
+		}
+	}
+	return "#" + hex, nil
+}
+
+// SetDirColor 设置目录颜色（空字符串清除）；recursive=true 时同一颜色应用到整棵子树。
+// 根目录（inbox / notes）也允许设色；目录不存在返回 ErrNotFound。
+// RenameDir / MoveDir 通过 rewriteSubtreeLocked 搬移 folderEntry 指针，颜色自动跟随目录。
+func (s *Store) SetDirColor(path, color string, recursive bool) (string, error) {
+	pathC, err := CleanDir(path)
+	if err != nil {
+		return "", err
+	}
+	norm, err := NormalizeDirColor(color)
+	if err != nil {
+		return "", err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.mf.Folders[pathC]
+	if !ok {
+		return "", ErrNotFound
+	}
+	e.Color = norm
+	if recursive {
+		prefix := pathC + "/"
+		for f, fe := range s.mf.Folders {
+			if f == pathC || fe == nil {
+				continue
+			}
+			if strings.HasPrefix(f, prefix) {
+				fe.Color = norm
+			}
+		}
+	}
+	if err := s.saveManifestLocked(); err != nil {
+		return "", err
+	}
+	return norm, nil
 }
 
 // CreateDir 在 manifest 里创建目录（支持多级）。已存在不算错。

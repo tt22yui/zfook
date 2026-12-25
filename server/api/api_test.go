@@ -651,3 +651,78 @@ func TestStoreErrHidesInternalDetail(t *testing.T) {
 		t.Fatalf("未分类错误响应泄露了内部细节：%s", body)
 	}
 }
+
+func TestDirColorAPI(t *testing.T) {
+	srv, _ := newTestServer(t)
+	// 建目录
+	code, out := doJSON(t, "POST", srv.URL+"/api/dirs", map[string]any{"path": "notes/工作/子"})
+	if code != 201 {
+		t.Fatalf("create dir = %d %v", code, out)
+	}
+	// PATCH 正常：格式归一
+	code, out = doJSON(t, "PATCH", srv.URL+"/api/dirs/notes/工作", map[string]any{"color": "#ABC"})
+	if code != 200 || out["ok"] != true || out["color"] != "#aabbcc" {
+		t.Fatalf("patch color = %d %v", code, out)
+	}
+	// 递归应用到子树
+	code, out = doJSON(t, "PATCH", srv.URL+"/api/dirs/notes/工作", map[string]any{"color": "#6FA9A4", "recursive": true})
+	if code != 200 || out["color"] != "#6fa9a4" {
+		t.Fatalf("patch recursive = %d %v", code, out)
+	}
+	code, out = doJSON(t, "GET", srv.URL+"/api/tree", nil)
+	if code != 200 {
+		t.Fatalf("tree = %d %v", code, out)
+	}
+	raw, _ := json.Marshal(out)
+	if !strings.Contains(string(raw), `"color":"#6fa9a4"`) {
+		t.Fatalf("tree missing color: %s", raw)
+	}
+	// 根目录可设色
+	code, out = doJSON(t, "PATCH", srv.URL+"/api/dirs/inbox", map[string]any{"color": "#c8a25a"})
+	if code != 200 || out["color"] != "#c8a25a" {
+		t.Fatalf("root color = %d %v", code, out)
+	}
+	// 非法颜色 400 invalid_color
+	code, out = doJSON(t, "PATCH", srv.URL+"/api/dirs/notes/工作", map[string]any{"color": "nope"})
+	if code != 400 || errCode(out) != "invalid_color" {
+		t.Fatalf("invalid color = %d %v", code, out)
+	}
+	// 清除
+	code, out = doJSON(t, "PATCH", srv.URL+"/api/dirs/notes/工作", map[string]any{"color": "", "recursive": true})
+	if code != 200 || out["color"] != "" {
+		t.Fatalf("clear color = %d %v", code, out)
+	}
+	// 不存在的目录 404
+	code, out = doJSON(t, "PATCH", srv.URL+"/api/dirs/notes/不存在", map[string]any{"color": "#123456"})
+	if code != 404 {
+		t.Fatalf("missing dir color = %d %v", code, out)
+	}
+}
+
+func TestSearchAPITotalAndSnippet(t *testing.T) {
+	srv, _ := newTestServer(t)
+	if code, out := doJSON(t, "POST", srv.URL+"/api/notes", map[string]any{
+		"dir": "inbox", "content": "部署流程梳理\n\n部署之后观察日志，再部署一次。\n",
+	}); code != 201 {
+		t.Fatalf("create = %d %v", code, out)
+	}
+	// 2 字短查询：有 snippet <mark> 与 total
+	code, out := doJSON(t, "GET", srv.URL+"/api/search?q=%E9%83%A8%E7%BD%B2", nil)
+	items, _ := out["items"].([]any)
+	total, _ := out["total"].(float64)
+	if code != 200 || len(items) != 1 || total != 1 {
+		t.Fatalf("search = %d %v", code, out)
+	}
+	snip, _ := items[0].(map[string]any)["snippet"].(string)
+	if !strings.Contains(snip, "<mark>部署</mark>") {
+		t.Fatalf("snippet = %q", snip)
+	}
+	// 特殊字符查询不报错
+	code, out = doJSON(t, "GET", srv.URL+"/api/search?q=%22%3C", nil)
+	if code != 200 {
+		t.Fatalf("weird search = %d %v", code, out)
+	}
+	if _, ok := out["total"]; !ok {
+		t.Fatalf("missing total: %v", out)
+	}
+}

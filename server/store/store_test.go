@@ -1,6 +1,7 @@
 package store
 
 import (
+	"fmt"
 	"encoding/json"
 	"errors"
 	"os"
@@ -939,5 +940,301 @@ func TestTagSanitizeKeepsFrontMatterIntact(t *testing.T) {
 	}
 	if strings.Count(string(raw), "\n---\n") != 1 {
 		t.Fatalf("front matter 结构被破坏：%q", raw)
+	}
+}
+
+func TestDirColorNormalizeAndSet(t *testing.T) {
+	s := newTestStore(t)
+	if _, err := s.CreateDir("notes/工作/子"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateDir("notes/其他"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 格式校验与归一
+	if got, err := NormalizeDirColor(" #ABC "); err != nil || got != "#aabbcc" {
+		t.Fatalf("normalize #ABC = %q, %v", got, err)
+	}
+	if got, err := NormalizeDirColor("#C8A25A"); err != nil || got != "#c8a25a" {
+		t.Fatalf("normalize #C8A25A = %q, %v", got, err)
+	}
+	if got, err := NormalizeDirColor(""); err != nil || got != "" {
+		t.Fatalf("normalize empty = %q, %v", got, err)
+	}
+	for _, bad := range []string{"red", "#12", "#12345", "#1234567", "#GGGGGG", "123456"} {
+		if _, err := NormalizeDirColor(bad); !errors.Is(err, ErrInvalidColor) {
+			t.Fatalf("normalize %q err = %v, want ErrInvalidColor", bad, err)
+		}
+	}
+
+	// 设置单目录颜色（大小写归一）
+	col, err := s.SetDirColor("notes/工作", "#C8A25A", false)
+	if err != nil || col != "#c8a25a" {
+		t.Fatalf("set color = %q, %v", col, err)
+	}
+	if _, err := s.SetDirColor("notes/工作", "not-a-color", false); !errors.Is(err, ErrInvalidColor) {
+		t.Fatalf("bad color err = %v", err)
+	}
+	// 递归应用到子树；不影响兄弟目录
+	if _, err := s.SetDirColor("notes/工作", "#6FA9A4", true); err != nil {
+		t.Fatalf("recursive set: %v", err)
+	}
+	roots := s.BuildTree("", "")
+	notesRoot := roots[1]
+	var work, sub, other *TreeNode
+	for _, d := range notesRoot.Dirs {
+		switch d.Path {
+		case "notes/工作":
+			work = d
+		case "notes/其他":
+			other = d
+		}
+	}
+	if work != nil && len(work.Dirs) > 0 {
+		sub = work.Dirs[0]
+	}
+	if work == nil || work.Color != "#6fa9a4" || sub == nil || sub.Color != "#6fa9a4" {
+		t.Fatalf("recursive color not applied: work=%+v sub=%+v", work, sub)
+	}
+	if other == nil || other.Color != "" {
+		t.Fatalf("sibling color should stay empty: %+v", other)
+	}
+
+	// 根目录可设色
+	if col, err := s.SetDirColor("inbox", "#7c8fc4", false); err != nil || col != "#7c8fc4" {
+		t.Fatalf("root color = %q, %v", col, err)
+	}
+	if roots := s.BuildTree("", ""); roots[0].Color != "#7c8fc4" {
+		t.Fatalf("root tree color = %q", roots[0].Color)
+	}
+
+	// 清除（递归清除子树全部颜色）
+	if _, err := s.SetDirColor("notes/工作", "", true); err != nil {
+		t.Fatalf("clear recursive: %v", err)
+	}
+	roots = s.BuildTree("", "")
+	work = nil
+	for _, d := range roots[1].Dirs {
+		if d.Path == "notes/工作" {
+			work = d
+		}
+	}
+	if work == nil || work.Color != "" || (len(work.Dirs) > 0 && work.Dirs[0].Color != "") {
+		t.Fatalf("recursive clear failed: %+v", work)
+	}
+
+	// 不存在目录 404
+	if _, err := s.SetDirColor("notes/不存在", "#123456", false); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing dir err = %v", err)
+	}
+}
+
+func TestDirColorFollowsRenameAndMove(t *testing.T) {
+	s := newTestStore(t)
+	if _, err := s.CreateDir("notes/原目录/子"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateDir("inbox/目标"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetDirColor("notes/原目录", "#c98a76", true); err != nil {
+		t.Fatal(err)
+	}
+
+	// 重命名：颜色跟随
+	if _, err := s.RenameDir("notes/原目录", "notes/新目录"); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	tree := s.BuildTree("", "")
+	findColor := func(roots []*TreeNode, path string) (string, bool) {
+		var walk func(list []*TreeNode) (string, bool)
+		walk = func(list []*TreeNode) (string, bool) {
+			for _, n := range list {
+				if n.Path == path {
+					return n.Color, true
+				}
+				if c, ok := walk(n.Dirs); ok {
+					return c, true
+				}
+			}
+			return "", false
+		}
+		return walk(roots)
+	}
+	if c, ok := findColor(tree, "notes/新目录"); !ok || c != "#c98a76" {
+		t.Fatalf("rename lost color: %q %v", c, ok)
+	}
+	if c, ok := findColor(tree, "notes/新目录/子"); !ok || c != "#c98a76" {
+		t.Fatalf("rename lost child color: %q %v", c, ok)
+	}
+
+	// 移动：颜色跟随
+	newPath, err := s.MoveDir("notes/新目录", "inbox/目标", 0)
+	if err != nil || newPath != "inbox/目标/新目录" {
+		t.Fatalf("move: %q %v", newPath, err)
+	}
+	tree = s.BuildTree("", "")
+	if c, ok := findColor(tree, "inbox/目标/新目录"); !ok || c != "#c98a76" {
+		t.Fatalf("move lost color: %q %v", c, ok)
+	}
+	if c, ok := findColor(tree, "inbox/目标/新目录/子"); !ok || c != "#c98a76" {
+		t.Fatalf("move lost child color: %q %v", c, ok)
+	}
+
+	// 删除目录后颜色条目清理（重建同名目录应为空色）
+	if _, err := s.CreateDir("inbox/待删"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetDirColor("inbox/待删", "#a3a46a", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteDir("inbox/待删"); err != nil {
+		t.Fatalf("delete dir: %v", err)
+	}
+	if _, err := s.CreateDir("inbox/待删"); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := findColor(s.BuildTree("", ""), "inbox/待删"); c != "" {
+		t.Fatalf("recreated dir should have no color, got %q", c)
+	}
+}
+
+func TestSearchSnippetsAndTotal(t *testing.T) {
+	s := newTestStore(t)
+	// 短查询（2 字，LIKE 路径）：前后各取上下文并多处标记
+	longBody := strings.Repeat("前文", 30) + "部署流程梳理" + strings.Repeat("中间", 10) + "再部署一次" + strings.Repeat("后文", 30)
+	if _, err := s.CreateNote("inbox", longBody+"\n", nil); err != nil {
+		t.Fatal(err)
+	}
+	// 长查询（>=3 字，FTS 路径）：正文含 HTML 标签与 & 符号，必须被转义
+	if _, err := s.CreateNote("inbox", "a&b部署细节<img src=x onerror=alert(1)><b>粗体</b>\n", nil); err != nil {
+		t.Fatal(err)
+	}
+	// 标题命中、正文无命中：snippet 为空
+	if _, err := s.CreateNote("inbox", "另一篇\n\n这里完全没有命中词。\n", nil, "部署标题"); err != nil {
+		t.Fatal(err)
+	}
+	// 多条用于测 total
+	for i := 0; i < 4; i++ {
+		if _, err := s.CreateNote("notes", fmt.Sprintf("额外部署笔记 %d\n\n正文 %d 部署\n", i, i), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 2 字短查询：LIKE 路径，带 mark 与上下文，且窗口内多处命中都标记
+	hits, total, err := s.SearchWithTotal("部署", 20)
+	if err != nil {
+		t.Fatalf("short search: %v", err)
+	}
+	if total != 7 || len(hits) != 7 {
+		t.Fatalf("total=%d hits=%d, want 7", total, len(hits))
+	}
+	foundLong := false
+	titleOnly := false
+	for _, h := range hits {
+		if strings.Contains(h.Snippet, "前文") && strings.Contains(h.Snippet, "流程梳理") {
+			foundLong = true
+			if !strings.Contains(h.Snippet, "<mark>部署</mark>") {
+				t.Fatalf("short snippet missing mark: %q", h.Snippet)
+			}
+			if !strings.Contains(h.Snippet, "…") {
+				t.Fatalf("short snippet missing ellipsis context: %q", h.Snippet)
+			}
+			if strings.Count(h.Snippet, "<mark>部署</mark>") < 2 {
+				t.Fatalf("short snippet should mark multiple hits: %q", h.Snippet)
+			}
+		}
+		if h.Title == "部署标题" {
+			titleOnly = true
+			if h.Snippet != "" {
+				t.Fatalf("title-only hit snippet should be empty, got %q", h.Snippet)
+			}
+		}
+	}
+	if !foundLong || !titleOnly {
+		t.Fatalf("expected long snippet + title-only empty snippet: long=%v titleOnly=%v hits=%+v", foundLong, titleOnly, hits)
+	}
+
+	// 长查询：FTS 路径，HTML 转义，仅保留自己的 <mark>
+	hits, total, err = s.SearchWithTotal("部署细节", 20)
+	if err != nil {
+		t.Fatalf("fts search: %v", err)
+	}
+	if total != 1 || len(hits) != 1 {
+		t.Fatalf("fts total=%d hits=%d, want 1", total, len(hits))
+	}
+	sn := hits[0].Snippet
+	if !strings.Contains(sn, "<mark>部署细节</mark>") {
+		t.Fatalf("fts snippet missing mark: %q", sn)
+	}
+	if strings.Contains(sn, "<img") || strings.Contains(sn, "<b>") {
+		t.Fatalf("fts snippet leaked raw HTML: %q", sn)
+	}
+	if !strings.Contains(sn, "&lt;img") || !strings.Contains(sn, "&amp;") {
+		t.Fatalf("fts snippet not escaped: %q", sn)
+	}
+
+	// total 不受 limit 限制
+	hits, total, err = s.SearchWithTotal("部署", 2)
+	if err != nil || total != 7 || len(hits) != 2 {
+		t.Fatalf("total with limit: hits=%d total=%d err=%v", len(hits), total, err)
+	}
+
+	// 含特殊字符（< / "）的查询不报错
+	for _, q := range []string{"<", `"`, `部署"细节`, "<img"} {
+		if _, _, err := s.SearchWithTotal(q, 10); err != nil {
+			t.Fatalf("search %q err = %v", q, err)
+		}
+	}
+}
+
+func TestSearchLikeWildcardsLiteral(t *testing.T) {
+	s := newTestStore(t)
+	pct, err := s.CreateNote("inbox", "完成度 100%达成\n", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	under, err := s.CreateNote("inbox", "变量 user_id 说明\n", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slash, err := s.CreateNote("inbox", `路径 a\b 示例`, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateNote("inbox", "普通笔记没有特殊符号\n", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// % 只命中含字面量 % 的笔记（不能把全部笔记当通配匹配）
+	hits, total, err := s.SearchWithTotal("%", 20)
+	if err != nil {
+		t.Fatalf("search %%: %v", err)
+	}
+	if total != 1 || len(hits) != 1 || hits[0].ID != pct.ID {
+		t.Fatalf("search %% = %d hits %+v, want only pct", total, hits)
+	}
+	if !strings.Contains(hits[0].Snippet, "<mark>%</mark>") {
+		t.Fatalf("percent snippet = %q", hits[0].Snippet)
+	}
+	// _ 只命中含字面量下划线的笔记
+	hits, total, err = s.SearchWithTotal("_", 20)
+	if err != nil || total != 1 || len(hits) != 1 || hits[0].ID != under.ID {
+		t.Fatalf("search _ = %d %+v err=%v, want only under", total, hits, err)
+	}
+	// \ 只命中含字面量反斜杠的笔记
+	hits, total, err = s.SearchWithTotal(`\`, 20)
+	if err != nil || total != 1 || len(hits) != 1 || hits[0].ID != slash.ID {
+		t.Fatalf("search backslash = %d %+v err=%v, want only slash", total, hits, err)
+	}
+	// 含通配符但不存在的组合：无命中，不能退化成全部
+	hits, total, err = s.SearchWithTotal("100_", 20)
+	if err != nil || total != 0 || len(hits) != 0 {
+		t.Fatalf("search 100_ = %d %+v err=%v, want 0", total, hits, err)
+	}
+	hits, total, err = s.SearchWithTotal("100%达成", 20)
+	if err != nil || total != 1 || len(hits) != 1 || hits[0].ID != pct.ID {
+		t.Fatalf("search 100%%达成 = %d %+v err=%v", total, hits, err)
 	}
 }

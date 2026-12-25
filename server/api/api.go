@@ -46,6 +46,7 @@ func New(s *store.Store, dist fs.FS) http.Handler {
 		r.Post("/dirs", h.createDir)
 		r.Post("/dirs/move", h.moveDir)
 		r.Put("/dirs/*", h.renameDir)
+		r.Patch("/dirs/*", h.setDirColor)
 		r.Delete("/dirs/*", h.deleteDir)
 		r.Get("/trash", h.listTrash)
 		r.Post("/trash/restore", h.restoreTrash)
@@ -191,6 +192,8 @@ func storeErr(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusRequestEntityTooLarge, "file_too_large", "图片不能超过 20MB")
 	case errors.Is(err, store.ErrEmptyUpload):
 		writeErr(w, http.StatusBadRequest, "empty_file", "文件为空")
+	case errors.Is(err, store.ErrInvalidColor):
+		writeErr(w, http.StatusBadRequest, "invalid_color", "颜色格式不正确")
 	default:
 		// 未分类错误只写服务端日志：err.Error() 可能带出服务器的绝对路径等信息
 		log.Printf("zfook: 内部错误: %v", err)
@@ -434,6 +437,24 @@ func (h *handler) renameDir(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"path": to})
 }
 
+// setDirColor 设置目录颜色（PATCH /api/dirs/*）：body {color, recursive?}。
+// color 为空字符串表示清除；recursive=true 时应用到整棵子树。
+func (h *handler) setDirColor(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Color     string `json:"color"`
+		Recursive bool   `json:"recursive"`
+	}
+	if !readJSONOrErr(w, r, 1<<20, &req) {
+		return
+	}
+	color, err := h.s.SetDirColor(wildcardID(r), req.Color, req.Recursive)
+	if err != nil {
+		storeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "color": color})
+}
+
 type trashItem struct {
 	store.NoteMeta
 	DaysLeft int `json:"daysLeft"`
@@ -481,12 +502,12 @@ func (h *handler) search(w http.ResponseWriter, r *http.Request) {
 	if v, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && v > 0 && v <= 50 {
 		limit = v
 	}
-	items, err := h.s.Search(q, limit)
+	items, total, err := h.s.SearchWithTotal(q, limit)
 	if err != nil {
 		storeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": total})
 }
 
 func (h *handler) tags(w http.ResponseWriter, r *http.Request) {
