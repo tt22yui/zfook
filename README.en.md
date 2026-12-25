@@ -30,7 +30,6 @@ it with `git` whenever you like, or open it directly in Obsidian or VSCode.
 - [x] Note context menu: duplicate (copy with a ` - 复制` suffix in the same folder) and delete (straight to trash)
 - [x] Empty notes are never written to disk (dropped when you switch away)
 - [x] Deleted notes go to the trash and stay recoverable for 30 days
-- [x] `#tag` parsing and filtering
 - [x] Full-text search (Ctrl/Cmd + K)
 - [x] Toolbar submenus: headings level 1–5; a list menu with unordered / ordered / task lists (task items render as checkboxes in the editor); and an 8×8 table grid picker with hover preview, drag-to-select, and size presets
 - [x] Image button opens your photo album / file picker and inserts the chosen images directly (always on a new line); pasted screenshots are also saved to `attachments/`
@@ -50,12 +49,10 @@ On desktop the screen does two things: folders on the left, writing on the right
 - **2 Filter notes**: filters the tree by title and body as you type.
 - **3 New note**: created in the selected folder (shortcut `N`).
 - **4 Folder tree**: nested folders collapse, drag to reorder or move across folders; the `+` on a folder row creates a subfolder in place (use `/` in the input to nest); two icon buttons in the tree header collapse / expand everything; right-click a note to duplicate or delete.
-- **5 Tag cloud**: `#tags` are parsed automatically; click to filter, click again to clear.
-- **6 Topbar**: `[=]` sidebar toggle · Markdown toolbar (bold, italic, heading 1–5, quote, unordered/ordered list, code, link, image, table) · save button (Saved / Save / Saving… / Empty) · new, export (Markdown / PDF), print, source mode, move to trash; in the trash view it becomes "Back to notes".
-- **7 Meta**: folder (click to open "Move to"), created time, word count.
-- **8 Tag editor**: add or remove tags for the current note.
-- **9 Editor**: Vditor IR live render, `Ctrl+E` toggles source mode (plain-text editing, monospace + line numbers).
-- **10 Hint bar**: common shortcuts.
+- **5 Topbar**: `[=]` sidebar toggle · Markdown toolbar (bold, italic, heading 1–5, quote, unordered/ordered list, code, link, image, table) · save button (Saved / Save / Saving… / Empty) · new, export (Markdown / PDF), print, source mode, move to trash; in the trash view it becomes "Back to notes".
+- **6 Meta**: folder (click to open "Move to"), created time, word count.
+- **7 Editor**: Vditor IR live render, `Ctrl+E` toggles source mode (plain-text editing, monospace + line numbers).
+- **8 Hint bar**: common shortcuts.
 
 At ≤880px the sidebar collapses into a left drawer opened by `[=]`:
 
@@ -67,7 +64,7 @@ Overlays and popups:
 
 | Screenshot | Overlay · opened by · contents |
 | --- | --- |
-| <img src="docs/screenshots/palette.png" width="440"> | **Search & command palette** · `Ctrl/Cmd + K`<br>Full-text search (up to 6 hits), matching tags, create-from-query; with an empty query: 5 recent notes + new note / new folder / open trash / open settings / toggle theme |
+| <img src="docs/screenshots/palette.png" width="440"> | **Search & command palette** · `Ctrl/Cmd + K`<br>Full-text search (up to 6 hits), create-from-query; with an empty query: 5 recent notes + new note / new folder / open trash / open settings / toggle theme |
 | <img src="docs/screenshots/settings.png" width="440"> | **Settings** · ⚙ in sidebar or `Ctrl/Cmd + ,`<br>Theme (auto / dark / light), autosave interval (1 / 5 / 10 / 30 min), trash entry with count, About & shortcuts |
 | <img src="docs/screenshots/table-menu.png" width="440"> | **Table size menu** · toolbar table button<br>8×8 grid (hover preview, press-and-drag) + presets 2×2 / 3×3 / 4×4 / 6×4 |
 | <img src="docs/screenshots/context-menu.png" width="440"> | **Note context menu** · right-click a note in the tree<br>Duplicate (creates a ` - 复制` copy in the same folder), Delete (goes straight to trash, toast offers Undo) |
