@@ -19,8 +19,12 @@ import type { MdAction, TableSize } from './editor/commands'
 const hasNote = computed(() => state.view === 'editor' && !!state.note)
 const saveTitle = computed(() => `每 ${state.prefs.autosaveMin} 分钟自动保存，光标离开编辑器时立即保存`)
 
+// 静默锁定（只读）态：打开已有笔记未解锁时，保存按钮显示「只读」；源码模式下直接可编辑，不算只读
+const readOnly = computed(() => state.editorLocked && !state.sourceMode)
+
 // 保存按钮文案随状态切换；宽度由 CSS min-width 固定，避免顶栏工具条左右跳
 const saveLabel = computed(() => {
+  if (readOnly.value) return '只读'
   switch (state.saveState) {
     case 'dirty':
       return '保存'
@@ -32,7 +36,9 @@ const saveLabel = computed(() => {
       return '已保存'
   }
 })
+const saveStateAttr = computed(() => (readOnly.value ? 'readonly' : state.saveState))
 const saveTip = computed(() => {
+  if (readOnly.value) return '只读 · 点击编辑区或此处解锁编辑'
   if (state.saveState === 'dirty') return '有未保存改动，点击立即保存'
   if (state.saveState === 'saving') return '正在保存…'
   if (state.saveState === 'empty') return '空笔记 · 不会保存'
@@ -48,6 +54,11 @@ function onAction(kind: MdAction, arg?: TableSize) {
 }
 
 function onSave() {
+  // 只读态点保存按钮 = 解锁（不再做无意义的保存），按钮随即变回「已保存」
+  if (readOnly.value) {
+    editor()?.unlock()
+    return
+  }
   void saveNow()
 }
 
@@ -86,7 +97,7 @@ function toggleRail() {
       type="button"
       class="save-btn"
       id="saveState"
-      :data-state="state.saveState"
+      :data-state="saveStateAttr"
       :title="saveTip"
       :aria-label="saveTip"
       aria-live="polite"

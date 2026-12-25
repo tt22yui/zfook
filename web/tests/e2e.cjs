@@ -617,7 +617,18 @@ async function main() {
     const b = document.querySelector('#saveState');
     return { tag: b.tagName, state: b.dataset.state, text: document.querySelector('#saveText').textContent, w: b.getBoundingClientRect().width };
   });
-  check('保存状态是可点击按钮且初始为「已保存」', saveBtn0.tag === 'BUTTON' && saveBtn0.state === 'saved' && saveBtn0.text === '已保存', saveBtn0);
+  check('保存状态是可点击按钮，打开已有笔记（静默锁定）时显示「只读」', saveBtn0.tag === 'BUTTON' && saveBtn0.state === 'readonly' && saveBtn0.text === '只读', saveBtn0);
+  // 点「只读」按钮即解锁：按钮回到「已保存」、编辑区可编辑并拿到焦点
+  await page.click('#saveState');
+  await page.waitForTimeout(200);
+  const unlockBtn = await page.evaluate(() => ({
+    state: document.querySelector('#saveState').dataset.state,
+    text: document.querySelector('#saveText').textContent,
+    ce: document.querySelector('#edVditor .vditor-ir pre.vditor-reset').getAttribute('contenteditable'),
+    active: !!document.activeElement.closest('#edVditor'),
+  }));
+  check('点「只读」按钮解锁后变「已保存」并聚焦编辑区', unlockBtn.state === 'saved' && unlockBtn.text === '已保存' && unlockBtn.ce === 'true' && unlockBtn.active, unlockBtn);
+  await page.mouse.move(2, 2); // 鼠标移开，避免 hover 背景干扰下面的无框样式断言
 
   // 方案 A（无框状态点）：6px 圆点 + 文案，无勾图标、无实心金块，四态同宽
   const sbLook = await page.evaluate(async () => {

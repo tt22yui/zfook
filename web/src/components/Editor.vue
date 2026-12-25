@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, watchEffect } from 'vue'
 import Vditor from 'vditor'
 import {
   bindEditor,
@@ -46,6 +46,10 @@ const locked = ref(true)
 
 /** 当前是否处于锁定只读态：草稿（新建笔记）永不锁定 */
 const isLocked = computed(() => locked.value && !!state.note && !state.note.draft)
+// 同步给全局：顶栏保存按钮据此把「已保存」显示为「只读」
+watchEffect(() => {
+  state.editorLocked = isLocked.value
+})
 
 /** 锁定态 hover 正文的极淡提示（跟随指针，零常驻 UI） */
 const lockHint = ref({ show: false, x: 0, y: 0 })
@@ -276,6 +280,11 @@ const api: EditorApi = {
     }
     // 锁定态不自动聚焦：openNote / 启动恢复 / 源码返回都不抢焦点；需要编辑时显式解锁
     if (isLocked.value) return
+    if (vd && ready) vd.focus()
+  },
+  unlock() {
+    if (state.sourceMode) return
+    unlockEditor()
     if (vd && ready) vd.focus()
   },
   runAction(kind: string, arg?: TableSize) {

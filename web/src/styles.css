@@ -279,6 +279,9 @@ html[data-theme="light"] .tree-dir.has-color .ficon{color:color-mix(in srgb, var
 /* 已保存：绿点 + 灰字（最安静的一态） */
 .save-btn[data-state="saved"]{color:var(--fg-mute)}
 .save-btn[data-state="saved"] .dot{background:var(--ok);opacity:.9}
+/* 只读（静默锁定态）：外观与「已保存」一致，只换文案；点击即解锁回到「已保存」 */
+.save-btn[data-state="readonly"]{color:var(--fg-mute)}
+.save-btn[data-state="readonly"] .dot{background:var(--ok);opacity:.9}
 /* 未保存：金点 + 浮起光圈，文字略提亮但不加粗 */
 .save-btn[data-state="dirty"]{color:var(--fg-dim)}
 .save-btn[data-state="dirty"] .dot{background:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
@@ -1199,7 +1202,10 @@ body.view-trash .back-btn{display:inline-flex}
   .imp-filelist{max-height:32vh}
 }
 
-/* ========== 7c. 静默锁定（方案 A） ========== */
+/* ========== 7c. 静默锁定（方案 A） ==========
+   锁定只表达「不可输入」：必须压掉 Vditor 内置的
+   .vditor-ir pre.vditor-reset[contenteditable="false"]{opacity:.3}，否则打开笔记整块正文变暗。 */
+#edVditor .vditor-ir pre.vditor-reset.is-locked{opacity:1}
 #edVditor .vditor-ir pre.vditor-reset.is-locked{cursor:default}
 #edVditor .vditor-ir pre.vditor-reset.is-locked *{cursor:default}
 .ed-lock-hint{

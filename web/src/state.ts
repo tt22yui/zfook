@@ -8,6 +8,8 @@ export interface EditorApi {
   getValue(): string
   setValue(v: string): void
   focus(): void
+  /** 解除静默锁定（只读 → 可编辑），并把焦点交给编辑区 */
+  unlock(): void
   runAction(kind: string, arg?: { rows: number; cols: number }): void
   setTheme(theme: 'dark' | 'light'): void
 }
@@ -37,6 +39,8 @@ export const state = reactive({
   dirty: false,
   saveState: 'saved' as 'saved' | 'dirty' | 'saving' | 'empty',
   saveText: '已保存',
+  /** 编辑器当前是否处于静默锁定（只读）态：由 Editor.vue 同步，顶栏据此把「已保存」显示成「只读」 */
+  editorLocked: false,
   railOpen: false,
   railSearch: '',
   docVersion: 0,
