@@ -65,7 +65,7 @@ export const state = reactive({
     /** 目录右键菜单：「应用到子目录」复选框状态 */
     dirRecursive: false,
   },
-  version: '0.2.2',
+  version: '0.2.3',
 })
 
 /* ---------------- editor binding ---------------- */

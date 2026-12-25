@@ -18,7 +18,7 @@
   「泽」取浸润、润色的意思 —— 复杂的先被润开，再被压薄。
 - **zfook** —— 把 `zfoilbook` 压成五个字母：`z` + `f`（foil）+ `ook`（book）。品牌与代码标识统一用 `zfook`（module、镜像、CLI、环境变量）。
 
-## 特性（v0.2.2）
+## 特性（v0.2.3）
 
 - [x] **打开即读、点一下再写**：打开已有笔记默认静默锁定（无光标、不自动聚焦、不弹键盘），鼠标移到正文只出现一个极淡的「点击编辑」提示；点正文任意位置即解锁并把光标落到点击处，`Esc` / 失焦后重新锁定；新建草稿不锁，直接聚焦可写（速记）。每 5 分钟自动保存（可配 1/5/10/30），光标离开编辑器 / 切后台 / `Ctrl+S` 即存
 - [x] 可点击的保存按钮：显示已保存 / 保存 / 保存中 / 空笔记状态，兼顾手机端手动保存
@@ -76,7 +76,7 @@
 docker run -d --name zfook -p 8080:8080 \
   -v /path/to/notes:/data \
   -e TZ=Asia/Shanghai \
-  zfook:0.2.2
+  zfook:0.2.3
 ```
 
 浏览器打开 http://localhost:8080 。
@@ -126,7 +126,7 @@ cargo install --locked --no-default-features --features bin,onepkg one2html --ve
 
 ## 状态
 
-**v0.2.2 已实现**：Go 后端（`server/`，SQLite FTS5 索引）+ Vue3 / Vditor IR 前端（`web/`）+
+**v0.2.3 已实现**：Go 后端（`server/`，SQLite FTS5 索引）+ Vue3 / Vditor IR 前端（`web/`）+
 多阶段 `Dockerfile` / `docker-compose.yml`。
 
 > 编辑器回写会经 Lute 规范化（连续空行折叠、表格重排、末尾补换行、尾空格硬换行会丢），
