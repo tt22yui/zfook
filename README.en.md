@@ -22,15 +22,15 @@ it with `git` whenever you like, or open it directly in Obsidian or VSCode.
 
 ## Features (v0.2.2)
 
-- [x] Open and write; auto-saves every 5 minutes (1/5/10/30 configurable), and saves immediately when the cursor leaves the editor, you switch away, or press `Ctrl+S`
+- [x] **Read first, click to edit**: an existing note opens silently locked (no caret, no auto-focus, no mobile keyboard); hovering the body shows only a faint "click to edit" hint, and clicking anywhere in the body unlocks and places the caret at the click point; `Esc` / losing focus locks it again. New drafts are never locked and are focused directly for quick capture. Auto-saves every 5 minutes (1/5/10/30 configurable), and saves immediately when the cursor leaves the editor, you switch away, or press `Ctrl+S`
 - [x] Clickable save button showing saved / save / saving / empty states, handy for manual saving on mobile
 - [x] **Dedicated title bar** in the editor meta row: edit the note title directly; a new note starts with an empty title, and saving with an empty title falls back to the first 30 characters of the first non-empty body line (Markdown stripped); the browser tab title shows `note title · 泽波笔记`
-- [x] Hierarchical directory tree on the left with drag-and-drop reordering and moving (notes and folders); the `+` on a folder row creates a subfolder in place; right-clicking a folder offers new subfolder / rename (inline) / delete (empty folders only; `inbox` / `notes` roots are protected), and two icon buttons in the tree header collapse / expand everything
+- [x] Hierarchical directory tree on the left with drag-and-drop reordering and moving (notes and folders; drag has a movement threshold and suppresses the follow-up click for 300ms so folders are not accidentally expanded); **clicking a folder row only selects it, the caret expands / collapses**; the `+` on a folder row creates a subfolder in place; right-clicking a folder offers new subfolder / rename (inline) / delete (empty folders only; `inbox` / `notes` roots are protected) and **folder colors**: 10 preset swatches apply instantly, custom hex (#RGB / #RRGGBB, invalid input shows an inline error), "apply to subfolders" and "clear color"; rendered as a 3px left bar + tinted folder icon (roots tint the icon only, subfolders do not inherit the parent color). Two icon buttons in the tree header collapse / expand everything
 - [x] `Ctrl+E` toggles **source mode**: edit the raw Markdown in a monospace plain-text pane (with line numbers), then switch back to the Vditor IR view
 - [x] Note context menu: duplicate (copy with a ` - 复制` suffix in the same folder) and delete (straight to trash)
 - [x] Empty notes are never written to disk (dropped when you switch away)
 - [x] Deleted notes go to the trash and stay recoverable for 30 days
-- [x] Full-text search (Ctrl/Cmd + K)
+- [x] Full-text search (Ctrl/Cmd + K): a centered **split preview palette** (list on the left, rendered note preview on the right) with highlighted keyword matches in titles and body plus a "N matches in body" count; ↑↓ switches the preview, Enter opens; short 2-character queries also return contextual `<mark>` snippets and the total hit count; degrades to a single column at ≤880px
 - [x] Toolbar submenus: headings level 1–5; a list menu with unordered / ordered / task lists (task items render as checkboxes in the editor); and an 8×8 table grid picker with hover preview, drag-to-select, and size presets
 - [x] Image button opens your photo album / file picker and inserts the chosen images directly (always on a new line); pasted screenshots are also saved to `attachments/`
 - [x] Dark / light / auto (follow system) themes
@@ -47,11 +47,11 @@ On desktop the screen does two things: folders on the left, writing on the right
 
 - **1 Sidebar top**: brand + settings entry (`Ctrl/Cmd + ,` also opens settings).
 - **2 Filter notes**: filters the tree by title and body as you type.
-- **3 New note**: created in the selected folder (shortcut `N`).
-- **4 Folder tree**: nested folders collapse, drag to reorder or move across folders; the `+` on a folder row creates a subfolder in place (use `/` in the input to nest); two icon buttons in the tree header collapse / expand everything; right-click a note to duplicate or delete.
+- **3 New note**: created in the selected folder (press `N` when no note is open; while a note is open `N` does nothing so it cannot wipe the current view — the button still works anytime).
+- **4 Folder tree**: nested folders collapse (clicking a row only selects it; the caret expands / collapses), drag to reorder or move across folders (movement threshold + post-drag click suppression to avoid mis-taps); the `+` on a folder row creates a subfolder in place (use `/` in the input to nest); right-click a folder for new subfolder / rename / delete (empty only) and folder color (10 swatches / custom hex / apply to subfolders / clear; left color bar + tinted icon, roots tint the icon only); two icon buttons in the tree header collapse / expand everything; right-click a note to duplicate or delete.
 - **5 Topbar**: `[=]` sidebar toggle · Markdown toolbar (bold, italic, heading 1–5, quote, unordered/ordered list, code, link, image, table) · save button (Saved / Save / Saving… / Empty) · new, export (Markdown / PDF), print, source mode, move to trash; in the trash view it becomes "Back to notes".
 - **6 Meta**: folder (click to open "Move to"), created time, word count.
-- **7 Editor**: Vditor IR live render, `Ctrl+E` toggles source mode (plain-text editing, monospace + line numbers).
+- **7 Editor**: Vditor IR live render; existing notes open silently locked (same layout, no caret, no keyboard), hovering the body shows a faint "click to edit" hint, clicking unlocks and places the caret, `Esc` / blur locks again; new drafts are editable right away; `Ctrl+E` toggles source mode (plain-text editing, monospace + line numbers).
 - **8 Hint bar**: common shortcuts.
 
 At ≤880px the sidebar collapses into a left drawer opened by `[=]`:
@@ -64,7 +64,7 @@ Overlays and popups:
 
 | Screenshot | Overlay · opened by · contents |
 | --- | --- |
-| <img src="docs/screenshots/palette.png" width="440"> | **Search & command palette** · `Ctrl/Cmd + K`<br>Full-text search (up to 6 hits), create-from-query; with an empty query: 5 recent notes + new note / new folder / open trash / open settings / toggle theme |
+| <img src="docs/screenshots/palette.png" width="440"> | **Search & command palette** · `Ctrl/Cmd + K`<br>Centered split view: search input + result list on the left (highlighted title/snippet/path, hit count), rendered note preview on the right (Markdown + keyword highlights + matches-in-body count); with an empty query: 6 recent notes + new note / new folder / import / open trash / open settings / toggle theme, previewing the first recent note; single column on narrow screens |
 | <img src="docs/screenshots/settings.png" width="440"> | **Settings** · ⚙ in sidebar or `Ctrl/Cmd + ,`<br>Theme (auto / dark / light), autosave interval (1 / 5 / 10 / 30 min), trash entry with count, About & shortcuts |
 | <img src="docs/screenshots/table-menu.png" width="440"> | **Table size menu** · toolbar table button<br>8×8 grid (hover preview, press-and-drag) + presets 2×2 / 3×3 / 4×4 / 6×4 |
 | <img src="docs/screenshots/context-menu.png" width="440"> | **Note context menu** · right-click a note in the tree<br>Duplicate (creates a ` - 复制` copy in the same folder), Delete (goes straight to trash, toast offers Undo) |
