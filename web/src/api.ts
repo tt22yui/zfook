@@ -1,4 +1,4 @@
-import type { Note, NoteMeta, Prefs, SearchHit, TrashItem, TreeNode } from './types'
+import type { Note, NoteMeta, Prefs, SearchResponse, TrashItem, TreeNode } from './types'
 
 export function encId(id: string): string {
   return id.split('/').map(encodeURIComponent).join('/')
@@ -211,6 +211,10 @@ export const api = {
   async deleteDir(path: string) {
     return req<{ ok: boolean }>('DELETE', `/api/dirs/${encId(path)}`)
   },
+  /** 设置目录颜色（空字符串清除；recursive=true 应用到整棵子树） */
+  async setDirColor(path: string, color: string, recursive = false) {
+    return req<{ ok: boolean; color: string }>('PATCH', `/api/dirs/${encId(path)}`, { color, recursive })
+  },
   async listNotes(params: { dir?: string; tag?: string; limit?: number } = {}) {
     const qs = new URLSearchParams()
     if (params.dir) qs.set('dir', params.dir)
@@ -229,9 +233,12 @@ export const api = {
   async destroyTrash(id: string) {
     return req<{ ok: boolean }>('DELETE', `/api/trash/${encId(id)}`)
   },
-  async search(q: string, limit = 20) {
-    const data = await req<{ items: SearchHit[] }>('GET', `/api/search?q=${encodeURIComponent(q)}&limit=${limit}`)
-    return data.items || []
+  async search(q: string, limit = 20): Promise<SearchResponse> {
+    const data = await req<{ items?: SearchResponse['items']; total?: number }>(
+      'GET',
+      `/api/search?q=${encodeURIComponent(q)}&limit=${limit}`
+    )
+    return { items: data.items || [], total: typeof data.total === 'number' ? data.total : (data.items || []).length }
   },
   async getUI() {
     return req<Partial<Prefs> & Record<string, unknown>>('GET', '/api/ui')

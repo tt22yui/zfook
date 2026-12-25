@@ -381,7 +381,15 @@ function selectMarker(block: HTMLElement, live: Range, selector: string, text: s
   }
   pick.closest('.vditor-ir__node')?.classList.add('vditor-ir__node--expand')
   const r = document.createRange()
-  r.selectNodeContents(pick)
+  // 优先选中占位文本节点本身（元素级边界选区在锁定/解锁切换后的 Chrome 里
+  // 可能出现「打字不替换选区而是插到开头」的怪癖，文本节点选区更稳）
+  const first = pick.firstChild
+  if (first && first.nodeType === Node.TEXT_NODE) {
+    r.setStart(first, 0)
+    r.setEnd(first, (first.nodeValue || '').length)
+  } else {
+    r.selectNodeContents(pick)
+  }
   const s = window.getSelection()!
   s.removeAllRanges()
   s.addRange(r)

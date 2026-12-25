@@ -29,6 +29,8 @@ export interface TreeNode {
   path: string
   name: string
   total: number
+  /** 目录颜色（#rrggbb 小写）；未设色时后端不返回该字段 */
+  color?: string
   dirs: TreeNode[]
   notes: NoteMeta[]
 }
@@ -42,7 +44,14 @@ export interface SearchHit {
   title: string
   dir: string
   updated: string
+  /** 已转义 HTML、仅保留 <mark> 的安全片段；正文无命中时为空字符串 */
   snippet: string
+}
+
+/** GET /api/search 响应：items 为当前页命中，total 为命中总数（不受 limit 限制） */
+export interface SearchResponse {
+  items: SearchHit[]
+  total: number
 }
 
 export type ThemePref = 'auto' | 'dark' | 'light'

@@ -110,7 +110,9 @@ function onKeydown(e: KeyboardEvent) {
     void toggleSource()
     return
   }
-  if (!typing && !mod && e.key.toLowerCase() === 'n') {
+  // 单键 N 新建：只在没有打开笔记时生效（回收站 / 空视图）。
+  // 打开笔记时（包括锁定只读、焦点在 body）按 N 不应突然新建草稿把当前画面顶掉。
+  if (!typing && !mod && e.key.toLowerCase() === 'n' && (state.view !== 'editor' || !state.note)) {
     e.preventDefault()
     onNew()
   }

@@ -6,7 +6,9 @@ import {
   allDirPaths,
   clearCurrentNote,
   closeImport,
+  expandPath,
   openNote,
+  persistPrefs,
   refreshTrash,
   refreshTree,
   state,
@@ -280,6 +282,10 @@ function startPolling() {
 }
 
 async function refreshAfterImport() {
+  // 导入完成后目标目录若处于折叠态，新笔记在树里看不到：先展开目标目录（含所有祖先）再刷新
+  const dir = (job.value?.options?.targetDir || targetDir.value || state.importDir || 'inbox').trim() || 'inbox'
+  expandPath(dir)
+  persistPrefs()
   await Promise.all([
     refreshTree().catch(() => {}),
     refreshTrash().catch(() => {}),
@@ -358,6 +364,8 @@ async function restore() {
           startPolling()
         } else {
           step.value = 3
+          // 关着弹窗期间任务已经跑完：重新打开时补一次目录树刷新（并展开目标目录）
+          void refreshAfterImport()
         }
         return
       }

@@ -37,12 +37,18 @@ let ready = false
 let savedImgRange: Range | null = null
 
 /**
- * 手机端 B 方案「同版锁定」：进入笔记时编辑区处于锁定态（版式不变，
- * 但 contenteditable=false —— 不能输入、没有光标、不弹键盘）。
- * 点编辑区任意一处才解锁并把光标定位到点击位置；点「完成」或焦点离开编辑器后重新锁定。
- * 桌面端（>880px）永远是 false，行为不变。
+ * 方案 A「静默锁定」（桌面 + 移动统一）：打开已有笔记时编辑区处于锁定态
+ * （版式不变，但 contenteditable=false —— 不能输入、没有光标、不自动聚焦、不弹键盘）。
+ * 鼠标 hover 正文只出现一个极淡的「点击编辑」浮层提示，点正文任意位置才解锁并把光标定位到点击处；
+ * 失焦 / Esc / 手机端「完成」后重新锁定。新建草稿（state.note.draft）不锁，直接聚焦可写。
  */
-const locked = ref(false)
+const locked = ref(true)
+
+/** 当前是否处于锁定只读态：草稿（新建笔记）永不锁定 */
+const isLocked = computed(() => locked.value && !!state.note && !state.note.draft)
+
+/** 锁定态 hover 正文的极淡提示（跟随指针，零常驻 UI） */
+const lockHint = ref({ show: false, x: 0, y: 0 })
 
 const showEditor = computed(() => state.view === 'editor' && !!state.note)
 const currentDir = computed(() => {
@@ -226,11 +232,11 @@ function loadNote() {
   if (!vd || !ready) return
   const md = state.note?.content || ''
   vd.setValue(md, true)
-  // 手机端：打开 / 新建 / 切换笔记后一律回到锁定态（setValue 重写了 DOM，属性要补回去）
-  if (isMobile.value) {
-    locked.value = true
-    nextTick(applyLock)
-  }
+  // 打开 / 切换已有笔记 → 锁定；新建草稿 → 不锁直接可写
+  // （setValue 会重写 DOM，锁定属性要下一帧补回去）
+  locked.value = !state.note?.draft
+  lockHint.value.show = false
+  nextTick(applyLock)
   // Lute 回写会做规范化（折叠空行、补末尾换行等）：把规范化后的文本当作当前基线，
   // 避免「刚打开就被判定为有未保存改动」。真正保存时写的是 getValue()。
   if (state.note) {
@@ -268,11 +274,14 @@ const api: EditorApi = {
       srcRef.value?.focus()
       return
     }
-    // 手机端锁定状态不自动聚焦：否则一进笔记就弹键盘
-    if (isMobile.value && locked.value) return
+    // 锁定态不自动聚焦：openNote / 启动恢复 / 源码返回都不抢焦点；需要编辑时显式解锁
+    if (isLocked.value) return
     if (vd && ready) vd.focus()
   },
   runAction(kind: string, arg?: TableSize) {
+    if (state.sourceMode) return
+    // 锁定态点击工具条：先解锁（commands.runAction 内部会恢复上次编辑光标并聚焦），再执行格式命令
+    if (isLocked.value) unlockEditor()
     // 图片按钮：不再插占位地址，直接唤系统相册/文件选择器，选完即上传插入
     if (kind === 'image') {
       openImagePicker()
@@ -323,7 +332,17 @@ function onSelectionChange() {
  */
 function onEditorKeydownCapture(e: KeyboardEvent) {
   if (!ready || !vd || state.sourceMode || !state.note || e.isComposing) return
-  if (isMobile.value && locked.value) return
+  if (e.key === 'Escape' && !isLocked.value && !state.note.draft) {
+    // Esc：重新锁定并清掉选区 / 光标（与失焦等效，顺带落盘）
+    // 不阻断冒泡：工具条二级菜单 / 弹窗 / 命令面板也靠 Esc 关闭
+    e.preventDefault()
+    lockEditor()
+    const sel = window.getSelection()
+    if (sel) sel.removeAllRanges()
+    if (state.dirty || hasPendingEdit()) void commit()
+    return
+  }
+  if (isLocked.value) return
   if (e.ctrlKey || e.metaKey || e.altKey) return
   if (e.key === 'Tab') {
     if (handleListTab(vd, e.shiftKey)) {
@@ -370,19 +389,28 @@ function irRootEl(): HTMLElement | null {
 function applyLock() {
   const el = irRootEl()
   if (!el) return
-  if (isMobile.value && locked.value) {
+  const lock = isLockedNow()
+  if (lock) {
     el.setAttribute('contenteditable', 'false')
     el.classList.add('is-locked')
   } else {
     el.setAttribute('contenteditable', 'true')
     el.classList.remove('is-locked')
   }
+  el.dataset.locked = lock ? 'true' : 'false'
 }
 
-/** 进入锁定：先收掉选区 / 焦点，再切 DOM（锁定时不产生任何内容改动）。 */
+/** 纯函数版锁定判定（供 DOM 同步与事件处理使用） */
+function isLockedNow(): boolean {
+  return locked.value && !!state.note && !state.note.draft
+}
+
+/** 进入锁定：先记下最后光标、收掉选区 / 焦点，再切 DOM（锁定时不产生任何内容改动）。草稿不锁。 */
 function lockEditor() {
-  if (!isMobile.value) return
+  if (!state.note || state.note.draft) return
+  rememberEditorSelection(irRootEl())
   locked.value = true
+  lockHint.value.show = false
   const sel = window.getSelection()
   if (sel) sel.removeAllRanges()
   const el = irRootEl()
@@ -390,9 +418,11 @@ function lockEditor() {
   applyLock()
 }
 
-/** 解除锁定：内容可编辑、出现「完成」按钮。 */
+/** 解除锁定：内容可编辑（手机端同时出现「完成」按钮）。 */
 function unlockEditor() {
+  if (!state.note) return
   locked.value = false
+  lockHint.value.show = false
   applyLock()
 }
 
@@ -433,32 +463,76 @@ function caretAtPoint(el: HTMLElement, x: number, y: number) {
   sel.addRange(fallback)
 }
 
-/**
- * 锁定态下点编辑区：解锁 + 把光标放到点击位置（点完不留文本选区）。
- * 用捕获阶段监听：Vditor 自己也有 click 处理，先由这里决定「这是不是一次解锁点击」。
- */
-function onLockedClick(e: MouseEvent) {
-  if (!isMobile.value || !locked.value || state.sourceMode) return
-  const el = irRootEl()
-  if (!el || !mountRef.value) return
-  // 锁定时不让浏览器做别的（链接触发跳转、拖选文字…）
-  e.preventDefault()
-  e.stopPropagation()
-  const { clientX: cx, clientY: cy } = e
+/** 上次由「锁定态 mousedown」解锁的时间戳：用于吞掉同一次点击后续补发的 click（防链接跳转） */
+let unlockedByDownAt = 0
+
+/** 解锁并把折叠光标放到 (x, y) 处（点空白处兜底到文末） */
+function unlockAtPoint(x: number, y: number) {
   unlockEditor()
   nextTick(() => {
     const target = irRootEl()
     if (!target) return
     target.focus({ preventScroll: true })
-    caretAtPoint(target, cx, cy)
+    caretAtPoint(target, x, y)
   })
+}
+
+/**
+ * 锁定态下在编辑区 mousedown：立刻解锁 + 定位光标（桌面与移动统一）。
+ * 用捕获阶段：阻止浏览器默认行为（链接触发跳转、拖选文字），不留给 Vditor 的原生点击处理。
+ */
+function onEditorMousedownCapture(e: MouseEvent) {
+  if (state.sourceMode || !isLockedNow()) return
+  if (e.button !== 0) return
+  // 只阻止默认行为（链接跳转 / 拖选），不阻断冒泡：外部菜单（导出 / 设置 / 右键菜单）靠 document mousedown 关闭
+  e.preventDefault()
+  unlockedByDownAt = Date.now()
+  unlockAtPoint(e.clientX, e.clientY)
+}
+
+/**
+ * 捕获阶段 click：吞掉「解锁那一下」的 click（防止链接跳转 / 选中文字），
+ * 并兜底处理只有 click 没有 mousedown 的情况（脚本直接触发）。
+ */
+function onLockedClick(e: MouseEvent) {
+  if (state.sourceMode) return
+  if (isLockedNow()) {
+    e.preventDefault()
+    e.stopPropagation()
+    unlockedByDownAt = Date.now()
+    unlockAtPoint(e.clientX, e.clientY)
+    return
+  }
+  if (Date.now() - unlockedByDownAt < 350) {
+    unlockedByDownAt = 0
+    e.preventDefault()
+    e.stopPropagation()
+  }
+}
+
+/** 锁定态 hover 正文：跟随指针显示极淡的「点击编辑」提示（触屏无 hover 不受影响） */
+function onBodyPointerMove(e: PointerEvent) {
+  if (!isLockedNow() || state.sourceMode) {
+    lockHint.value.show = false
+    return
+  }
+  if (e.pointerType === 'touch') return
+  const vw = window.innerWidth
+  const vh = window.innerHeight
+  lockHint.value = {
+    show: true,
+    x: Math.max(6, Math.min(e.clientX + 10, vw - 90)),
+    y: Math.max(6, Math.min(e.clientY + 12, vh - 36)),
+  }
+}
+
+function onBodyPointerLeave() {
+  lockHint.value.show = false
 }
 
 /** 「完成」按钮：收键盘 + 回到锁定态（失焦逻辑会顺带落盘）。 */
 function onMobileDone() {
   if (!isMobile.value) return
-  const el = irRootEl()
-  if (el && document.activeElement === el) el.blur()
   lockEditor()
   // 光标也收掉，避免悬在文档上看着像还在编辑
   const sel = window.getSelection()
@@ -474,9 +548,10 @@ function onEditorFocusOut(e: FocusEvent) {
   // 焦点离开编辑器：先记下最后的编辑光标（下次点工具条能接着用），清掉残留选区，再落盘一次
   if (!state.sourceMode) rememberEditorSelection(irRootEl())
   clearEditorSelection()
-  // 手机端：焦点离开就回到锁定只读态（再点一下才继续写）
-  if (isMobile.value && !locked.value) {
+  // 桌面与移动统一：焦点离开就回到锁定只读态（再点一下才继续写）；草稿不锁
+  if (!locked.value && state.note && !state.note.draft) {
     locked.value = true
+    lockHint.value.show = false
     applyLock()
   }
   if (state.dirty || hasPendingEdit()) void commit()
@@ -492,9 +567,12 @@ onMounted(() => {
   mountRef.value.addEventListener('focusout', onEditorFocusOut)
   mountRef.value.addEventListener('keyup', onEditorCaretSettled)
   mountRef.value.addEventListener('mouseup', onEditorCaretSettled)
+  mountRef.value.addEventListener('pointermove', onBodyPointerMove)
+  mountRef.value.addEventListener('pointerleave', onBodyPointerLeave)
   // 捕获阶段：列表项 Tab / 行首 Backspace 先于 Vditor 原生按键处理
   mountRef.value.addEventListener('keydown', onEditorKeydownCapture, true)
-  // 捕获阶段：锁定态下任何点击都先走「解锁 + 定位光标」
+  // 捕获阶段：锁定态下 mousedown / click 都先走「解锁 + 定位光标」
+  mountRef.value.addEventListener('mousedown', onEditorMousedownCapture, true)
   mountRef.value.addEventListener('click', onLockedClick, true)
   const theme = resolvedTheme()
   const [vdTheme, contentTheme] = themePair(theme)
@@ -588,14 +666,12 @@ onMounted(() => {
       ready = true
       applyTheme()
       loadNote()
-      // 手机端：进入笔记默认锁定（无光标、不弹键盘）
-      if (isMobile.value) {
-        locked.value = true
-        applyLock()
-      }
-      if (state.note && !state.sourceMode && !isMobile.value) {
+      // 进入笔记默认锁定（已有笔记）；只有草稿才直接聚焦可写
+      locked.value = !state.note?.draft
+      nextTick(applyLock)
+      if (state.note && !state.sourceMode && !locked.value) {
         setTimeout(() => {
-          if (!state.sourceMode && state.note && !isMobile.value && !locked.value) vd?.focus()
+          if (!state.sourceMode && state.note && !locked.value) vd?.focus()
         }, 30)
       }
     },
@@ -634,20 +710,17 @@ watch(
       const norm = vd.getValue()
       if (state.note.content !== norm) state.note.content = norm
     }
+    // 从源码模式返回 IR：已有笔记重新锁定；草稿保持可写
+    locked.value = !state.note?.draft
+    nextTick(applyLock)
   }
 )
 
-// 断点变化：缩到手机 → 立刻锁定（并退出源码视图）；放大回桌面 → 解锁，恢复老行为
+// 断点变化：缩到手机 → 退出源码视图；锁定状态桌面 / 移动统一，不随断点变化
 watch(isMobile, (mobile) => {
   if (!ready) return
-  if (mobile) {
-    locked.value = true
-    if (state.sourceMode) void toggleSource()
-    nextTick(applyLock)
-    return
-  }
-  locked.value = false
-  applyLock()
+  if (mobile && state.sourceMode) void toggleSource()
+  nextTick(applyLock)
 })
 
 // 手机端不提供源码入口（按钮已隐藏）：真进到源码态就立刻退回 IR，别把用户困在源码界面
@@ -670,7 +743,10 @@ onBeforeUnmount(() => {
   mountRef.value?.removeEventListener('focusout', onEditorFocusOut)
   mountRef.value?.removeEventListener('keyup', onEditorCaretSettled)
   mountRef.value?.removeEventListener('mouseup', onEditorCaretSettled)
+  mountRef.value?.removeEventListener('pointermove', onBodyPointerMove)
+  mountRef.value?.removeEventListener('pointerleave', onBodyPointerLeave)
   mountRef.value?.removeEventListener('keydown', onEditorKeydownCapture, true)
+  mountRef.value?.removeEventListener('mousedown', onEditorMousedownCapture, true)
   mountRef.value?.removeEventListener('click', onLockedClick, true)
   bindEditor(null)
   ready = false
@@ -733,7 +809,7 @@ async function onPickImages(e: Event) {
 </script>
 
 <template>
-  <div class="editor-wrap" id="editorWrap" :hidden="!showEditor">
+  <div class="editor-wrap" id="editorWrap" :hidden="!showEditor" :data-locked="isLocked ? 'true' : 'false'">
     <input ref="imgPickRef" id="imgPick" type="file" accept="image/*" multiple hidden @change="onPickImages" />
     <div class="editor">
       <template v-if="state.note">
@@ -803,7 +879,7 @@ async function onPickImages(e: Event) {
 
       <!-- 手机端编辑态：收键盘并回到锁定只读（替代键盘上的「完成」） -->
       <button
-        v-if="isMobile && !locked && state.sourceMode === false"
+        v-if="isMobile && !isLocked && state.sourceMode === false && state.note && !state.note.draft"
         type="button"
         class="mobile-done"
         id="mobileDoneBtn"
@@ -813,6 +889,16 @@ async function onPickImages(e: Event) {
       >
         完成
       </button>
+
+      <!-- 锁定态 hover 正文的极淡提示：跟随鼠标，不常驻、不遮正文 -->
+      <div
+        v-if="isLocked && lockHint.show"
+        class="ed-lock-hint"
+        aria-hidden="true"
+        :style="{ left: lockHint.x + 'px', top: lockHint.y + 'px' }"
+      >
+        点击编辑
+      </div>
 
       <div v-if="state.note" class="editor-hint">
         <span><kbd>Ctrl</kbd>+<kbd>K</kbd> 搜索</span>

@@ -64,7 +64,37 @@ async function uiPut(page, prefs) {
   );
 }
 
+/**
+ * 静默锁定（方案 A）：打开已有笔记默认 contenteditable=false。
+ * 需要输入/选择文本之前，先像用户一样点一下正文解锁（不改变内容）。
+ */
+async function unlockEditor(page) {
+  const locked = await page.evaluate(() => {
+    const el = document.querySelector('#edVditor .vditor-ir pre.vditor-reset');
+    return !!el && el.getAttribute('contenteditable') === 'false';
+  });
+  if (!locked) return;
+  const pos = await page.evaluate(() => {
+    const el = document.querySelector('#edVditor .vditor-ir pre.vditor-reset');
+    const r = el.getBoundingClientRect();
+    const x = Math.round(r.left + 12);
+    const y = Math.round(Math.max(6, Math.min(window.innerHeight - 12, r.top + 14)));
+    return { x, y };
+  });
+  await page.mouse.click(pos.x, pos.y);
+  await waitUntil(
+    async () =>
+      await page.evaluate(() => {
+        const el = document.querySelector('#edVditor .vditor-ir pre.vditor-reset');
+        return !!el && el.getAttribute('contenteditable') === 'true' && document.activeElement === el;
+      }),
+    2500
+  );
+  await page.waitForTimeout(80);
+}
+
 async function selectOffsets(page, from, to) {
+  await unlockEditor(page);
   return page.evaluate(
     ({ from, to }) => {
       const el = document.querySelector('#edVditor .vditor-ir pre.vditor-reset');
@@ -244,6 +274,7 @@ async function toolbarCase(page, noteId, name, { from, to, action, again, type, 
 
 /** 把光标折叠放到指定顶层块的某段文本末尾（跳过 Vditor 标记 span） */
 async function caretInBlock(page, blockIndex, text) {
+  await unlockEditor(page);
   return page.evaluate(
     ({ blockIndex, text }) => {
       const el = document.querySelector('#edVditor .vditor-ir pre.vditor-reset');
@@ -1331,6 +1362,392 @@ async function main() {
   );
   check('笔记拖进空目录仍然生效', droppedDir === 'inbox/空拖目录', droppedDir);
 
+  console.log('\n[10d] 目录多色（右键菜单内嵌色点 + 自定义 hex + 应用到子目录 + 清除）');
+  {
+    const colorBase = 'inbox/颜色测试';
+    const colorChild = 'inbox/颜色测试/子目录';
+    await page.evaluate(async (child) => {
+      await fetch('/api/dirs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: child }) });
+    }, colorChild);
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.waitForTimeout(600);
+    const colorRow = `.tree-dir[data-dir="${colorBase}"]`;
+    const childRow = `.tree-dir[data-dir="${colorChild}"]`;
+    await page.click(colorRow, { button: 'right' });
+    await page.waitForTimeout(200);
+    const menuColor = await page.evaluate(() => ({
+      swatches: document.querySelectorAll('#noteCtx [data-act="color"] [data-color]').length,
+      hasCustom: !!document.querySelector('#noteCtx [data-act="color-custom"]'),
+      hasSub: !!document.querySelector('#noteCtx [data-dir-color-sub]'),
+      hasClear: !!document.querySelector('#noteCtx [data-act="color-clear"]'),
+    }));
+    check(
+      '目录右键菜单含 10 个预设色点 / 自定义 / 应用到子目录 / 清除',
+      menuColor.swatches === 10 && menuColor.hasCustom && menuColor.hasSub && menuColor.hasClear,
+      menuColor
+    );
+    await page.click('#noteCtx [data-act="color"] [data-color="#C8A25A"]');
+    await page.waitForTimeout(500);
+    const pickedInfo = await page.evaluate(async (p) => {
+      const tree = await (await fetch('/api/tree')).json();
+      const find = (list) => {
+        for (const n of list) {
+          if (n.path === p) return n;
+          const h = find(n.dirs);
+          if (h) return h;
+        }
+        return null;
+      };
+      const node = find(tree.roots);
+      const row = document.querySelector(`.tree-dir[data-dir="${p}"]`);
+      const cs = row ? getComputedStyle(row, '::before') : null;
+      return {
+        apiColor: node?.color || '',
+        rowColor: row?.dataset.color || '',
+        hasColor: !!row && row.classList.contains('has-color'),
+        pressed: document.querySelector('#noteCtx [data-color="#C8A25A"]')?.getAttribute('aria-pressed'),
+        menuOpen: !!document.querySelector('#noteCtx'),
+        bar: cs ? (cs.content === 'none' ? 'none' : cs.width) : '',
+      };
+    }, colorBase);
+    check(
+      '点色点立即生效并持久化到后端，菜单保持打开、选中环显示、左侧出现 3px 色条',
+      pickedInfo.apiColor === '#c8a25a' &&
+        pickedInfo.rowColor === '#c8a25a' &&
+        pickedInfo.hasColor &&
+        pickedInfo.pressed === 'true' &&
+        pickedInfo.menuOpen &&
+        pickedInfo.bar === '3px',
+      pickedInfo
+    );
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(150);
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.waitForTimeout(600);
+    const persisted = await page.evaluate((p) => {
+      const row = document.querySelector(`.tree-dir[data-dir="${p}"]`);
+      return { color: row?.dataset.color || '', has: !!row && row.classList.contains('has-color') };
+    }, colorBase);
+    check('目录颜色刷新后仍然保留', persisted.color === '#c8a25a' && persisted.has, persisted);
+
+    // 应用到子目录（勾选后选色带 recursive）
+    await page.click(colorRow, { button: 'right' });
+    await page.waitForTimeout(150);
+    await page.locator('#noteCtx [data-dir-color-sub]').check();
+    await page.click('#noteCtx [data-act="color"] [data-color="#6FA9A4"]');
+    await page.waitForTimeout(500);
+    const recInfo = await page.evaluate(async ({ base, child }) => {
+      const tree = await (await fetch('/api/tree')).json();
+      const find = (list, p) => {
+        for (const n of list) {
+          if (n.path === p) return n;
+          const h = find(n.dirs, p);
+          if (h) return h;
+        }
+        return null;
+      };
+      const bar = (sel) => {
+        const row = document.querySelector(sel);
+        if (!row) return '';
+        const cs = getComputedStyle(row, '::before');
+        return cs.content === 'none' ? 'none' : cs.width;
+      };
+      return {
+        base: find(tree.roots, base)?.color || '',
+        child: find(tree.roots, child)?.color || '',
+        childRow: document.querySelector(`.tree-dir[data-dir="${child}"]`)?.dataset.color || '',
+        baseBar: bar(`.tree-dir[data-dir="${base}"]`),
+        childBar: bar(`.tree-dir[data-dir="${child}"]`),
+      };
+    }, { base: colorBase, child: colorChild });
+    check(
+      '勾选「应用到子目录」后同色覆盖整棵子树，父子行都有色条',
+      recInfo.base === '#6fa9a4' && recInfo.child === '#6fa9a4' && recInfo.childRow === '#6fa9a4' && recInfo.baseBar === '3px' && recInfo.childBar === '3px',
+      recInfo
+    );
+
+    // 自定义 hex：非法行内提示不生效
+    await page.click('#noteCtx [data-act="color-custom"]');
+    await page.waitForTimeout(150);
+    await page.fill('#noteCtx [data-dir-color-hex]', '#12');
+    await page.locator('#noteCtx [data-dir-color-hex]').press('Enter');
+    await page.waitForTimeout(250);
+    const badHex = await page.evaluate(() => ({
+      err: document.querySelector('#noteCtx .ctx-hex-err')?.textContent || '',
+      color: document.querySelector('.tree-dir[data-dir="inbox/颜色测试"]')?.dataset.color || '',
+    }));
+    check('自定义 hex 非法时给出行内提示且不生效', badHex.err.includes('#RGB') && badHex.color === '#6fa9a4', badHex);
+    // 合法 #RGB 归一为小写 #rrggbb（复选仍勾选 → 也应用到子目录）
+    await page.fill('#noteCtx [data-dir-color-hex]', '#ABC');
+    await page.locator('#noteCtx [data-dir-color-hex]').press('Enter');
+    await page.waitForTimeout(500);
+    const goodHex = await page.evaluate(async ({ base, child }) => {
+      const tree = await (await fetch('/api/tree')).json();
+      const find = (list, p) => {
+        for (const n of list) {
+          if (n.path === p) return n;
+          const h = find(n.dirs, p);
+          if (h) return h;
+        }
+        return null;
+      };
+      return {
+        base: find(tree.roots, base)?.color || '',
+        child: find(tree.roots, child)?.color || '',
+        row: document.querySelector(`.tree-dir[data-dir="${base}"]`)?.dataset.color || '',
+      };
+    }, { base: colorBase, child: colorChild });
+    check(
+      '自定义 hex 合法时生效并归一为 #rrggbb（带应用到子目录）',
+      goodHex.base === '#aabbcc' && goodHex.child === '#aabbcc' && goodHex.row === '#aabbcc',
+      goodHex
+    );
+
+    // 清除颜色（带 recursive）
+    await page.click('#noteCtx [data-act="color-clear"]');
+    await page.waitForTimeout(500);
+    const cleared = await page.evaluate(async ({ base, child }) => {
+      const tree = await (await fetch('/api/tree')).json();
+      const find = (list, p) => {
+        for (const n of list) {
+          if (n.path === p) return n;
+          const h = find(n.dirs, p);
+          if (h) return h;
+        }
+        return null;
+      };
+      return {
+        base: find(tree.roots, base)?.color || '',
+        child: find(tree.roots, child)?.color || '',
+        hasColor: !!document.querySelector(`.tree-dir[data-dir="${base}"]`)?.classList.contains('has-color'),
+      };
+    }, { base: colorBase, child: colorChild });
+    check('清除颜色（带应用到子目录）清空父子颜色并移除色条', cleared.base === '' && cleared.child === '' && !cleared.hasColor, cleared);
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(150);
+
+    // 重新打开菜单：应用到子目录默认不勾选；父设色（非递归）子目录不继承显示
+    await page.click(colorRow, { button: 'right' });
+    await page.waitForTimeout(150);
+    const subUnchecked = await page.evaluate(() => document.querySelector('#noteCtx [data-dir-color-sub]')?.checked === false);
+    check('重新打开目录菜单：应用到子目录默认不勾选（之前勾选不粘连）', subUnchecked);
+    await page.click('#noteCtx [data-act="color"] [data-color="#C98A76"]');
+    await page.waitForTimeout(500);
+    const noInherit = await page.evaluate(async ({ base, child }) => {
+      const tree = await (await fetch('/api/tree')).json();
+      const find = (list, p) => {
+        for (const n of list) {
+          if (n.path === p) return n;
+          const h = find(n.dirs, p);
+          if (h) return h;
+        }
+        return null;
+      };
+      const childRow = document.querySelector(`.tree-dir[data-dir="${child}"]`);
+      return {
+        base: find(tree.roots, base)?.color || '',
+        child: find(tree.roots, child)?.color || '',
+        childHas: !!childRow && childRow.classList.contains('has-color'),
+      };
+    }, { base: colorBase, child: colorChild });
+    check('子目录不继承父色显示（父设色后子目录仍无颜色）', noInherit.base === '#c98a76' && noInherit.child === '' && !noInherit.childHas, noInherit);
+
+    // 根目录可设色：只染图标不画左侧色条
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(150);
+    await page.click('.tree-dir[data-dir="inbox"]', { button: 'right' });
+    await page.waitForTimeout(150);
+    await page.click('#noteCtx [data-act="color"] [data-color="#7C8FC4"]');
+    await page.waitForTimeout(500);
+    const rootCol = await page.evaluate(async () => {
+      const tree = await (await fetch('/api/tree')).json();
+      const inbox = tree.roots.find((r) => r.path === 'inbox');
+      const row = document.querySelector('.tree-dir[data-dir="inbox"]');
+      const cs = getComputedStyle(row, '::before');
+      return {
+        api: inbox?.color || '',
+        row: row.dataset.color || '',
+        root: row.classList.contains('is-root'),
+        hasColor: row.classList.contains('has-color'),
+        bar: cs.content === 'none' ? 'none' : cs.width,
+      };
+    });
+    check(
+      '根目录可设色：只染图标不画左侧色条',
+      rootCol.api === '#7c8fc4' && rootCol.row === '#7c8fc4' && rootCol.root && rootCol.hasColor && rootCol.bar === 'none',
+      rootCol
+    );
+
+    // 重命名保留颜色
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(150);
+    await page.click(colorRow, { button: 'right' });
+    await page.waitForTimeout(150);
+    await page.click('#noteCtx [data-act="rename"]');
+    await page.waitForTimeout(200);
+    await page.fill('[data-rename]', '颜色改名');
+    await page.locator('[data-rename]').press('Enter');
+    await waitUntil(async () => (await page.locator('.tree-dir[data-dir="inbox/颜色改名"]').count()) === 1);
+    const renamedColor = await page.evaluate(() => document.querySelector('.tree-dir[data-dir="inbox/颜色改名"]')?.dataset.color || '');
+    check('目录重命名后颜色保留', renamedColor === '#c98a76', renamedColor);
+
+    // 移动后颜色跟随新路径
+    await page.evaluate(async () => {
+      await fetch('/api/dirs/move', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: 'inbox/颜色改名', parent: 'notes', index: 0 }) });
+    });
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.waitForTimeout(600);
+    const movedColor = await page.evaluate(() => document.querySelector('.tree-dir[data-dir="notes/颜色改名"]')?.dataset.color || '');
+    check('目录移动后颜色保留', movedColor === '#c98a76', movedColor);
+
+    // 清理颜色测试数据
+    await page.evaluate(async () => {
+      await fetch('/api/dirs/inbox', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ color: '' }) });
+      const enc = (p) => p.split('/').map(encodeURIComponent).join('/');
+      await fetch('/api/dirs/' + enc('notes/颜色改名/子目录'), { method: 'DELETE' });
+      await fetch('/api/dirs/' + enc('notes/颜色改名'), { method: 'DELETE' });
+    });
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.waitForTimeout(500);
+  }
+
+  console.log('\n[10e] 目录行点击只选中 + 拖动阈值 / 抑制误展开 / drop 后展开');
+  {
+    await resetAndOpen(page, noteId, '目录选中测试\n');
+    const notesRow = '.tree-dir[data-dir="notes"]';
+    const caretSel = `${notesRow} .caret`;
+    const readDir = () =>
+      page.evaluate(
+        ({ caretSel }) => ({
+          expanded: document.querySelector(caretSel)?.getAttribute('aria-expanded'),
+          selected: document.querySelector('.tree-dir[data-dir="notes"]')?.getAttribute('aria-selected'),
+        }),
+        { caretSel }
+      );
+    if ((await readDir()).expanded === 'false') {
+      await page.click(caretSel);
+      await page.waitForTimeout(200);
+    }
+    const beforeSel = await readDir();
+    await page.click(`${notesRow} .tname`);
+    await page.waitForTimeout(250);
+    const afterClick = await readDir();
+    check(
+      '点击目录行只选中：aria-selected 变 true，caret aria-expanded 不变',
+      beforeSel.expanded === 'true' && afterClick.expanded === 'true' && afterClick.selected === 'true',
+      { beforeSel, afterClick }
+    );
+    await page.click(caretSel);
+    await page.waitForTimeout(250);
+    const afterCaret = await readDir();
+    check('点 caret 才展开/折叠，且不影响已选中的目录', afterCaret.expanded === 'false' && afterCaret.selected === 'true', afterCaret);
+    await page.click(caretSel);
+    await page.waitForTimeout(200);
+
+    // 真实鼠标 1px 微动点击目录行：只选中，不折叠
+    const inboxBox = await page.locator('.tree-dir[data-dir="inbox"]').boundingBox();
+    await page.mouse.move(inboxBox.x + 60, inboxBox.y + inboxBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(inboxBox.x + 61, inboxBox.y + inboxBox.height / 2, { steps: 1 });
+    await page.mouse.up();
+    await page.waitForTimeout(250);
+    const micro = await page.evaluate(() => {
+      const row = document.querySelector('.tree-dir[data-dir="inbox"]');
+      return { expanded: row.querySelector('.caret')?.getAttribute('aria-expanded'), selected: row.getAttribute('aria-selected') };
+    });
+    check('真实鼠标 1px 微动点击目录行：只选中、不折叠', micro.expanded === 'true' && micro.selected === 'true', micro);
+
+    // 位移阈值：mousedown 后位移不足 2px 的程序化 dragstart 被取消（真正防误触靠 300ms 抑制）
+    const thresh = await page.evaluate(() => {
+      const row = document.querySelector('.tree-dir[data-dir="inbox/测试目录"]');
+      const r = row.getBoundingClientRect();
+      const x = r.left + 24;
+      const y = r.top + r.height / 2;
+      row.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0, clientX: x, clientY: y }));
+      const dt = new DataTransfer();
+      const ev = new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt, clientX: x + 1, clientY: y });
+      row.dispatchEvent(ev);
+      window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+      return { prevented: ev.defaultPrevented, dragging: row.classList.contains('is-dragging') };
+    });
+    check('拖动阈值：位移不足 2px 的程序化 dragstart 被取消（不进入拖动）', thresh.prevented === true && thresh.dragging === false, thresh);
+
+    // dragstart → dragend 后 300ms 内的行 click / caret click 被抑制
+    const suppress = await page.evaluate(() => {
+      const row = document.querySelector('.tree-dir[data-dir="inbox/测试目录"]');
+      const caret = row.querySelector('.caret');
+      const beforeExpanded = caret.getAttribute('aria-expanded');
+      const dt = new DataTransfer();
+      row.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      row.dispatchEvent(new DragEvent('dragend', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      row.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      caret.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      return { beforeExpanded, afterExpanded: caret.getAttribute('aria-expanded') };
+    });
+    check('拖拽结束后 300ms 内的行 click / caret click 被抑制（展开状态不变）', suppress.beforeExpanded === suppress.afterExpanded, suppress);
+
+    // drop 进折叠目录后自动展开，内容立即可见
+    const dropDir = 'inbox/折叠目标';
+    const dropNote = await page.evaluate(async (d) => {
+      await fetch('/api/dirs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: d }) });
+      const r = await fetch('/api/notes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dir: 'inbox', content: '折叠目标笔记\n', tags: [] }) });
+      return (await r.json()).id;
+    }, dropDir);
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.waitForTimeout(600);
+    await page.click(`.tree-dir[data-dir="${dropDir}"] .caret`);
+    await page.waitForTimeout(250);
+    const collapsed0 = await page.evaluate((d) => document.querySelector(`.tree-dir[data-dir="${d}"] .caret`)?.getAttribute('aria-expanded'), dropDir);
+    await synthDrag(page, `.tree-note[data-id="${dropNote}"]`, `.tree-dir[data-dir="${dropDir}"]`, 'into');
+    await page.waitForTimeout(600);
+    const dropState = await page.evaluate(({ d, id }) => ({
+      expanded: document.querySelector(`.tree-dir[data-dir="${d}"] .caret`)?.getAttribute('aria-expanded'),
+      openClass: document.querySelector(`.tree-dir[data-dir="${d}"]`)?.classList.contains('is-open'),
+      inTree: !!document.querySelector(`.tree-note[data-id="${id}"]`),
+    }), { d: dropDir, id: dropNote });
+    check('drop 进折叠目录后自动展开，刚移入的笔记可见', collapsed0 === 'false' && dropState.expanded === 'true' && dropState.openClass && dropState.inTree, { collapsed0, dropState });
+
+    // 真实鼠标拖拽（位移 > 阈值）：仍可同目录重排
+    const realIds = await page.evaluate(async () => {
+      const mk = async (c) =>
+        (
+          await (
+            await fetch('/api/notes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dir: 'inbox', content: c, tags: [] }) })
+          ).json()
+        ).id;
+      return { a: await mk('真实拖甲\n'), b: await mk('真实拖乙\n') };
+    });
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.waitForTimeout(600);
+    await page.click('#unfoldAllBtn');
+    await page.waitForTimeout(250);
+    const pa = await page.locator(`.tree-note[data-id="${realIds.a}"]`).boundingBox();
+    const pb = await page.locator(`.tree-note[data-id="${realIds.b}"]`).boundingBox();
+    await page.mouse.move(pa.x + pa.width / 2, pa.y + pa.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(pa.x + pa.width / 2, pa.y + 4, { steps: 4 });
+    await page.mouse.move(pb.x + pb.width / 2, pb.y + 3, { steps: 12 });
+    await page.mouse.up();
+    await page.waitForTimeout(800);
+    const realOrder = await page.evaluate(async () => {
+      const roots = (await (await fetch('/api/tree')).json()).roots;
+      return roots.find((r) => r.path === 'inbox').notes.map((n) => n.id);
+    });
+    check(
+      '真实鼠标拖拽（位移超过阈值）仍可同目录重排',
+      realOrder.indexOf(realIds.a) >= 0 && realOrder.indexOf(realIds.a) < realOrder.indexOf(realIds.b),
+      { realOrder: realOrder.slice(0, 4), realIds }
+    );
+    // 清理本段数据
+    await page.evaluate(async ({ realIds, dropDir, dropNote }) => {
+      for (const id of [realIds.a, realIds.b, dropNote]) await fetch('/api/notes/' + id, { method: 'DELETE' });
+      const enc = (p) => p.split('/').map(encodeURIComponent).join('/');
+      await fetch('/api/dirs/' + enc(dropDir), { method: 'DELETE' });
+    }, { realIds, dropDir, dropNote });
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.waitForTimeout(500);
+  }
+
   console.log('\n[11] 命令面板');
   await resetAndOpen(page, noteId, '# 搜索关键词ZZ\n\n正文\n');
   await page.keyboard.press('Escape');
@@ -1527,6 +1944,247 @@ async function main() {
   await page.evaluate(async (id) => fetch('/api/notes/' + id, { method: 'DELETE' }), ctxNote.id);
   await page.reload({ waitUntil: 'networkidle' });
   await page.waitForTimeout(400);
+
+  console.log('\n[11c] 搜索面板：分栏预览 + 关键词高亮 + 短查询片段 + XSS 安全');
+  {
+    const seed = await page.evaluate(async () => {
+      const mk = async (content, title) =>
+        (
+          await (
+            await fetch('/api/notes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dir: 'notes', content, tags: [], title }) })
+          ).json()
+        ).id;
+      const a = await mk('部署流程梳理\n\n上线前确认部署清单，部署完成后观察日志。\n', '部署流程梳理');
+      const b = await mk('会议纪要\n\n这次会议决定：部署窗口改到周三，部署负责人轮值。\n', '会议纪要');
+      const x = await mk('部署XSS测试 <img src=x onerror="window.__xss=1"> 以及 <b>粗体</b>\n', '部署XSS测试');
+      const d = await mk('含 amp 字样 alpha\n', 'A & B <tag> 对比');
+      return { a, b, x, d };
+    });
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.waitForTimeout(500);
+    await page.keyboard.press('Control+k');
+    await page.waitForTimeout(350);
+    const split0 = await page.evaluate(() => {
+      const pal = document.querySelector('#palette.open .palette');
+      const left = document.querySelector('.palette-left');
+      const prev = document.querySelector('.palette-preview');
+      const rect = pal?.getBoundingClientRect();
+      return {
+        open: !!document.querySelector('#palette.open'),
+        previewVisible: !!prev && prev.getBoundingClientRect().width > 50 && getComputedStyle(prev).display !== 'none',
+        leftW: left ? Math.round(left.getBoundingClientRect().width) : 0,
+        palW: rect ? Math.round(rect.width) : 0,
+      };
+    });
+    check('搜索面板为分栏（左列表 + 右预览）', split0.open && split0.previewVisible && split0.leftW >= 280 && split0.palW >= 600, split0);
+    await waitUntil(
+      async () =>
+        await page.evaluate(() => {
+          const t = document.querySelector('#previewTitle')?.innerText || '';
+          const b = document.querySelector('#previewBody')?.innerText || '';
+          return t.length > 0 && b.length > 0;
+        }),
+      4000
+    );
+    const rec0 = await page.evaluate(() => ({
+      title: document.querySelector('#previewTitle')?.innerText || '',
+      counts: document.querySelectorAll('.palette-item[data-type="note"]').length,
+      hasNewDir: [...document.querySelectorAll('.palette-item')].some((e) => e.innerText.includes('新建目录')),
+      hasNewNote: [...document.querySelectorAll('.palette-item')].some((e) => e.innerText.includes('新建笔记')),
+    }));
+    check('空查询：最近 6 篇 + 原有命令，并默认预览第一篇', rec0.counts > 0 && rec0.counts <= 6 && rec0.hasNewDir && rec0.hasNewNote && rec0.title.length > 0, rec0);
+
+    await page.locator('#paletteInput').click();
+    await page.keyboard.type('部署');
+    await page.waitForTimeout(750);
+    const shortRes = await page.evaluate(() => {
+      const items = [...document.querySelectorAll('.palette-item[data-type="note"]')];
+      const snips = items.map((e) => e.querySelector('.palette-item__snip')?.innerHTML || '');
+      return {
+        count: items.length,
+        meta: document.querySelector('#paletteMeta')?.innerText.replace(/\s+/g, ' ') || '',
+        marks: [...document.querySelectorAll('.palette-item mark')].map((m) => m.textContent),
+        snipHasMark: snips.some((h) => h.includes('<mark>部署</mark>')),
+        snipText: items.map((e) => e.querySelector('.palette-item__snip')?.innerText || '').join(' | ').slice(0, 160),
+      };
+    });
+    check(
+      '2 字短查询有结果，列表片段出现 <mark> 高亮与计数',
+      shortRes.count >= 3 && shortRes.marks.includes('部署') && shortRes.snipHasMark && shortRes.meta.includes('找到') && shortRes.meta.includes('显示前'),
+      shortRes
+    );
+    await waitUntil(async () => await page.evaluate(() => document.querySelectorAll('#previewBody mark.search-hl').length > 0), 4000);
+    const prevShort = await page.evaluate(() => ({
+      title: document.querySelector('#previewTitle')?.innerText || '',
+      bodyMarks: document.querySelectorAll('#previewBody mark.search-hl').length,
+      hits: document.querySelector('#previewHits')?.innerText || '',
+    }));
+    check('预览加载正文并高亮关键词，显示正文命中次数', prevShort.title.length > 0 && prevShort.bodyMarks > 0 && /正文命中 [1-9]\d* 处/.test(prevShort.hits), prevShort);
+
+    const title0 = await page.evaluate(() => document.querySelector('#previewTitle')?.innerText || '');
+    await page.locator('#paletteInput').press('ArrowDown');
+    await page.waitForTimeout(600);
+    const afterDown = await page.evaluate(() => ({
+      title: document.querySelector('#previewTitle')?.innerText || '',
+      active: document.querySelector('.palette-item[data-active="true"]')?.getAttribute('data-note-id') || '',
+    }));
+    check('↑↓ 切换选中项时右侧预览标题随之变化', afterDown.title !== title0 && afterDown.active.length > 0, { title0, afterDown });
+
+    // 3 字以上长查询（FTS）
+    await page.locator('#paletteInput').press('Control+a');
+    await page.keyboard.type('部署流程梳理');
+    await page.waitForTimeout(750);
+    const longRes = await page.evaluate(() => ({
+      count: document.querySelectorAll('.palette-item[data-type="note"]').length,
+      marks: [...document.querySelectorAll('.palette-item mark')].map((m) => m.textContent),
+    }));
+    check('3 字以上长查询（FTS）同样返回结果并高亮', longRes.count >= 1 && longRes.marks.some((m) => m.includes('部署流程梳理')), longRes);
+
+    // 标题含 HTML 特殊字符：高亮按原文计算，不拆 HTML 实体
+    await page.locator('#paletteInput').press('Control+a');
+    await page.keyboard.type('amp');
+    await page.waitForTimeout(750);
+    const entityAmp = await page.evaluate(() => {
+      const items = [...document.querySelectorAll('.palette-item[data-type="note"]')];
+      const hit = items.find((e) => (e.querySelector('.palette-item__t')?.innerText || '').includes('对比'));
+      const t = hit ? hit.querySelector('.palette-item__t') : null;
+      return { found: !!hit, html: t ? t.innerHTML : '', text: t ? t.innerText : '' };
+    });
+    check(
+      '标题含 &/< 时按 amp 搜索不拆 HTML 实体（不把 &amp; 里的 amp 当命中）',
+      entityAmp.found && entityAmp.html.includes('&amp;') && entityAmp.html.includes('&lt;tag&gt;') && !entityAmp.html.includes('<mark>'),
+      entityAmp
+    );
+    await page.locator('#paletteInput').press('Control+a');
+    await page.keyboard.type('a');
+    await page.waitForTimeout(750);
+    const entityA = await page.evaluate(() => {
+      const items = [...document.querySelectorAll('.palette-item[data-type="note"]')];
+      const hit = items.find((e) => (e.querySelector('.palette-item__t')?.innerText || '').includes('对比'));
+      const t = hit ? hit.querySelector('.palette-item__t') : null;
+      return {
+        found: !!hit,
+        html: t ? t.innerHTML : '',
+        marks: t ? [...t.querySelectorAll('mark')].map((m) => m.textContent) : [],
+      };
+    });
+    check(
+      '标题含 & 搜索 a：只高亮原文命中，不把 &amp; 拆成 &<mark>a</mark>mp;',
+      entityA.found &&
+        entityA.html.includes('&amp;') &&
+        entityA.html.includes('&lt;t') &&
+        entityA.html.includes('g&gt;') &&
+        !entityA.html.includes('&<mark>') &&
+        entityA.marks.some((m) => m.toLowerCase() === 'a'),
+      entityA
+    );
+
+    // XSS 安全：正文含 <img onerror> 不执行、不产生 img 标签，且仍安全高亮
+    await page.locator('#paletteInput').press('Control+a');
+    await page.keyboard.type('部署XSS测试');
+    await page.waitForTimeout(750);
+    await waitUntil(
+      async () =>
+        await page.evaluate(() => (document.querySelector('#previewBody')?.innerText || '').includes('XSS')),
+      4000
+    );
+    const xssRes = await page.evaluate(() => {
+      const body = document.querySelector('#previewBody');
+      return {
+        count: document.querySelectorAll('.palette-item[data-type="note"]').length,
+        imgs: document.querySelectorAll('#previewBody img').length,
+        xss: window.__xss || 0,
+        html: body ? body.innerHTML : '',
+        bodyMarks: document.querySelectorAll('#previewBody mark.search-hl').length,
+        text: body ? body.innerText.slice(0, 120) : '',
+      };
+    });
+    check(
+      'XSS 安全：正文 <img onerror> 被转义为文本、不执行、不产生 img 标签',
+      xssRes.count >= 1 && xssRes.imgs === 0 && xssRes.xss === 0 && !xssRes.html.includes('<img') && xssRes.html.includes('&lt;img') && xssRes.bodyMarks > 0,
+      { ...xssRes, html: xssRes.html.slice(0, 160) }
+    );
+
+    // Enter 打开当前选中笔记
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(700);
+    const opened = await page.evaluate(() => ({
+      title: document.querySelector('#noteTitle')?.value || '',
+      text: document.querySelector('#edVditor .vditor-ir pre.vditor-reset')?.innerText || '',
+      hidden: document.querySelector('#editorWrap')?.hidden,
+    }));
+    check('回车打开当前选中的命中笔记', !opened.hidden && (opened.title.includes('部署XSS测试') || opened.text.includes('部署XSS测试')), opened);
+
+    // 重新打开：查询清空、回到空态
+    await page.keyboard.press('Control+k');
+    await page.waitForTimeout(350);
+    const reopen = await page.evaluate(() => ({
+      q: document.querySelector('#paletteInput')?.value,
+      open: !!document.querySelector('#palette.open'),
+      cmds: [...document.querySelectorAll('.palette-item')].some((e) => e.innerText.includes('新建笔记')),
+    }));
+    check('重新打开搜索面板：查询清空、回到空态最近笔记与命令', reopen.open && reopen.q === '' && reopen.cmds, reopen);
+
+    // 无命中：清空预览并显示空态占位（不残留上一篇正文）
+    await page.locator('#paletteInput').click();
+    await page.keyboard.type('完全不存在zzz');
+    await page.waitForTimeout(700);
+    const noHit = await page.evaluate(() => ({
+      notes: document.querySelectorAll('.palette-item[data-type="note"]').length,
+      hasTitle: !!document.querySelector('#previewTitle'),
+      hasBody: !!document.querySelector('#previewBody'),
+      emptyText: document.querySelector('.palette-preview .pv-empty')?.textContent || '',
+    }));
+    check(
+      '查询无命中时清空预览并显示空态占位（不残留上一篇正文）',
+      noHit.notes === 0 && !noHit.hasTitle && !noHit.hasBody && noHit.emptyText.length > 0,
+      noHit
+    );
+
+    // 防抖窗口内立即回车：打开新查询命中首项，而不是旧列表 / 空态首项
+    await page.locator('#paletteInput').press('Control+a');
+    await page.keyboard.type('会议纪要');
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(700);
+    const quickEnter = await page.evaluate(() => ({
+      paletteOpen: !!document.querySelector('#palette.open'),
+      title: document.querySelector('#noteTitle')?.value || '',
+      text: document.querySelector('#edVditor .vditor-ir pre.vditor-reset')?.innerText || '',
+    }));
+    check(
+      '防抖窗口内按 Enter 打开的是新查询命中首项（非旧列表首项）',
+      !quickEnter.paletteOpen && (quickEnter.title.includes('会议纪要') || quickEnter.text.includes('会议纪要')),
+      quickEnter
+    );
+
+    // 重新打开面板供窄屏检查
+    await page.keyboard.press('Control+k');
+    await page.waitForTimeout(350);
+
+    // 窄屏退化单栏、隐藏预览、无横向溢出
+    await page.setViewportSize({ width: 390, height: 780 });
+    await page.waitForTimeout(350);
+    const mobPal = await page.evaluate(() => {
+      const prev = document.querySelector('.palette-preview');
+      const pal = document.querySelector('#palette .palette');
+      return {
+        open: !!document.querySelector('#palette.open'),
+        prevHidden: !prev || getComputedStyle(prev).display === 'none' || prev.getBoundingClientRect().width === 0,
+        overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+        palW: Math.round(pal?.getBoundingClientRect().width || 0),
+      };
+    });
+    check('窄屏（≤880px）搜索面板退化单栏：隐藏右侧预览、无横向溢出', mobPal.open && mobPal.prevHidden && !mobPal.overflow && mobPal.palW <= 390, mobPal);
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(150);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.waitForTimeout(300);
+
+    await page.evaluate(async (seed) => {
+      for (const id of Object.values(seed)) await fetch('/api/notes/' + id, { method: 'DELETE' });
+    }, seed);
+    // 下一段 [12] 开头会 resetAndOpen 换回主测试笔记，这里不必先 reload（当前打开的种子笔记刚被删，直接刷会 404）
+  }
 
   console.log('\n[12] 离开页面时落盘');
   await resetAndOpen(page, noteId, '离开前\n');
@@ -2163,26 +2821,37 @@ async function main() {
     { m4, m5 }
   );
 
-  // 新建草稿也默认锁定
+  // 新建草稿不锁：直接可写并聚焦（保持速记体验）
   await page.click('#newBtnTop');
   await page.waitForTimeout(700);
   const m6 = await mob();
-  check('手机端新建草稿同样默认锁定（不可输入、无「完成」按钮）', m6.ce === 'false' && m6.locked && !m6.doneBtn && !m6.activeInEditor, m6);
+  check(
+    '手机端新建草稿不锁：直接可写、自动聚焦、无「完成」按钮',
+    m6.ce === 'true' && !m6.locked && !m6.doneBtn && m6.activeInEditor,
+    m6
+  );
+  await page.keyboard.type('MOBDRAFT');
+  await page.waitForTimeout(200);
+  check('手机端新建草稿可直接输入', (await mob()).text.includes('MOBDRAFT'));
 
   // 放大回桌面宽度：行为恢复原样（可直接编辑、工具栏与源码按钮都在）
   await page.setViewportSize({ width: 1440, height: 900 });
   await resetAndOpen(page, noteId, BASE_MD);
   const d0 = await mob();
   check(
-    '回到桌面宽度：工具栏 / 源码按钮恢复，编辑区可直接编辑（不再锁定）',
-    d0.tools && d0.sourceBtn && d0.ce === 'true' && !d0.locked && !d0.doneBtn,
+    '回到桌面宽度：工具栏 / 源码按钮恢复，编辑区默认静默锁定（桌面与移动统一）',
+    d0.tools && d0.sourceBtn && d0.ce === 'false' && d0.locked && !d0.doneBtn && !d0.activeInEditor,
     d0
   );
   await page.locator('#edVditor .vditor-ir pre.vditor-reset').click();
-  await page.keyboard.press('Control+End');
-  await page.keyboard.type('Z');
-  await page.waitForTimeout(300);
-  check('桌面端仍可直接输入（B 方案不影响桌面）', (await mob()).text.includes('Z'));
+  await page.waitForTimeout(250);
+  check('桌面端点击正文后解锁并可输入', await (async () => {
+    const d1 = await mob();
+    await page.keyboard.press('Control+End');
+    await page.keyboard.type('Z');
+    await page.waitForTimeout(300);
+    return d1.ce === 'true' && !d1.locked && (await mob()).text.includes('Z');
+  })());
 
   // 桌面端处于源码态时缩到手机宽度：自动退回 IR，不会把用户困在没有出口的源码界面
   await page.click('#sourceBtn');
@@ -2202,9 +2871,170 @@ async function main() {
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.waitForTimeout(600);
 
+  console.log('\n[15b] 静默锁定 A 方案（桌面与移动统一）');
+  {
+    await resetAndOpen(page, noteId, '第一段文字\n\n第二段文字\n');
+    const lockState = await page.evaluate(() => {
+      const pre = document.querySelector('#edVditor .vditor-ir pre.vditor-reset');
+      const active = document.activeElement;
+      const sel = getSelection();
+      return {
+        ce: pre?.getAttribute('contenteditable'),
+        lockedClass: pre?.classList.contains('is-locked'),
+        activeInEditor: !!active && !!active.closest && !!active.closest('#edVditor'),
+        selText: sel ? sel.toString() : '',
+      };
+    });
+    check('打开已有笔记：默认静默锁定（contenteditable=false、无焦点、无选区）', lockState.ce === 'false' && lockState.lockedClass && !lockState.activeInEditor && lockState.selText === '', lockState);
+    await page.keyboard.type('LOCKX');
+    await page.waitForTimeout(250);
+    check('锁定时直接按键不改内容', !(await page.evaluate(() => document.querySelector('#edVditor .vditor-ir pre.vditor-reset').innerText.includes('LOCKX'))));
+
+    const preBox = await page.locator('#edVditor .vditor-ir pre.vditor-reset').boundingBox();
+    await page.mouse.move(preBox.x + preBox.width / 2, preBox.y + 40);
+    await page.waitForTimeout(300);
+    const hint = await page.evaluate(() => {
+      const h = document.querySelector('.ed-lock-hint');
+      return { show: !!h, text: h?.textContent || '', opacity: h ? getComputedStyle(h).opacity : '0', extraBtn: !!document.querySelector('#lockEditBtn') };
+    });
+    check('锁定态 hover 正文出现极淡「点击编辑」提示，无其他常驻 UI', hint.show && hint.text.trim() === '点击编辑' && Number(hint.opacity) > 0 && !hint.extraBtn, hint);
+    await page.mouse.move(8, 8);
+    await page.waitForTimeout(250);
+    check('鼠标移出正文后提示消失（零常驻 UI）', await page.evaluate(() => !document.querySelector('.ed-lock-hint')));
+
+    const tapPos = await page.evaluate(() => {
+      const pre = document.querySelector('#edVditor .vditor-ir pre.vditor-reset');
+      const block = [...pre.children].find((c) => (c.textContent || '').includes('第二段文字'));
+      const r = block.getBoundingClientRect();
+      return { x: Math.round(r.left + 24), y: Math.round(r.top + r.height / 2) };
+    });
+    await page.mouse.click(tapPos.x, tapPos.y);
+    await page.waitForTimeout(300);
+    const unlocked = await page.evaluate(() => {
+      const pre = document.querySelector('#edVditor .vditor-ir pre.vditor-reset');
+      return {
+        ce: pre.getAttribute('contenteditable'),
+        locked: pre.classList.contains('is-locked'),
+        active: !!document.activeElement.closest('#edVditor'),
+        selText: getSelection().toString(),
+        ranges: getSelection().rangeCount,
+      };
+    });
+    check('点正文解锁：contenteditable=true、聚焦编辑区、折叠光标无选区', unlocked.ce === 'true' && !unlocked.locked && unlocked.active && unlocked.selText === '' && unlocked.ranges <= 1, unlocked);
+    await page.keyboard.type('ED');
+    await page.waitForTimeout(300);
+    const typedText = await page.evaluate(() => document.querySelector('#edVditor .vditor-ir pre.vditor-reset').innerText);
+    check('解锁后输入落在点击的段落里', typedText.split('\n').map((t) => t.trim()).filter(Boolean)[1]?.includes('ED'), typedText);
+
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(300);
+    const escState = await page.evaluate(() => {
+      const pre = document.querySelector('#edVditor .vditor-ir pre.vditor-reset');
+      return { ce: pre.getAttribute('contenteditable'), locked: pre.classList.contains('is-locked'), active: !!document.activeElement.closest('#edVditor'), sel: getSelection().toString() };
+    });
+    check('编辑态按 Esc 重新锁定并清掉选区/焦点', escState.ce === 'false' && escState.locked && !escState.active && escState.sel === '', escState);
+    await page.keyboard.type('AFTERESC');
+    await page.waitForTimeout(200);
+    check('Esc 重锁后键盘输入不落进正文', !(await page.evaluate(() => document.querySelector('#edVditor .vditor-ir pre.vditor-reset').innerText.includes('AFTERESC'))));
+
+    await page.mouse.click(tapPos.x, tapPos.y);
+    await page.waitForTimeout(250);
+    await page.click('#metaWords');
+    await page.waitForTimeout(300);
+    const blurLock = await page.evaluate(() => {
+      const pre = document.querySelector('#edVditor .vditor-ir pre.vditor-reset');
+      return { ce: pre.getAttribute('contenteditable'), locked: pre.classList.contains('is-locked') };
+    });
+    check('焦点离开编辑器（点元信息行）后重新锁定', blurLock.ce === 'false' && blurLock.locked, blurLock);
+
+    // 锁定态点工具条：先解锁并恢复上次编辑光标，再执行格式命令
+    await page.mouse.click(tapPos.x, tapPos.y);
+    await page.waitForTimeout(250);
+    await selectOffsets(page, 0, 5);
+    await page.click('#metaWords');
+    await page.waitForTimeout(250);
+    const lockedBeforeBold = await page.evaluate(() => document.querySelector('#edVditor .vditor-ir pre.vditor-reset').getAttribute('contenteditable'));
+    await page.click('.tb[data-md="bold"]');
+    await page.waitForTimeout(400);
+    const afterTool = await page.evaluate(() => {
+      const pre = document.querySelector('#edVditor .vditor-ir pre.vditor-reset');
+      return { ce: pre.getAttribute('contenteditable'), text: pre.innerText };
+    });
+    await page.keyboard.press('Control+s');
+    await page.waitForTimeout(1200);
+    const savedBold = await page.evaluate(async (id) => (await (await fetch('/api/notes/' + id)).json()).content, noteId);
+    check(
+      '锁定态点工具条：先解锁并恢复上次光标，加粗生效',
+      lockedBeforeBold === 'false' && afterTool.ce === 'true' && savedBold.startsWith('**第一段文字**'),
+      { lockedBeforeBold, text: afterTool.text.slice(0, 50), savedBold: savedBold.slice(0, 50) }
+    );
+
+    // 新建笔记（草稿）不锁，直接聚焦可写
+    await page.click('#newBtn');
+    await page.waitForTimeout(700);
+    const draftState = await page.evaluate(() => {
+      const pre = document.querySelector('#edVditor .vditor-ir pre.vditor-reset');
+      return { ce: pre.getAttribute('contenteditable'), locked: pre.classList.contains('is-locked'), active: document.activeElement === pre };
+    });
+    check('新建笔记（草稿）不锁：直接聚焦可写', draftState.ce === 'true' && !draftState.locked && draftState.active, draftState);
+    await page.keyboard.type('速记草稿');
+    await page.waitForTimeout(250);
+    check('草稿可直接输入', (await page.evaluate(() => document.querySelector('#edVditor .vditor-ir pre.vditor-reset').innerText)).includes('速记草稿'));
+
+    // 锁定态 Ctrl+E 直接进源码模式；返回 IR 重新锁定
+    await resetAndOpen(page, noteId, '第一段文字\n\n第二段文字\n');
+    await page.keyboard.press('Control+e');
+    await waitSource(page, true);
+    const srcLocked = await page.evaluate(() => ({
+      paneVisible: !document.querySelector('#srcPane').hidden,
+      focused: document.activeElement === document.querySelector('#srcInput'),
+    }));
+    check('锁定态 Ctrl+E 可直接进入源码模式（textarea 可编辑）', srcLocked.paneVisible && srcLocked.focused, srcLocked);
+    await page.keyboard.press('Control+e');
+    await waitSource(page, false);
+    await page.waitForTimeout(250);
+    const backLocked = await page.evaluate(() => {
+      const pre = document.querySelector('#edVditor .vditor-ir pre.vditor-reset');
+      return { ce: pre.getAttribute('contenteditable'), locked: pre.classList.contains('is-locked') };
+    });
+    check('从源码模式返回 IR 后重新锁定', backLocked.ce === 'false' && backLocked.locked, backLocked);
+
+    // 单键 N：打开锁定笔记（焦点在 body）时按 n 不误建草稿
+    await resetAndOpen(page, noteId, '第一段文字\n\n第二段文字\n');
+    const titleBeforeN = await page.evaluate(() => document.querySelector('#noteTitle')?.value || '');
+    await page.keyboard.press('n');
+    await page.waitForTimeout(500);
+    const afterN = await page.evaluate(() => ({
+      title: document.querySelector('#noteTitle')?.value || '',
+      text: document.querySelector('#edVditor .vditor-ir pre.vditor-reset')?.innerText || '',
+      hidden: document.querySelector('#editorWrap')?.hidden,
+    }));
+    check(
+      '打开锁定笔记时按单键 n 不会误新建草稿（仍停留在当前笔记）',
+      titleBeforeN.length > 0 && afterN.title === titleBeforeN && !afterN.hidden && afterN.text.includes('第一段文字'),
+      { titleBeforeN, afterN }
+    );
+
+    // 空视图（无打开笔记）按 n 仍可新建草稿
+    await uiPut(page, { theme: 'dark', autosaveMin: 5, collapsed: {}, selected: null, dir: 'inbox', tag: null });
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.waitForTimeout(500);
+    const emptyBefore = await page.evaluate(
+      () => !document.querySelector('#editorWrap:not([hidden])') && !!document.querySelector('.empty-view:not([hidden])')
+    );
+    await page.keyboard.press('n');
+    await page.waitForTimeout(700);
+    const afterNEmpty = await page.evaluate(() => ({
+      editorVisible: !!document.querySelector('#editorWrap:not([hidden])'),
+      ce: document.querySelector('#edVditor .vditor-ir pre.vditor-reset')?.getAttribute('contenteditable'),
+    }));
+    check('空视图（无打开笔记）按 n 仍可新建草稿', emptyBefore && afterNEmpty.editorVisible && afterNEmpty.ce === 'true', { emptyBefore, afterNEmpty });
+  }
+
   console.log('\n[16] 编辑器交互对齐主流：空行 / 空文档 / 失焦工具条 / 光标 / 表格 / 列表键盘');
-  const putCaretInText = (text, offset) =>
-    page.evaluate(
+  const putCaretInText = async (text, offset) => {
+    await unlockEditor(page);
+    return page.evaluate(
       ({ text, offset }) => {
         const el = document.querySelector('#edVditor .vditor-ir pre.vditor-reset');
         el.focus();
@@ -2226,6 +3056,7 @@ async function main() {
       },
       { text, offset }
     );
+  };
   const pickList = async (kind) => {
     await page.click('.tb[data-md="list"]');
     await page.waitForTimeout(150);
@@ -2482,7 +3313,11 @@ async function main() {
     await page.click('#impDone');
     await page.waitForTimeout(150);
 
-    // 断线恢复：上传后立刻关掉弹窗（任务在后台继续），再次打开不选文件也能看到任务与结果
+    // 断线恢复 + 需求 6：先把目录全部折叠，后台任务完成后目标目录应自动展开让新笔记可见
+    await page.click('#foldAllBtn');
+    await page.waitForTimeout(250);
+    const foldedBeforeImport = await page.evaluate(() => document.querySelector('.tree-dir[data-dir="inbox"] .caret')?.getAttribute('aria-expanded'));
+    check('导入前目录处于折叠态', foldedBeforeImport === 'false', foldedBeforeImport);
     await page.click('#importBtn');
     await page.waitForTimeout(180);
     await page.setInputFiles('#importDlg input[data-imp-file]', path.join(impDir, 'a.md'));
@@ -2500,7 +3335,12 @@ async function main() {
     const resumeText = (await page.locator('#impDoneSummary').innerText()).replace(/\s+/g, ' ');
     check('重新打开弹窗恢复显示任务结果（无需重新选文件）', resumed && resumeText.includes('已导入 1 篇'), resumeText);
     await page.waitForFunction(() => document.querySelector('#tree').innerText.includes('导入测试A (2)'), null, { timeout: 10000 }).catch(() => {});
-    check('后台任务结束后新笔记进目录树', (await page.locator('#tree').innerText()).includes('导入测试A (2)'));
+    const importTree = await page.evaluate(() => ({
+      text: document.querySelector('#tree').innerText,
+      inboxExpanded: document.querySelector('.tree-dir[data-dir="inbox"] .caret')?.getAttribute('aria-expanded'),
+    }));
+    check('后台任务结束后新笔记进目录树', importTree.text.includes('导入测试A (2)'));
+    check('导入完成后目标目录折叠态被自动展开（新笔记可见）', importTree.inboxExpanded === 'true', importTree);
     await page.click('#impDone');
     await page.waitForTimeout(150);
 

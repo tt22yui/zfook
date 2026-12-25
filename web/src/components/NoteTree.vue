@@ -5,11 +5,13 @@ import {
   cancelNewDir,
   cancelRenameDir,
   createDir,
+  expandPath,
   moveDirTo,
   moveNoteTo,
   openDirCtx,
   openNote,
   openNoteCtx,
+  persistPrefs,
   renameDir,
   selectDir,
   startNewDir,
@@ -19,7 +21,15 @@ import {
 } from '../state'
 import type { NoteMeta, TreeNode } from '../types'
 import { when } from '../lib/utils'
-import { drag, resetDrag } from '../lib/drag'
+import {
+  clearPointerDown,
+  drag,
+  isRowClickSuppressed,
+  notePointerDown,
+  pointerMovedBeyondThreshold,
+  resetDrag,
+  suppressRowClick,
+} from '../lib/drag'
 
 const props = withDefaults(defineProps<{ nodes: TreeNode[]; depth?: number }>(), { depth: 0 })
 
@@ -34,8 +44,35 @@ function dirSelected(path: string): boolean {
 }
 
 function openRow(id: string) {
+  // 拖拽刚结束（dragend 后 300ms 内）忽略行 click，避免拖完笔记被打开
+  if (isRowClickSuppressed()) return
   state.railOpen = false
   openNote(id).catch((e: any) => toast('打开失败：' + (e?.message || e)))
+}
+
+/** 目录行 click：只选中（展开/折叠由 caret 单独负责）；拖拽后的补发 click 直接忽略 */
+function onDirClick(path: string) {
+  if (isRowClickSuppressed()) return
+  selectDir(path)
+}
+
+/** caret click：展开 / 折叠；拖拽后的补发 click 同样忽略 */
+function onCaretClick(path: string) {
+  if (isRowClickSuppressed()) return
+  toggleDir(path)
+}
+
+/** 记录行 mousedown 起点：dragstart 时用位移阈值区分「误触」与「真拖动」 */
+function onRowPointerDown(e: MouseEvent) {
+  if (e.button !== 0) return
+  notePointerDown(e.clientX, e.clientY)
+}
+
+/** 行内联样式：缩进层级 + 目录色（--dir-color） */
+function rowStyle(node: TreeNode): string {
+  const base = '--d:' + props.depth
+  if (!node.color) return base
+  return base + ';--dir-color:' + node.color
 }
 
 /* ---------------- 就地新建子目录 ---------------- */
@@ -175,16 +212,30 @@ function parentOf(p: string): string {
 
 /* ---------------- 拖拽源 ---------------- */
 
+/** dragstart 的统一阈值检查：位移不足阈值（mousedown 后手抖误触）时取消本次拖动 */
+function allowDragStart(e: DragEvent): boolean {
+  if (!pointerMovedBeyondThreshold(e)) {
+    e.preventDefault()
+    clearPointerDown()
+    resetDrag()
+    return false
+  }
+  clearPointerDown()
+  return true
+}
+
 function onNoteDragStart(e: DragEvent, n: NoteMeta, dir: string, i: number) {
   if (!reorderable.value) {
     e.preventDefault()
     return
   }
+  if (!allowDragStart(e)) return
   drag.kind = 'note'
   drag.id = n.id
   drag.from = dir
   drag.index = i
   drag.active = true
+  drag.moved = true
   if (e.dataTransfer) {
     e.dataTransfer.effectAllowed = 'move'
     e.dataTransfer.setData('text/plain', n.id)
@@ -196,11 +247,13 @@ function onDirDragStart(e: DragEvent, node: TreeNode, i: number) {
     e.preventDefault()
     return
   }
+  if (!allowDragStart(e)) return
   drag.kind = 'dir'
   drag.id = node.path
   drag.from = parentOf(node.path)
   drag.index = i
   drag.active = true
+  drag.moved = true
   if (e.dataTransfer) {
     e.dataTransfer.effectAllowed = 'move'
     e.dataTransfer.setData('text/plain', node.path)
@@ -208,6 +261,9 @@ function onDirDragStart(e: DragEvent, node: TreeNode, i: number) {
 }
 
 function onDragEnd() {
+  // 拖拽结束：300ms 内忽略行 click / caret click（浏览器可能补发 click 导致误展开 / 误选中）
+  suppressRowClick()
+  clearPointerDown()
   resetDrag()
 }
 
@@ -276,8 +332,16 @@ function onDrop(e: DragEvent) {
   // 同容器内插入：目标下标是「移除自身前」算的，需要按移除后调整
   let idx = t.index
   if (t.dir === from && orig >= 0 && orig < idx) idx--
+  suppressRowClick()
+  clearPointerDown()
   resetDrag()
   if (t.dir === from && idx === orig) return
+  // 放到目标目录（into）或笔记移入目标目录后，若目标目录折叠则展开，保证刚放入的内容立即可见；
+  // 展开状态持久化，刷新后不会又折回去
+  if (t.dir) {
+    expandPath(t.dir)
+    persistPrefs()
+  }
   if (kind === 'note') void moveNoteTo(id, t.dir, idx)
   else void moveDirTo(id, t.dir, idx)
 }
@@ -308,16 +372,20 @@ function onDrop(e: DragEvent) {
       class="tree-row tree-dir"
       :class="{
         'is-open': isOpen(node),
+        'is-root': isRootPath(node.path),
+        'has-color': !!node.color,
         'is-dragging': drag.active && drag.kind === 'dir' && drag.id === node.path,
         'drop-before': drag.overKey === 'd:' + node.path && drag.overPos === 'before',
         'drop-after': drag.overKey === 'd:' + node.path && drag.overPos === 'after',
         'drop-into': drag.overKey === 'd:' + node.path && drag.overPos === 'into',
       }"
       :data-dir="node.path"
+      :data-color="node.color || ''"
       :draggable="reorderable && !isRootPath(node.path) ? 'true' : undefined"
-      :style="'--d:' + props.depth"
+      :style="rowStyle(node)"
       :aria-selected="dirSelected(node.path) ? 'true' : 'false'"
-      @click="selectDir(node.path)"
+      @mousedown="onRowPointerDown"
+      @click="onDirClick(node.path)"
       @contextmenu.prevent.stop="openDirCtx($event, node, isRootPath(node.path))"
       @dragstart="onDirDragStart($event, node, di)"
       @dragover="onDirDragOver($event, node, di)"
@@ -328,7 +396,8 @@ function onDrop(e: DragEvent) {
         class="caret"
         :aria-expanded="isOpen(node) ? 'true' : 'false'"
         :aria-label="isOpen(node) ? '折叠' : '展开'"
-        @click.stop="toggleDir(node.path)"
+        @mousedown="onRowPointerDown"
+        @click.stop="onCaretClick(node.path)"
       >
         <svg><use href="#i-chev"></use></svg>
       </button>
@@ -377,6 +446,7 @@ function onDrop(e: DragEvent) {
         :draggable="reorderable ? 'true' : undefined"
         :style="'--d:' + (props.depth + 1)"
         :aria-current="state.selected === n.id ? 'true' : undefined"
+        @mousedown="onRowPointerDown"
         @click="openRow(n.id)"
         @contextmenu.prevent.stop="openNoteCtx($event, n, node.path)"
         @dragstart="onNoteDragStart($event, n, node.path, ni)"

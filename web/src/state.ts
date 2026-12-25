@@ -50,7 +50,21 @@ export const state = reactive({
   dirPopOpen: false,
   dirInputNonce: 0,
   printHTML: '',
-  ctxMenu: { show: false, x: 0, y: 0, kind: 'note' as 'note' | 'dir', id: '', dir: '', title: '', path: '', isRoot: false },
+  ctxMenu: {
+    show: false,
+    x: 0,
+    y: 0,
+    kind: 'note' as 'note' | 'dir',
+    id: '',
+    dir: '',
+    title: '',
+    path: '',
+    isRoot: false,
+    /** 目录右键菜单：当前目录颜色（空 = 默认色） */
+    color: '',
+    /** 目录右键菜单：「应用到子目录」复选框状态 */
+    dirRecursive: false,
+  },
   version: '0.2.2',
 })
 
@@ -472,12 +486,16 @@ export function toggleDir(path: string) {
   persistPrefs()
 }
 
+/**
+ * 选中目录：只设置选中目录并把视图切回编辑区（展开/折叠由 caret 单独负责）。
+ * 目录行点击不再 toggle collapsed —— 避免「点一下想选中却把目录折起来」。
+ */
 export function selectDir(path: string) {
   state.prefs.dir = path
-  state.prefs.collapsed[path] = !state.prefs.collapsed[path]
+  // 只选中目录：清掉笔记行的高亮（编辑区仍保留当前打开的笔记）
+  state.selected = null
   if (state.view === 'trash') {
     state.view = 'editor'
-    state.selected = null
   }
   persistPrefs()
 }
@@ -581,7 +599,7 @@ export async function openNote(id: string, initial = false) {
   setSaved(n.updated)
   state.docVersion++
   persistPrefs()
-  if (!initial) void nextTickFocus()
+  // 打开已有笔记默认静默锁定（不自动聚焦）：点正文才进入编辑态
 }
 
 function nextTickFocus() {
@@ -1039,6 +1057,8 @@ export function openNoteCtx(e: MouseEvent, n: NoteMeta, dir: string) {
     title: n.title || '无标题',
     path: '',
     isRoot: false,
+    color: '',
+    dirRecursive: false,
   }
 }
 
@@ -1056,11 +1076,50 @@ export function openDirCtx(e: MouseEvent, node: TreeNode, root: boolean) {
     title: node.name,
     path: node.path,
     isRoot: root,
+    color: node.color || '',
+    dirRecursive: false,
   }
 }
 
 export function closeNoteCtx() {
   state.ctxMenu.show = false
+}
+
+/* ---------------- 目录颜色 ---------------- */
+
+/** 本地先更新树里的目录颜色（失败时 refreshTree 会拿服务端状态覆盖回来） */
+function applyDirColorLocal(path: string, color: string, recursive: boolean) {
+  const next = color || undefined
+  const walk = (list: TreeNode[]) => {
+    list.forEach((n) => {
+      if (n.path === path || (recursive && n.path.startsWith(path + '/'))) {
+        if (next) n.color = next
+        else delete n.color
+      }
+      walk(n.dirs)
+    })
+  }
+  walk(state.roots)
+}
+
+/**
+ * 设置目录颜色（空字符串=清除；recursive=应用到整棵子树）。
+ * 成功后同步更新树与右键菜单里的当前色，并刷新树（保留 railSearch 过滤结果）。
+ * @returns 归一化后的颜色（清除为空字符串）；失败返回 null
+ */
+export async function setDirColor(path: string, color: string, recursive = false): Promise<string | null> {
+  if (!path) return null
+  try {
+    const res = await api.setDirColor(path, color, recursive)
+    const norm = res?.color || ''
+    applyDirColorLocal(path, norm, recursive)
+    if (state.ctxMenu.kind === 'dir' && state.ctxMenu.path === path) state.ctxMenu.color = norm
+    await refreshTree().catch(() => {})
+    return norm
+  } catch (e: any) {
+    toast('设置颜色失败：' + (e?.message || e))
+    return null
+  }
 }
 
 /* ---------------- 导入笔记弹窗 ---------------- */

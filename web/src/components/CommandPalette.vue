@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { api } from '../api'
 import {
   newDraft,
@@ -13,39 +13,119 @@ import {
 } from '../state'
 import type { NoteMeta, SearchHit } from '../types'
 import { escHTML, when } from '../lib/utils'
+import { renderDoc } from '../lib/markdown'
 
 interface PItem {
   type: 'note' | 'cmd'
   icon: string
+  /** 纯文本标题（用于 aria / 调试） */
   title: string
-  sub?: string
+  /** 已转义 HTML + <mark> 高亮的标题 */
+  titleHTML: string
+  /** 片段（笔记）：服务端已转义 HTML，仅保留 <mark> */
+  snippetHTML?: string
+  /** 副标题（已转义 HTML，含高亮） */
+  subHTML?: string
   kbd?: string
+  /** 笔记项：用于右侧预览 */
+  noteId?: string
+  updated?: string
+  dir?: string
   run: () => void
 }
 
+interface PreviewNote {
+  id: string
+  title: string
+  dir: string
+  updated: string
+  content: string
+}
+
 const query = ref('')
+/** 当前列表实际对应的查询词（用于预览高亮，跟防抖后的结果同步） */
+const appliedQuery = ref('')
 const items = ref<PItem[]>([])
 const active = ref(0)
+const loading = ref(false)
+const total = ref(0)
 const inputRef = ref<HTMLInputElement | null>(null)
 const listRef = ref<HTMLElement | null>(null)
+const prevBodyRef = ref<HTMLElement | null>(null)
+
 let loadSeq = 0
+let previewSeq = 0
+let debounceTimer: ReturnType<typeof setTimeout> | undefined
+
+const previewNote = ref<PreviewNote | null>(null)
+const previewHtml = ref('')
+const previewHits = ref(0)
+const previewLoading = ref(false)
+const previewError = ref('')
+const previewKey = ref(0)
+/** 预览缓存：key = id@updated，限制条数（LRU：命中时移到末尾） */
+const previewCache = new Map<string, PreviewNote>()
+const PREVIEW_CACHE_MAX = 30
 
 const groups: Record<string, string> = { note: '笔记', cmd: '命令' }
+
+const activeItem = computed<PItem | null>(() => items.value[active.value] || null)
+const activeNoteId = computed(() => {
+  const it = activeItem.value
+  return it && it.type === 'note' && it.noteId ? it.noteId : ''
+})
+const activeUpdated = computed(() => activeItem.value?.updated || '')
+const noNotes = computed(() => !!appliedQuery.value && !items.value.some((it) => it.type === 'note'))
+const previewTitleHTML = computed(() => markAllHtml(previewNote.value?.title || '无标题', appliedQuery.value))
+const previewDirHTML = computed(() => markAllHtml(previewNote.value?.dir || 'inbox', appliedQuery.value))
 
 function close() {
   state.paletteOpen = false
 }
 
-function markHit(text: string, q: string): string {
-  const safe = escHTML(text || '')
+/**
+ * 安全高亮：在**原始文本**上计算命中区间，再按区间逐段 escHTML 并包 <mark>
+ * （不能先在转义后的字符串上找命中：`A & B` 里的 `&amp;` 会被 `a` 拆成 `&<mark>a</mark>mp;`）。
+ * 不拼接任何未转义的用户输入。
+ */
+function markAllHtml(text: string, q: string): string {
+  const rawText = text || ''
   const raw = (q || '').trim()
-  if (!raw) return safe
-  const needle = escHTML(raw).toLowerCase()
-  const i = safe.toLowerCase().indexOf(needle)
-  if (i < 0) return safe
-  return (
-    safe.slice(0, i) + '<mark>' + safe.slice(i, i + needle.length) + '</mark>' + safe.slice(i + needle.length)
-  )
+  if (!raw) return escHTML(rawText)
+  const needle = raw.toLowerCase()
+  const lower = rawText.toLowerCase()
+  if (!needle) return escHTML(rawText)
+  let out = ''
+  let from = 0
+  for (;;) {
+    const i = lower.indexOf(needle, from)
+    if (i < 0) {
+      out += escHTML(rawText.slice(from))
+      break
+    }
+    out += escHTML(rawText.slice(from, i)) + '<mark>' + escHTML(rawText.slice(i, i + needle.length)) + '</mark>'
+    from = i + needle.length
+  }
+  return out
+}
+
+function dirText(dir: string): string {
+  const d = (dir || 'inbox').trim()
+  return d.split('/').join(' / ')
+}
+
+function noteSubHTML(dir: string, updated: string, q: string): string {
+  return markAllHtml(dirText(dir), q) + ' · ' + escHTML(when(updated))
+}
+
+/** 清空右侧预览（无命中时不再残留上一篇正文） */
+function clearPreview() {
+  previewSeq++
+  previewNote.value = null
+  previewHtml.value = ''
+  previewHits.value = 0
+  previewError.value = ''
+  previewLoading.value = false
 }
 
 function openNoteSafe(id: string) {
@@ -58,112 +138,137 @@ function newDraftSafe(dir?: string, initial?: string) {
   newDraft(dir, initial).catch((e: any) => toast('新建失败：' + (e?.message || e)))
 }
 
-async function load(q: string) {
+function noteItemFromHit(hit: SearchHit, q: string): PItem {
+  const title = hit.title || '无标题'
+  const dir = hit.dir || 'inbox'
+  return {
+    type: 'note',
+    icon: 'file',
+    title,
+    titleHTML: markAllHtml(title, q),
+    snippetHTML: hit.snippet || '',
+    subHTML: noteSubHTML(dir, hit.updated, q),
+    noteId: hit.id,
+    updated: hit.updated,
+    dir,
+    run: () => openNoteSafe(hit.id),
+  }
+}
+
+function noteItemFromMeta(n: NoteMeta, q: string): PItem {
+  const title = n.title || '无标题'
+  const dir = n.dir || 'inbox'
+  return {
+    type: 'note',
+    icon: 'file',
+    title,
+    titleHTML: markAllHtml(title, q),
+    subHTML: noteSubHTML(dir, n.updated, q),
+    noteId: n.id,
+    updated: n.updated,
+    dir,
+    run: () => openNoteSafe(n.id),
+  }
+}
+
+function cmdItem(
+  icon: string,
+  title: string,
+  sub: string,
+  run: () => void,
+  q: string,
+  kbd?: string
+): PItem {
+  return {
+    type: 'cmd',
+    icon,
+    title,
+    titleHTML: markAllHtml(title, q),
+    subHTML: sub ? markAllHtml(sub, q) : '',
+    kbd,
+    run,
+  }
+}
+
+async function loadList(q: string) {
   const seq = ++loadSeq
   const raw = q.trim()
   const lower = raw.toLowerCase()
   const out: PItem[] = []
+  let totalCount = 0
 
   if (raw) {
+    loading.value = true
     let hits: SearchHit[] = []
     try {
-      hits = await api.search(raw, 6)
+      const res = await api.search(raw, 20)
+      hits = res.items || []
+      totalCount = res.total || 0
     } catch {
       hits = []
+      totalCount = 0
     }
     if (seq !== loadSeq) return
-    hits.slice(0, 6).forEach((hit) => {
-      out.push({
-        type: 'note',
-        icon: 'file',
-        title: hit.title || '无标题',
-        sub: (hit.dir || 'inbox') + ' · ' + when(hit.updated),
-        run: () => openNoteSafe(hit.id),
-      })
-    })
+    loading.value = false
+    total.value = totalCount
+    appliedQuery.value = raw
+    hits.slice(0, 20).forEach((hit) => out.push(noteItemFromHit(hit, raw)))
     if ('导入笔记'.includes(lower) || 'import'.includes(lower) || 'onenote'.includes(lower)) {
-      out.push({
-        type: 'cmd',
-        icon: 'import',
-        title: '导入笔记…',
-        sub: 'OneNote / Markdown / TXT',
-        run: () => openImport(),
-      })
+      out.push(
+        cmdItem('import', '导入笔记…', 'OneNote / Markdown / TXT', () => openImport(), raw)
+      )
     }
-    out.push({
-      type: 'cmd',
-      icon: 'plus',
-      title: '新建「' + raw + '」',
-      sub: '作为标题创建',
-      run: () => newDraftSafe(undefined, raw),
-    })
+    out.push(
+      cmdItem('plus', '新建「' + raw + '」', '作为标题创建', () => newDraftSafe(undefined, raw), raw)
+    )
   } else {
+    loading.value = true
     let recents: NoteMeta[] = []
     try {
-      recents = await api.listNotes({ limit: 5 })
+      recents = await api.listNotes({ limit: 6 })
     } catch {
       recents = []
     }
     if (seq !== loadSeq) return
-    recents.slice(0, 5).forEach((n) => {
-      out.push({
-        type: 'note',
-        icon: 'file',
-        title: n.title || '无标题',
-        sub: (n.dir || 'inbox') + ' · ' + when(n.updated),
-        run: () => openNoteSafe(n.id),
-      })
-    })
-    out.push({
-      type: 'cmd',
-      icon: 'plus',
-      title: '新建笔记',
-      sub: '落在 ' + (state.prefs.dir || 'inbox'),
-      kbd: 'N',
-      run: () => newDraftSafe(),
-    })
-    out.push({
-      type: 'cmd',
-      icon: 'folder',
-      title: '新建目录',
-      sub: '在 ' + (state.prefs.dir || 'inbox') + ' 下',
-      run: () => openDirInput(),
-    })
-    out.push({
-      type: 'cmd',
-      icon: 'import',
-      title: '导入笔记…',
-      sub: 'OneNote / Markdown / TXT · 导入到 ' + (state.prefs.dir || 'inbox'),
-      run: () => openImport(),
-    })
-    out.push({
-      type: 'cmd',
-      icon: 'trash',
-      title: '打开回收站',
-      sub: state.trash.length + ' 篇待清理',
-      run: () => {
-        void showTrash()
-      },
-    })
-    out.push({
-      type: 'cmd',
-      icon: 'gear',
-      title: '打开设置',
-      sub: '外观 / 回收站',
-      kbd: 'Ctrl ,',
-      run: () => {
-        state.settingsOpen = true
-      },
-    })
-    out.push({
-      type: 'cmd',
-      icon: 'moon',
-      title: '切换深色 / 浅色',
-      sub: '',
-      run: () => toggleTheme(),
-    })
+    loading.value = false
+    total.value = recents.length
+    appliedQuery.value = ''
+    recents.slice(0, 6).forEach((n) => out.push(noteItemFromMeta(n, '')))
+    out.push(
+      cmdItem('plus', '新建笔记', '落在 ' + (state.prefs.dir || 'inbox'), () => newDraftSafe(), '', 'N')
+    )
+    out.push(
+      cmdItem('folder', '新建目录', '在 ' + (state.prefs.dir || 'inbox') + ' 下', () => openDirInput(), '')
+    )
+    out.push(
+      cmdItem(
+        'import',
+        '导入笔记…',
+        'OneNote / Markdown / TXT · 导入到 ' + (state.prefs.dir || 'inbox'),
+        () => openImport(),
+        ''
+      )
+    )
+    out.push(
+      cmdItem('trash', '打开回收站', state.trash.length + ' 篇待清理', () => void showTrash(), '')
+    )
+    out.push(
+      cmdItem(
+        'gear',
+        '打开设置',
+        '外观 / 回收站',
+        () => {
+          state.settingsOpen = true
+        },
+        '',
+        'Ctrl ,'
+      )
+    )
+    out.push(cmdItem('moon', '切换深色 / 浅色', '', () => toggleTheme(), ''))
   }
 
+  // 列表里没有任何笔记项（查询无命中 / 空库）：清空预览，显示空态占位，别残留上一篇正文
+  if (!out.some((it) => it.type === 'note')) clearPreview()
   items.value = out
   active.value = 0
   await nextTick()
@@ -177,7 +282,9 @@ function scrollActive() {
 
 function setActive(i: number) {
   if (!items.value.length) return
-  active.value = Math.max(0, Math.min(i, items.value.length - 1))
+  const next = Math.max(0, Math.min(i, items.value.length - 1))
+  if (next === active.value) return
+  active.value = next
   nextTick(scrollActive)
 }
 
@@ -189,10 +296,16 @@ function runIndex(i: number) {
 }
 
 function onQuery() {
-  void load(query.value)
+  if (debounceTimer) clearTimeout(debounceTimer)
+  debounceTimer = setTimeout(() => {
+    debounceTimer = undefined
+    void loadList(query.value)
+  }, 160)
 }
 
-function onKeydown(e: KeyboardEvent) {
+async function onKeydown(e: KeyboardEvent) {
+  // 中文输入法组合态（候选确认回车）不触发打开 / 移动
+  if (e.isComposing) return
   if (e.key === 'ArrowDown') {
     e.preventDefault()
     setActive(active.value + 1)
@@ -201,7 +314,137 @@ function onKeydown(e: KeyboardEvent) {
     setActive(active.value - 1)
   } else if (e.key === 'Enter') {
     e.preventDefault()
+    // 防抖窗口内按 Enter：先立刻把当前输入查完、刷新列表，再执行首项，
+    // 避免拿旧列表的 runIndex（例如打开空态最近笔记而不是新词命中项）。
+    if (debounceTimer) {
+      clearTimeout(debounceTimer)
+      debounceTimer = undefined
+      await loadList(query.value)
+    }
     runIndex(active.value)
+  }
+}
+
+/* ---------------- 右侧预览 ---------------- */
+
+function cachePut(key: string, note: PreviewNote) {
+  if (previewCache.has(key)) previewCache.delete(key)
+  previewCache.set(key, note)
+  while (previewCache.size > PREVIEW_CACHE_MAX) {
+    const first = previewCache.keys().next().value
+    if (first === undefined) break
+    previewCache.delete(first)
+  }
+}
+
+/** 在已渲染 DOM 上遍历文本节点，把关键词包进 <mark class="search-hl">（大小写不敏感、不破坏标签结构） */
+function highlightTextNodes(root: HTMLElement, q: string): number {
+  const needle = q.trim()
+  if (!needle) return 0
+  const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const re = new RegExp(escaped, 'gi')
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode(n) {
+      const p = (n as Text).parentElement
+      if (p && p.closest('.search-hl')) return NodeFilter.FILTER_REJECT
+      return NodeFilter.FILTER_ACCEPT
+    },
+  })
+  const nodes: Text[] = []
+  let node = walker.nextNode() as Text | null
+  while (node) {
+    nodes.push(node)
+    node = walker.nextNode() as Text | null
+  }
+  let count = 0
+  for (const t of nodes) {
+    const text = t.nodeValue || ''
+    if (!text) continue
+    re.lastIndex = 0
+    let last = 0
+    let matched = false
+    const frag = document.createDocumentFragment()
+    let m: RegExpExecArray | null
+    while ((m = re.exec(text))) {
+      if (!m[0]) {
+        re.lastIndex++
+        continue
+      }
+      matched = true
+      if (m.index > last) frag.appendChild(document.createTextNode(text.slice(last, m.index)))
+      const mark = document.createElement('mark')
+      mark.className = 'search-hl'
+      mark.textContent = m[0]
+      frag.appendChild(mark)
+      last = m.index + m[0].length
+      count++
+    }
+    if (!matched) continue
+    if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)))
+    t.parentNode?.replaceChild(frag, t)
+  }
+  return count
+}
+
+/** 把第一个命中滚到预览容器可见区（只滚预览容器，不动整页） */
+function scrollFirstHit(el: HTMLElement) {
+  const mark = el.querySelector('mark.search-hl') as HTMLElement | null
+  if (!mark) return
+  const mr = mark.getBoundingClientRect()
+  const cr = el.getBoundingClientRect()
+  const delta = mr.top - cr.top
+  if (delta < 0 || delta > cr.height - mr.height) {
+    el.scrollTop += delta - cr.height / 2 + mr.height / 2
+  }
+}
+
+async function loadPreview(id: string, updated: string, q: string) {
+  if (!id) return
+  const seq = ++previewSeq
+  const key = id + '@' + updated
+  previewError.value = ''
+  let note = previewCache.get(key)
+  if (note) {
+    // LRU：命中后移到末尾
+    previewCache.delete(key)
+    previewCache.set(key, note)
+  } else {
+    previewLoading.value = true
+    try {
+      const n = await api.getNote(id)
+      if (seq !== previewSeq) return
+      note = {
+        id: n.id,
+        title: n.title || '',
+        dir: n.dir || 'inbox',
+        updated: n.updated || updated,
+        content: n.content || '',
+      }
+      cachePut(key, note)
+    } catch (e: any) {
+      if (seq !== previewSeq) return
+      previewLoading.value = false
+      previewError.value = e?.message || '预览加载失败'
+      return
+    } finally {
+      if (seq === previewSeq) previewLoading.value = false
+    }
+  }
+  if (seq !== previewSeq) return
+  previewNote.value = note
+  previewHtml.value = renderDoc(note.content)
+  previewHits.value = 0
+  previewKey.value++
+  await nextTick()
+  if (seq !== previewSeq) return
+  const el = prevBodyRef.value
+  if (!el) return
+  const raw = q.trim()
+  if (raw) {
+    previewHits.value = highlightTextNodes(el, raw)
+    scrollFirstHit(el)
+  } else {
+    el.scrollTop = 0
   }
 }
 
@@ -210,18 +453,39 @@ watch(
   (open) => {
     if (!open) {
       loadSeq++
+      previewSeq++
+      if (debounceTimer) clearTimeout(debounceTimer)
+      debounceTimer = undefined
       return
     }
     query.value = ''
+    appliedQuery.value = ''
     items.value = []
     active.value = 0
-    void load('')
+    total.value = 0
+    previewNote.value = null
+    previewHtml.value = ''
+    previewHits.value = 0
+    previewError.value = ''
+    previewLoading.value = false
+    void loadList('')
     nextTick(() => {
       inputRef.value?.focus()
       scrollActive()
     })
   }
 )
+
+watch([activeNoteId, activeUpdated, appliedQuery], ([id, updated, q]) => {
+  if (!id) return
+  void loadPreview(id, updated, q)
+})
+
+onBeforeUnmount(() => {
+  if (debounceTimer) clearTimeout(debounceTimer)
+  loadSeq++
+  previewSeq++
+})
 </script>
 
 <template>
@@ -234,44 +498,90 @@ watch(
     aria-label="搜索与命令"
     @mousedown.self="close"
   >
-    <div class="palette">
-      <div class="palette-search">
-        <svg class="i"><use href="#i-search"></use></svg>
-        <input
-          ref="inputRef"
-          id="paletteInput"
-          v-model="query"
-          placeholder="搜索标题与正文，或输入命令…"
-          autocomplete="off"
-          aria-label="搜索"
-          role="combobox"
-          aria-expanded="true"
-          aria-controls="paletteList"
-          @input="onQuery"
-          @keydown="onKeydown"
-        />
-        <kbd>esc</kbd>
-      </div>
-      <div class="palette-list" id="paletteList" ref="listRef" role="listbox">
-        <div v-if="!items.length" class="palette-empty">没找到。换个词，或者直接新建。</div>
-        <template v-for="(it, i) in items" :key="i">
-          <div v-if="i === 0 || items[i - 1].type !== it.type" class="palette-group">{{ groups[it.type] }}</div>
-          <button
-            class="palette-item"
-            role="option"
-            :data-i="i"
-            :data-active="i === active ? 'true' : 'false'"
-            @mouseenter="setActive(i)"
-            @click="runIndex(i)"
-          >
-            <svg class="i"><use :href="'#i-' + it.icon"></use></svg>
-            <span class="palette-item__main">
-              <span class="palette-item__t" v-html="markHit(it.title, query)"></span>
-              <span v-if="it.sub" class="palette-item__s" v-html="markHit(it.sub, query)"></span>
-            </span>
-            <span v-if="it.kbd" class="palette-item__k">{{ it.kbd }}</span>
-          </button>
-        </template>
+    <div class="palette palette-split">
+      <div class="palette-body">
+        <div class="palette-left">
+          <div class="palette-search">
+            <svg class="i"><use href="#i-search"></use></svg>
+            <input
+              ref="inputRef"
+              id="paletteInput"
+              v-model="query"
+              placeholder="搜索标题与正文…"
+              autocomplete="off"
+              aria-label="搜索"
+              role="combobox"
+              aria-expanded="true"
+              aria-controls="paletteList"
+              @input="onQuery"
+              @keydown="onKeydown"
+            />
+            <kbd>esc</kbd>
+          </div>
+          <div class="palette-meta" id="paletteMeta">
+            <template v-if="appliedQuery">
+              <span>找到 <b>{{ total }}</b> 篇</span>
+              <span class="sep">·</span>
+              <span>显示前 {{ items.filter((x) => x.type === 'note').length }}</span>
+            </template>
+            <template v-else>
+              <span>最近 <b>{{ items.filter((x) => x.type === 'note').length }}</b> 篇</span>
+              <span class="sep">·</span>
+              <span>{{ items.filter((x) => x.type === 'cmd').length }} 项命令</span>
+            </template>
+            <span v-if="loading" class="palette-loading">搜索中…</span>
+          </div>
+          <div class="palette-list" id="paletteList" ref="listRef" role="listbox">
+            <template v-for="(it, i) in items" :key="i">
+              <div v-if="i === 0 || items[i - 1].type !== it.type" class="palette-group">{{ groups[it.type] }}</div>
+              <button
+                class="palette-item"
+                role="option"
+                :data-i="i"
+                :data-type="it.type"
+                :data-note-id="it.noteId || ''"
+                :data-active="i === active ? 'true' : 'false'"
+                :aria-selected="i === active ? 'true' : 'false'"
+                @mouseenter="setActive(i)"
+                @click="runIndex(i)"
+              >
+                <svg class="i"><use :href="'#i-' + it.icon"></use></svg>
+                <span class="palette-item__main">
+                  <span class="palette-item__t" v-html="it.titleHTML"></span>
+                  <span v-if="it.snippetHTML" class="palette-item__snip" v-html="it.snippetHTML"></span>
+                  <span v-if="it.subHTML" class="palette-item__s" v-html="it.subHTML"></span>
+                </span>
+                <span v-if="it.kbd" class="palette-item__k">{{ it.kbd }}</span>
+              </button>
+            </template>
+            <div v-if="noNotes" class="palette-empty" data-empty="no-hits">
+              没有命中「{{ appliedQuery }}」的笔记，回车可直接新建。
+            </div>
+            <div v-if="!items.length && !loading" class="palette-empty">没找到。换个词，或者直接新建。</div>
+          </div>
+        </div>
+
+        <div class="palette-preview" id="palettePreview">
+          <template v-if="previewNote">
+            <div class="pv-head">
+              <div class="pv-title" id="previewTitle" v-html="previewTitleHTML"></div>
+              <div class="pv-meta">
+                <span class="pv-dir" id="previewDir" v-html="previewDirHTML"></span>
+                <span class="pv-time">{{ when(previewNote.updated) }}</span>
+                <span v-if="appliedQuery" class="pv-hits" id="previewHits">正文命中 {{ previewHits }} 处</span>
+              </div>
+            </div>
+            <div
+              :key="previewKey"
+              ref="prevBodyRef"
+              class="pv-body md"
+              id="previewBody"
+              v-html="previewHtml"
+            ></div>
+          </template>
+          <div v-else-if="previewError" class="pv-empty">{{ previewError }}</div>
+          <div v-else class="pv-empty">{{ previewLoading ? '加载预览…' : '选中一篇笔记查看正文预览' }}</div>
+        </div>
       </div>
       <div class="palette-foot">
         <span>↑↓ 选择</span><span>↵ 打开</span><span>esc 关闭</span>
