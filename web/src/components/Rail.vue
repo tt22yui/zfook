@@ -8,7 +8,6 @@ import {
   refreshTree,
   state,
   toast,
-  toggleTag,
   unfoldAll,
 } from '../state'
 import NoteTree from './NoteTree.vue'
@@ -157,28 +156,6 @@ function toggleSettingsBtn() {
       <div id="tree">
         <NoteTree v-if="state.roots.length" :nodes="state.roots" :depth="0" />
         <div v-else class="tree-empty">还没有目录。在目录上点 + 新建子目录。</div>
-      </div>
-    </div>
-
-    <div class="tag-sect">
-      <div class="tree-head">
-        <svg class="i" style="width:12px;height:12px"><use href="#i-tag"></use></svg>
-        <span>标签</span>
-      </div>
-      <div class="tag-cloud" id="tagCloud">
-        <template v-if="state.tags.length">
-          <button
-            v-for="t in state.tags"
-            :key="t.tag"
-            class="tag"
-            :data-tag="t.tag"
-            :aria-pressed="state.prefs.tag === t.tag ? 'true' : 'false'"
-            @click="toggleTag(t.tag)"
-          >
-            {{ t.tag }}<span class="n">{{ t.count }}</span>
-          </button>
-        </template>
-        <span v-else style="font-size: 11px; color: var(--fg-mute)">暂无标签</span>
       </div>
     </div>
   </aside>

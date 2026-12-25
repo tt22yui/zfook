@@ -6,12 +6,10 @@ import {
   commit,
   hasPendingEdit,
   onEditorInput,
-  removeTag,
   resolvedTheme,
   state,
   toast,
   toggleSource,
-  addTag,
   onTitleInput as updateTitle,
   type EditorApi,
 } from '../state'
@@ -31,8 +29,6 @@ import {
 } from './editor/commands'
 
 const mountRef = ref<HTMLElement | null>(null)
-const tagInput = ref('')
-const tagInputRef = ref<HTMLInputElement | null>(null)
 const imgPickRef = ref<HTMLInputElement | null>(null)
 const srcRef = ref<HTMLTextAreaElement | null>(null)
 
@@ -314,7 +310,7 @@ function clearEditorSelection() {
   if (sel) sel.removeAllRanges()
 }
 
-/** 持续记录编辑区最近一次选区（点标题栏 / 标签等失焦后再点工具条可恢复到上次光标） */
+/** 持续记录编辑区最近一次选区（点标题栏等失焦后再点工具条可恢复到上次光标） */
 function onSelectionChange() {
   if (!ready || !vd || state.sourceMode) return
   rememberEditorSelection(irRootEl())
@@ -684,26 +680,6 @@ onBeforeUnmount(() => {
   }
 })
 
-function onTagKey(e: KeyboardEvent) {
-  const input = tagInputRef.value
-  if (e.key === 'Enter') {
-    e.preventDefault()
-    const v = tagInput.value.trim()
-    if (!v) return
-    addTag(v)
-    tagInput.value = ''
-    nextTick(() => tagInputRef.value?.focus())
-    return
-  }
-  if (e.key === 'Backspace' && !tagInput.value) {
-    const n = state.note
-    if (n && n.tags.length) {
-      removeTag(n.tags[n.tags.length - 1])
-      nextTick(() => tagInputRef.value?.focus())
-    }
-  }
-}
-
 function pickDir() {
   if (!state.note) return
   state.dirPopOpen = true
@@ -786,27 +762,6 @@ async function onPickImages(e: Event) {
           <span id="metaCreated">{{ metaCreated }}</span>
           <span class="sep">·</span>
           <span id="metaWords">{{ metaWords }} 字</span>
-        </div>
-
-        <div class="tag-editor" id="tagEditor">
-          <span class="tag" v-for="t in state.note?.tags || []" :key="t">
-            {{ t }}
-            <button :aria-label="'移除标签 ' + t" @click="removeTag(t)">
-              <svg class="i" style="width:11px;height:11px"><use href="#i-x"></use></svg>
-            </button>
-          </span>
-          <input
-            ref="tagInputRef"
-            id="tagInput"
-            v-model="tagInput"
-            placeholder="添加标签"
-            aria-label="添加标签"
-            list="tagSuggest"
-            @keydown="onTagKey"
-          />
-          <datalist id="tagSuggest">
-            <option v-for="t in state.tags" :key="t.tag" :value="t.tag"></option>
-          </datalist>
         </div>
       </template>
 

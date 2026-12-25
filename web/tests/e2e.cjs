@@ -22,7 +22,9 @@
  * 选区失焦清除（点编辑器外部 / window blur / visibilitychange，工具栏与图片插入不回归）、
  * 保存按钮 A 方案（无框状态点，四态同宽、不跳工具条）、
  * 手机端 B 方案同版锁定（无工具条 / 无源码按钮、进入即锁定、点一行解锁定位光标、
- * 点「完成」或焦点离开重新锁定、桌面宽度行为不变、缩窄时自动退出源码模式）。
+ * 点「完成」或焦点离开重新锁定、桌面宽度行为不变、缩窄时自动退出源码模式）、
+ * 标签功能已移除（无标签云 / 标签编辑 / 搜索面板标签分组，旧笔记 front matter 的 tags 仍原样保留，
+ * 网络层不请求 /api/tags、/api/tree 不带 tag=、老 .ui.json 的 tag 字段不再被写回）。
  */
 const fs = require('fs');
 const { chromium } = require('playwright-core');
@@ -283,6 +285,11 @@ async function main() {
   page.on('pageerror', (e) => errors.push('pageerror: ' + e.message));
   page.on('response', (r) => {
     if (r.status() >= 400) errors.push('HTTP ' + r.status() + ' ' + r.url());
+  });
+  // 标签功能已移除：收集全部请求 URL，供 [11a] 做网络级断言（不再请求 /api/tags，/api/tree 不带 tag=）
+  const reqUrls = [];
+  page.on('request', (r) => {
+    if (r.url().includes('/api/')) reqUrls.push(r.url());
   });
 
   await page.goto(BASE + '/', { waitUntil: 'networkidle' });
@@ -1340,6 +1347,105 @@ async function main() {
   await page.keyboard.press('Enter');
   await page.waitForTimeout(600);
   check('回车打开命中笔记', await page.evaluate(() => !document.querySelector('#editorWrap').hidden));
+
+  console.log('\n[11a] 标签功能已移除（前端不再暴露标签云 / 标签编辑 / 搜索面板标签分组）');
+  {
+    const tagUi = await page.evaluate(() => {
+      const placeholder = document.querySelector('#paletteInput')?.placeholder || '';
+      return {
+        tagCloud: !!document.querySelector('#tagCloud'),
+        tagSect: !!document.querySelector('.tag-sect'),
+        tagEditor: !!document.querySelector('#tagEditor'),
+        tagInput: !!document.querySelector('#tagInput'),
+        palettePlaceholder: placeholder,
+        metaRow: !!document.querySelector('.meta-row'),
+      };
+    });
+    check(
+      '侧栏无标签云、编辑区无标签编辑器（.meta-row 仍在）',
+      !tagUi.tagCloud && !tagUi.tagSect && !tagUi.tagEditor && !tagUi.tagInput && tagUi.metaRow,
+      tagUi
+    );
+    check('命令面板 placeholder 不再提标签', tagUi.palettePlaceholder.includes('搜索标题与正文') && !tagUi.palettePlaceholder.includes('标签'), tagUi.palettePlaceholder);
+
+    // 搜索仍正常：输入命中词后出现笔记分组，且没有「标签」分组
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(120);
+    await page.keyboard.press('Control+k');
+    await page.waitForTimeout(400);
+    await page.locator('#paletteInput').click();
+    await page.keyboard.type('关键词ZZ');
+    await page.waitForTimeout(700);
+    const palGroups = await page.evaluate(() => ({
+      groups: [...document.querySelectorAll('.palette-group')].map((e) => e.textContent.trim()),
+      items: [...document.querySelectorAll('.palette-item')].map((e) => e.innerText.replace(/\n/g, ' / ')),
+    }));
+    check(
+      '搜索面板只有「笔记 / 命令」分组，无标签分组',
+      palGroups.groups.length > 0 && !palGroups.groups.includes('标签') && palGroups.groups.includes('笔记') && palGroups.items.length > 0,
+      palGroups
+    );
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(200);
+
+    // 旧笔记 front matter 的 tags 仍随保存原样回传（界面已无入口，但历史数据不能丢）
+    await page.evaluate(async (id) => {
+      await fetch('/api/notes/' + id, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: '# 搜索关键词ZZ\n\n正文\n', tags: ['旧标签'], title: '搜索关键词ZZ' }),
+      });
+    }, noteId);
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.waitForTimeout(600);
+    await page.keyboard.press('Control+s');
+    await page.waitForTimeout(1600);
+    const keptAfterEdit = await page.evaluate(async (id) => {
+      const n = await (await fetch('/api/notes/' + id)).json();
+      return { tags: n.tags || [], tagEditor: !!document.querySelector('#tagEditor') };
+    }, noteId);
+    check(
+      '旧笔记 front matter 的 tags 保存后仍然保留（界面已无入口）',
+      keptAfterEdit.tags.includes('旧标签') && !keptAfterEdit.tagEditor,
+      keptAfterEdit
+    );
+    // 收尾：把标签清掉，别影响后续用例
+    await page.evaluate(async (id) => {
+      await fetch('/api/notes/' + id, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: '# 搜索关键词ZZ\n\n正文\n', tags: [] }),
+      });
+    }, noteId);
+    await page.waitForTimeout(150);
+
+    // 老的 .ui.json 里残留的 tag 字段：读进来就丢，persistPrefs 不会再把它写回去
+    await uiPut(page, { theme: 'dark', autosaveMin: 5, collapsed: {}, selected: noteId, dir: 'inbox', tag: '旧标签' });
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.waitForTimeout(500);
+    await page.click('#foldAllBtn'); // 触发一次 persistPrefs（折叠状态变化）
+    await page.waitForTimeout(400);
+    const uiAfter = await page.evaluate(async () => (await (await fetch('/api/ui')).json()));
+    check('老 .ui.json 的 tag 字段不再被写回（persistPrefs 已清理）', !('tag' in (uiAfter || {})), uiAfter);
+
+    // 侧栏搜索框仍按 q 过滤目录树（不带 tag=）：先敲一个词再清空
+    await page.fill('#railSearch', '关键词ZZ');
+    await page.waitForTimeout(700);
+    await page.fill('#railSearch', '');
+    await page.waitForTimeout(700);
+
+    // 网络层：启动 + 上面全部交互期间不该再请求 /api/tags，/api/tree 也不该带 tag= 参数
+    const tagsReq = reqUrls.filter((u) => /\/api\/tags(\?|$)/.test(u));
+    const treeWithTag = reqUrls.filter((u) => /\/api\/tree\?/.test(u) && /[?&]tag=/.test(u));
+    const treeReq = reqUrls.filter((u) => /\/api\/tree(\?|$)/.test(u));
+    const treeWithQ = treeReq.filter((u) => /[?&]q=/.test(u));
+    check('网络层：全程不请求 /api/tags', tagsReq.length === 0, tagsReq.slice(0, 3));
+    check(
+      '网络层：/api/tree 请求不带 tag= 参数（且确实走过带 q= 的目录过滤）',
+      treeWithTag.length === 0 && treeReq.length > 0 && treeWithQ.length > 0,
+      { treeWithTag: treeWithTag.slice(0, 3), treeReq: treeReq.length, treeWithQ: treeWithQ.length }
+    );
+  }
 
   console.log('\n[11b] 失焦即保存 / 打印 / 笔记右键菜单');
   await resetAndOpen(page, noteId, '失焦前\n');

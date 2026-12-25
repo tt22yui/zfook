@@ -7,7 +7,6 @@ import {
   clearCurrentNote,
   closeImport,
   openNote,
-  refreshTags,
   refreshTrash,
   refreshTree,
   state,
@@ -283,7 +282,6 @@ function startPolling() {
 async function refreshAfterImport() {
   await Promise.all([
     refreshTree().catch(() => {}),
-    refreshTags().catch(() => {}),
     refreshTrash().catch(() => {}),
   ])
 }

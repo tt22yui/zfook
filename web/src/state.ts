@@ -1,6 +1,6 @@
 import { nextTick, reactive } from 'vue'
 import { api } from './api'
-import type { Note, NoteMeta, Prefs, TagCount, ThemePref, TrashItem, TreeNode } from './types'
+import type { Note, NoteMeta, Prefs, ThemePref, TrashItem, TreeNode } from './types'
 import { deriveTitle, effectiveTitle, hhmm, safeFileName, titleOf } from './lib/utils'
 import { renderDoc } from './lib/markdown'
 
@@ -18,13 +18,11 @@ const DEFAULT_PREFS: Prefs = {
   collapsed: {},
   selected: null,
   dir: 'inbox',
-  tag: null,
 }
 
 export const state = reactive({
   ready: false,
   roots: [] as TreeNode[],
-  tags: [] as TagCount[],
   trash: [] as TrashItem[],
   prefs: { ...DEFAULT_PREFS } as Prefs,
   view: 'editor' as 'editor' | 'trash',
@@ -311,6 +309,8 @@ export async function boot() {
     }
   }
   const merged: Prefs = { ...DEFAULT_PREFS, ...(ui || {}) } as Prefs
+  // 老的 .ui.json 里还留着已移除的 tag 字段：读进来就丢掉，别让 persistPrefs 再把它写回去
+  delete (merged as unknown as Record<string, unknown>).tag
   if (!merged.collapsed || typeof merged.collapsed !== 'object') merged.collapsed = {}
   if (merged.autosaveMin !== 1 && merged.autosaveMin !== 5 && merged.autosaveMin !== 10 && merged.autosaveMin !== 30) {
     merged.autosaveMin = 5
@@ -338,7 +338,6 @@ export async function boot() {
     refreshTree().catch(() => {
       toast('目录加载失败，稍后重试')
     }),
-    refreshTags().catch(() => {}),
     refreshTrash().catch(() => {}),
   ])
   if (state.prefs.selected) {
@@ -438,13 +437,9 @@ async function draftAlreadySaved(p: PendingNote, dir: string): Promise<boolean> 
 
 export async function refreshTree() {
   const seq = ++treeSeq
-  const roots = await api.tree(state.prefs.tag || '', state.railSearch.trim())
+  const roots = await api.tree(state.railSearch.trim())
   if (seq !== treeSeq) return
   state.roots = roots
-}
-
-export async function refreshTags() {
-  state.tags = await api.tags()
 }
 
 export async function refreshTrash() {
@@ -517,16 +512,6 @@ export function startNewDir(parent: string) {
 /** 关闭就地新建子目录输入行 */
 export function cancelNewDir() {
   state.newDirParent = null
-}
-
-export function toggleTag(tag: string) {
-  selectTag(state.prefs.tag === tag ? null : tag)
-}
-
-export function selectTag(tag: string | null) {
-  state.prefs.tag = tag
-  persistPrefs()
-  void refreshTree().catch(() => {})
 }
 
 export function openDirInput() {
@@ -697,7 +682,7 @@ async function doCommit(keepalive = false): Promise<boolean> {
       clearPendingForDraft()
       if (!isCurrent) {
         // 草稿在保存期间已被丢弃 / 切走（例如删草稿）：服务端已建好，只刷新列表
-        await Promise.all([refreshTree().catch(() => {}), refreshTags().catch(() => {})])
+        await refreshTree().catch(() => {})
         return true
       }
       state.note = changed
@@ -714,7 +699,7 @@ async function doCommit(keepalive = false): Promise<boolean> {
         setSaved(new Date(created.updated))
       }
       persistPrefs()
-      await Promise.all([refreshTree().catch(() => {}), refreshTags().catch(() => {})])
+      await refreshTree().catch(() => {})
       return true
     } catch (e: any) {
       failCommit(n, snapshot, e)
@@ -748,7 +733,7 @@ async function doCommit(keepalive = false): Promise<boolean> {
       if (isCurrent) setSaved(new Date(updated.updated))
     }
     clearPendingIf(n.id, snapshot.content, snapshot.title, snapshot.tags)
-    await Promise.all([refreshTree().catch(() => {}), refreshTags().catch(() => {})])
+    await refreshTree().catch(() => {})
     return true
   } catch (e: any) {
     failCommit(n, snapshot, e)
@@ -1023,7 +1008,7 @@ export async function deleteNoteById(id: string) {
       state.saveText = '已保存'
       persistPrefs()
     }
-    await Promise.all([refreshTree().catch(() => {}), refreshTags().catch(() => {}), refreshTrash().catch(() => {})])
+    await Promise.all([refreshTree().catch(() => {}), refreshTrash().catch(() => {})])
     if (isCurrent && nextId) {
       try {
         await openNote(nextId, true)
@@ -1151,7 +1136,7 @@ export async function duplicateNote(id: string, fallbackDir = 'inbox') {
     const dupTitle = src.title ? src.title + ' - 复制' : ''
     await api.createNote(dir, content, src.tags || [], dupTitle)
     expandPath(dir)
-    await Promise.all([refreshTree(), refreshTags()])
+    await refreshTree()
     toast('已复制笔记到 ' + dir)
   } catch (e: any) {
     toast('复制失败：' + (e?.message || e))
@@ -1187,7 +1172,7 @@ export function backFromTrash() {
 export async function restoreTrash(id: string) {
   try {
     const n = await api.restore(id)
-    await Promise.all([refreshTree(), refreshTags(), refreshTrash()])
+    await Promise.all([refreshTree(), refreshTrash()])
     toast('已恢复到 ' + (n.dir || 'inbox'))
   } catch (e: any) {
     toast('恢复失败：' + (e?.message || e))
@@ -1275,7 +1260,7 @@ export async function moveCurrentTo(dir: string) {
 
 /** 过滤状态下目录树只是子集，顺序没有意义：此时禁用拖动 */
 export function canReorder(): boolean {
-  return !state.prefs.tag && !state.railSearch.trim()
+  return !state.railSearch.trim()
 }
 
 function mapDirPrefix(p: string, from: string, to: string): string {
@@ -1416,24 +1401,5 @@ export async function requestDeleteDir(path: string) {
 
 /* ---------------- tags on note ---------------- */
 
-export function addTag(tag: string) {
-  const n = state.note
-  if (!n) return
-  const v = tag.trim().replace(/^#/, '')
-  if (!v) return
-  if (!n.tags.includes(v)) n.tags = [...n.tags, v]
-  markLocalEdit()
-  state.dirty = true
-  state.saveState = 'dirty'
-  state.saveText = '未保存 ' + hhmm(new Date())
-}
-
-export function removeTag(tag: string) {
-  const n = state.note
-  if (!n) return
-  n.tags = n.tags.filter((t) => t !== tag)
-  markLocalEdit()
-  state.dirty = true
-  state.saveState = 'dirty'
-  state.saveText = '未保存 ' + hhmm(new Date())
-}
+// 界面已不提供标签编辑（用户反馈作用不大）：磁盘笔记 front matter 里的 tags 字段仍然保留，
+// 保存时 note.tags 原样回传（见 doCommit），旧笔记与导入的标签数据不会丢。

@@ -23,7 +23,7 @@ import { drag, resetDrag } from '../lib/drag'
 
 const props = withDefaults(defineProps<{ nodes: TreeNode[]; depth?: number }>(), { depth: 0 })
 
-const reorderable = computed(() => !state.prefs.tag && !state.railSearch.trim())
+const reorderable = computed(() => !state.railSearch.trim())
 
 function isOpen(node: TreeNode): boolean {
   return !state.prefs.collapsed[node.path]

@@ -6,7 +6,6 @@ import {
   openDirInput,
   openImport,
   openNote,
-  selectTag,
   showTrash,
   state,
   toast,
@@ -16,7 +15,7 @@ import type { NoteMeta, SearchHit } from '../types'
 import { escHTML, when } from '../lib/utils'
 
 interface PItem {
-  type: 'note' | 'tag' | 'cmd'
+  type: 'note' | 'cmd'
   icon: string
   title: string
   sub?: string
@@ -31,7 +30,7 @@ const inputRef = ref<HTMLInputElement | null>(null)
 const listRef = ref<HTMLElement | null>(null)
 let loadSeq = 0
 
-const groups: Record<string, string> = { note: '笔记', tag: '标签', cmd: '命令' }
+const groups: Record<string, string> = { note: '笔记', cmd: '命令' }
 
 function close() {
   state.paletteOpen = false
@@ -82,21 +81,6 @@ async function load(q: string) {
         run: () => openNoteSafe(hit.id),
       })
     })
-    state.tags
-      .filter((t) => t.tag.toLowerCase().includes(lower))
-      .slice(0, 3)
-      .forEach((t) => {
-        out.push({
-          type: 'tag',
-          icon: 'tag',
-          title: '#' + t.tag,
-          sub: t.count + ' 篇笔记',
-          run: () => {
-            state.view = 'editor'
-            selectTag(t.tag)
-          },
-        })
-      })
     if ('导入笔记'.includes(lower) || 'import'.includes(lower) || 'onenote'.includes(lower)) {
       out.push({
         type: 'cmd',
@@ -257,7 +241,7 @@ watch(
           ref="inputRef"
           id="paletteInput"
           v-model="query"
-          placeholder="搜索标题、正文、#标签，或输入命令…"
+          placeholder="搜索标题与正文，或输入命令…"
           autocomplete="off"
           aria-label="搜索"
           role="combobox"

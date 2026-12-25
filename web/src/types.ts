@@ -33,11 +33,6 @@ export interface TreeNode {
   notes: NoteMeta[]
 }
 
-export interface TagCount {
-  tag: string
-  count: number
-}
-
 export interface TrashItem extends NoteMeta {
   daysLeft: number
 }
@@ -58,5 +53,4 @@ export interface Prefs {
   collapsed: Record<string, boolean>
   selected: string | null
   dir: string
-  tag: string | null
 }

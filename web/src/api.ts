@@ -1,4 +1,4 @@
-import type { Note, NoteMeta, Prefs, SearchHit, TagCount, TrashItem, TreeNode } from './types'
+import type { Note, NoteMeta, Prefs, SearchHit, TrashItem, TreeNode } from './types'
 
 export function encId(id: string): string {
   return id.split('/').map(encodeURIComponent).join('/')
@@ -175,9 +175,8 @@ export const api = {
   async health() {
     return req<{ ok: boolean; version: string }>('GET', '/api/health')
   },
-  async tree(tag = '', q = '') {
+  async tree(q = '') {
     const qs = new URLSearchParams()
-    if (tag) qs.set('tag', tag)
     if (q) qs.set('q', q)
     const suffix = qs.toString() ? `?${qs}` : ''
     const data = await req<{ roots: TreeNode[] }>('GET', `/api/tree${suffix}`)
@@ -232,10 +231,6 @@ export const api = {
   },
   async search(q: string, limit = 20) {
     const data = await req<{ items: SearchHit[] }>('GET', `/api/search?q=${encodeURIComponent(q)}&limit=${limit}`)
-    return data.items || []
-  },
-  async tags() {
-    const data = await req<{ items: TagCount[] }>('GET', '/api/tags')
     return data.items || []
   },
   async getUI() {
