@@ -64,8 +64,10 @@ type CommitHooks struct {
 	BatchSize  int             // 每批篇数（<=0 用 DefaultCommitBatch）
 	Ctx        context.Context // 取消信号：在批次间与被取消时尽快返回
 	Existing   map[int]bool    // 已有结果的条目 index（服务重启后从结果续跑）
-	OnResults  func([]CommitResult)
-	OnProgress func(done, total int, current string)
+	// PriorResults 是续跑前已经写入的结果：收口目录内笔记顺序时要把它们排在本次新写入的前面。
+	PriorResults []CommitResult
+	OnResults    func([]CommitResult)
+	OnProgress   func(done, total int, current string)
 }
 
 var (
@@ -76,7 +78,7 @@ var (
 // Commit 把 parsed 目录里的解析结果写成普通笔记：先按重名策略确定目录与标题，
 // 再读正文、存附件、替换图片地址，最后按批调用 store.ImportNotes 落盘。
 // contexts 取消时返回 ctx 的错误，已完成批次的笔记保持已落盘状态。
-func Commit(st *store.Store, parsedDir string, items []ParsedItem, opt CommitOptions, hooks CommitHooks) error {
+func Commit(st *store.Store, parsedDir string, items []ParsedItem, opt CommitOptions, hooks CommitHooks) (retErr error) {
 	ctx := hooks.Ctx
 	if ctx == nil {
 		ctx = context.Background()
@@ -128,6 +130,34 @@ func Commit(st *store.Store, parsedDir string, items []ParsedItem, opt CommitOpt
 
 	assetsDir := filepath.Join(parsedDir, AssetsSubDir)
 	assetCache := map[string]string{} // 资产 key → /attachments/...（同一任务内复用）
+
+	// 记录每个目录里导入成功的笔记 id（按解析顺序）。ImportNotes 每批都插到目录顶部，
+	// 同目录跨多批时批序会反过来；落盘结束（含中途取消）后按这里收口成解析顺序。
+	ordered := map[string][]string{}
+	addOrder := func(r CommitResult) {
+		if r.Status != "created" || r.ID == "" {
+			return
+		}
+		d := r.Dir
+		if d == "" {
+			d = "inbox"
+		}
+		if dc, derr := store.CleanDir(d); derr == nil {
+			d = dc
+		}
+		ordered[d] = append(ordered[d], r.ID)
+	}
+	for _, r := range hooks.PriorResults {
+		addOrder(r)
+	}
+	defer func() {
+		if len(ordered) == 0 {
+			return
+		}
+		if err := st.ReorderFolderNotes(ordered); err != nil && retErr == nil {
+			retErr = err
+		}
+	}()
 
 	remaining := make([]ParsedItem, 0, len(items))
 	total := 0
@@ -271,6 +301,7 @@ func Commit(st *store.Store, parsedDir string, items []ParsedItem, opt CommitOpt
 				rows[rowIdx].Dir = notes[i].Dir
 				rows[rowIdx].Title = notes[i].Title
 				rows[rowIdx].Images = pendingImages[i]
+				addOrder(rows[rowIdx])
 			}
 		}
 		// 先报进度、再报结果：调用方通常在 OnResults 里落盘，这个顺序能让同一批的

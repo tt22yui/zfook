@@ -92,3 +92,64 @@ func TestImportNotes(t *testing.T) {
 		t.Fatalf("notes after reopen = %d, want 3", got)
 	}
 }
+
+func TestReorderFolderNotes(t *testing.T) {
+	st := newTestStore(t)
+	defer func() { _ = st.Close() }()
+
+	// 目录里原有一篇旧笔记
+	oldNotes, errs := st.ImportNotes([]ImportNote{{Dir: "inbox", Title: "旧", Content: "旧正文"}})
+	if errs[0] != nil {
+		t.Fatal(errs[0])
+	}
+	// 两批导入：第二批每批都会插到顶部，模拟跨批后顺序颠倒
+	b1, errs := st.ImportNotes([]ImportNote{
+		{Dir: "inbox", Title: "甲", Content: "甲正文"},
+		{Dir: "inbox", Title: "乙", Content: "乙正文"},
+	})
+	if errs[0] != nil || errs[1] != nil {
+		t.Fatal(errs)
+	}
+	b2, errs := st.ImportNotes([]ImportNote{{Dir: "inbox", Title: "丙", Content: "丙正文"}})
+	if errs[0] != nil {
+		t.Fatal(errs[0])
+	}
+	// 收口前是倒的：丙 在最上面
+	before := st.mf.Folders["inbox"].Notes
+	if len(before) != 4 || before[0] != b2[0].ID {
+		t.Fatalf("before reorder = %v", before)
+	}
+
+	// 按导入顺序排到最前，旧笔记保持在其后；无效 / 重复 id 忽略
+	err := st.ReorderFolderNotes(map[string][]string{
+		"inbox": {b1[0].ID, "不存在", b1[1].ID, b1[0].ID, b2[0].ID},
+		"ghost": {oldNotes[0].ID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := st.mf.Folders["inbox"].Notes
+	want := []string{b1[0].ID, b1[1].ID, b2[0].ID, oldNotes[0].ID}
+	if !sameStrings(got, want) {
+		t.Fatalf("after reorder = %v, want %v", got, want)
+	}
+	// 再跑一次相同顺序不应产生变化（幂等）
+	if err := st.ReorderFolderNotes(map[string][]string{"inbox": want}); err != nil {
+		t.Fatal(err)
+	}
+	if !sameStrings(st.mf.Folders["inbox"].Notes, want) {
+		t.Fatalf("not idempotent: %v", st.mf.Folders["inbox"].Notes)
+	}
+	// 顺序落盘：重新打开后仍一致
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st2, err := Open(st.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st2.Close() }()
+	if !sameStrings(st2.mf.Folders["inbox"].Notes, want) {
+		t.Fatalf("order after reopen = %v, want %v", st2.mf.Folders["inbox"].Notes, want)
+	}
+}

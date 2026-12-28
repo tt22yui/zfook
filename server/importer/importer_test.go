@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -558,6 +559,110 @@ func TestPackageEntries(t *testing.T) {
 	}
 	if _, err := openPackage(bad); err == nil {
 		t.Fatal("expected error for non-cab data")
+	}
+}
+
+// TestOneOutputOrderFromTOC 验证按 one2html 目录页（<nav>）还原 OneNote 顺序：
+// 顶层目录页指向节，节目录页指向页面；深度优先展开即原顺序，目录页不导入。
+func TestOneOutputOrderFromTOC(t *testing.T) {
+	outDir := t.TempDir()
+	write := func(rel, html string) {
+		p := filepath.Join(outDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(html), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 顶层笔记本目录页：分区顺序是「乙节」在前、「组/甲节」在后
+	write("笔记本.html", `<html><body><nav><ul>
+<li><a href="%E7%AC%94%E8%AE%B0%E6%9C%AC\%E4%B9%99%E8%8A%82.html">乙节</a></li>
+<li><a href="%E7%AC%94%E8%AE%B0%E6%9C%AC\%E7%BB%84\%E7%94%B2%E8%8A%82.html">组/甲节</a></li>
+</ul></nav></body></html>`)
+	// 乙节目录页：页面顺序是「页二」在前、「页一」在后（字母序会反过来）
+	write("笔记本/乙节.html", `<html><body><nav><ul>
+<li><a href="%E4%B9%99%E8%8A%82\%E9%A1%B5%E4%BA%8C%2Ehtml">页二</a></li>
+<li><a href="%E4%B9%99%E8%8A%82\%E9%A1%B5%E4%B8%80%2Ehtml">页一</a></li>
+</ul></nav></body></html>`)
+	write("笔记本/乙节/页二.html", `<html><head><title>页二</title></head><body>二</body></html>`)
+	write("笔记本/乙节/页一.html", `<html><head><title>页一</title></head><body>一</body></html>`)
+	// 分组里的甲节目录页：href 相对该目录页所在目录
+	write("笔记本/组/甲节.html", `<html><body><nav><ul>
+<li><a href="%E7%94%B2%E8%8A%82/%E9%A1%B5%E7%94%B2.html">页甲</a></li>
+</ul></nav></body></html>`)
+	write("笔记本/组/甲节/页甲.html", `<html><head><title>页甲</title></head><body>甲</body></html>`)
+	// 目录页没覆盖到的页面：兜底排在最后
+	write("笔记本/乙节/孤页.html", `<html><head><title>孤页</title></head><body>孤</body></html>`)
+
+	var pages []onePageFile
+	err := filepath.WalkDir(outDir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.EqualFold(filepath.Ext(p), ".html") {
+			return nil
+		}
+		rel, rerr := filepath.Rel(outDir, p)
+		if rerr != nil {
+			return nil
+		}
+		rel = filepath.ToSlash(rel)
+		pages = append(pages, onePageFile{abs: p, rel: rel, key: strings.ToLower(rel)})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Slice(pages, func(i, j int) bool { return pages[i].rel < pages[j].rel })
+	rank, tocs := oneOutputOrder(pages)
+	sort.SliceStable(pages, func(i, j int) bool { return rank[pages[i].key] < rank[pages[j].key] })
+
+	for _, toc := range []string{"笔记本.html", "笔记本/乙节.html", "笔记本/组/甲节.html"} {
+		if !tocs[strings.ToLower(toc)] {
+			t.Errorf("TOC %q not detected", toc)
+		}
+	}
+	// 非目录页按 OneNote 顺序：乙节/页二 → 乙节/页一 → 组/甲节/页甲 → 未覆盖的孤页
+	var got []string
+	for _, pf := range pages {
+		if tocs[pf.key] {
+			continue
+		}
+		got = append(got, pf.rel)
+	}
+	want := []string{"笔记本/乙节/页二.html", "笔记本/乙节/页一.html", "笔记本/组/甲节/页甲.html", "笔记本/乙节/孤页.html"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("order = %v, want %v", got, want)
+	}
+}
+
+// TestCommitMultiBatchKeepsOrder 验证同一目录跨多批落盘后仍保持解析顺序（不是批序倒置）。
+func TestCommitMultiBatchKeepsOrder(t *testing.T) {
+	st := openStore(t)
+	parsedDir, items := parseFiles(t, map[string][]byte{
+		"a.md": []byte("# 一\n\n甲正文"),
+		"b.md": []byte("# 二\n\n乙正文"),
+		"c.md": []byte("# 三\n\n丙正文"),
+		"d.md": []byte("# 四\n\n丁正文"),
+		"e.md": []byte("# 五\n\n戊正文"),
+	}, "")
+	if err := Commit(st, parsedDir, items, CommitOptions{TargetDir: "inbox", Conflict: "rename"}, CommitHooks{BatchSize: 2}); err != nil {
+		t.Fatal(err)
+	}
+	var inbox *store.TreeNode
+	for _, n := range st.BuildTree("", "") {
+		if n.Path == "inbox" {
+			inbox = n
+			break
+		}
+	}
+	if inbox == nil {
+		t.Fatal("inbox not found")
+	}
+	var titles []string
+	for _, n := range inbox.Notes {
+		titles = append(titles, n.Title)
+	}
+	if got := strings.Join(titles, ","); got != "一,二,三,四,五" {
+		t.Fatalf("inbox order = %s, want 一,二,三,四,五", got)
 	}
 }
 

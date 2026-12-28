@@ -1,8 +1,10 @@
 package importer
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
@@ -97,6 +99,149 @@ func (s *parseSession) parseOne(rel, abs string) {
 	}
 }
 
+// onePageFile 是 one2html 输出目录里的一个 HTML 文件。
+type onePageFile struct {
+	abs string // 磁盘绝对路径
+	rel string // 相对输出根目录，/ 分隔
+	key string // rel 小写，用于与目录页 href（不区分大小写）匹配
+}
+
+// oneOutputOrder 从 one2html 产出的目录页（带 <nav> 的 HTML）提取 OneNote 原始顺序：
+// 返回每个页面 key 的顺序序号（越小越靠前），以及目录页集合。
+// 目录页里的 href 是相对该目录页所在目录的百分号编码路径（分隔符可能是 \），
+// 整本笔记本包的顶层目录页指向节目录页，节目录页再指向各页面，按链接深度优先展开即为原顺序。
+// 没被任何目录页覆盖到的页面按路径序排在最后。
+func oneOutputOrder(pages []onePageFile) (map[string]int, map[string]bool) {
+	tocs := map[string]bool{}
+	linksByTOC := map[string][]string{}
+	for _, pf := range pages {
+		raw, err := os.ReadFile(pf.abs)
+		if err != nil || !bytes.Contains(raw, []byte("<nav")) {
+			continue
+		}
+		doc, err := html.Parse(strings.NewReader(string(raw)))
+		if err != nil {
+			continue
+		}
+		hrefs, ok := oneNavLinks(doc)
+		if !ok {
+			continue
+		}
+		tocs[pf.key] = true
+		var links []string
+		for _, h := range hrefs {
+			if target := oneResolveLink(pf.rel, h); target != "" {
+				links = append(links, strings.ToLower(target))
+			}
+		}
+		linksByTOC[pf.key] = links
+	}
+
+	pageKeys := make(map[string]bool, len(pages))
+	for _, pf := range pages {
+		pageKeys[pf.key] = true
+	}
+	referenced := map[string]bool{}
+	for _, links := range linksByTOC {
+		for _, k := range links {
+			if tocs[k] {
+				referenced[k] = true
+			}
+		}
+	}
+	rank := make(map[string]int, len(pages))
+	next := 0
+	visited := map[string]bool{}
+	var walk func(tocKey string)
+	walk = func(tocKey string) {
+		if visited[tocKey] {
+			return
+		}
+		visited[tocKey] = true
+		for _, target := range linksByTOC[tocKey] {
+			if tocs[target] {
+				walk(target)
+				continue
+			}
+			if !pageKeys[target] {
+				continue
+			}
+			if _, done := rank[target]; !done {
+				rank[target] = next
+				next++
+			}
+		}
+	}
+	// 入口目录页：不被其它目录页指向的那些（正常只有顶层一个）；按路径序保证确定性
+	for _, pf := range pages {
+		if tocs[pf.key] && !referenced[pf.key] {
+			walk(pf.key)
+		}
+	}
+	// 兜底：目录页未覆盖的页面、以及目录页自身，按路径序补在末尾（目录页随后会被跳过）
+	for _, pf := range pages {
+		if _, ok := rank[pf.key]; ok {
+			continue
+		}
+		rank[pf.key] = next
+		next++
+	}
+	return rank, tocs
+}
+
+// oneNavLinks 取文档里第一个 <nav> 内所有 <a href> 的顺序；没有 <nav> 时 ok 为 false。
+func oneNavLinks(doc *html.Node) (hrefs []string, ok bool) {
+	nav := findHTMLNode(doc, "nav")
+	if nav == nil {
+		return nil, false
+	}
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		if n.Type == html.ElementNode && n.Data == "a" {
+			if h := strings.TrimSpace(attrVal(n, "href")); h != "" {
+				hrefs = append(hrefs, h)
+			}
+			return
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(nav)
+	return hrefs, true
+}
+
+// oneResolveLink 把目录页里的 href 解析成相对输出根目录的路径（/ 分隔）。
+// 解码百分号编码、把 \ 归一成 /，相对目录页所在目录拼接；越界或外部链接返回空。
+func oneResolveLink(tocRel, href string) string {
+	href = strings.TrimSpace(href)
+	if href == "" || strings.HasPrefix(href, "#") || strings.HasPrefix(href, "/") {
+		return ""
+	}
+	if i := strings.IndexAny(href, "?#"); i >= 0 {
+		href = href[:i]
+	}
+	if dec, err := url.PathUnescape(href); err == nil {
+		href = dec
+	}
+	if strings.Contains(href, "://") {
+		return ""
+	}
+	href = strings.ReplaceAll(href, "\\", "/")
+	if href == "" || strings.HasPrefix(href, "/") {
+		return ""
+	}
+	dir := path.Dir(tocRel)
+	if dir == "." {
+		dir = ""
+	}
+	target := path.Clean(path.Join(dir, href))
+	if target == "." || target == ".." || strings.HasPrefix(target, "../") {
+		return ""
+	}
+	return target
+}
+
 // sectionFileName 用包内条目名（去目录）作临时文件名：one2html 对没有内嵌显示名的节会用文件名兜底节名。
 func sectionFileName(entry string) string {
 	base := path.Base(strings.ReplaceAll(entry, "\\", "/"))
@@ -163,17 +308,26 @@ func (s *parseSession) convertOneFile(source, inputPath string, size int64) {
 		return
 	}
 
-	var pages []string
+	var pages []onePageFile
 	_ = filepath.WalkDir(outDir, func(p string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return nil
 		}
 		if strings.EqualFold(filepath.Ext(p), ".html") {
-			pages = append(pages, p)
+			rel, rerr := filepath.Rel(outDir, p)
+			if rerr != nil {
+				return nil
+			}
+			rel = filepath.ToSlash(rel)
+			pages = append(pages, onePageFile{abs: p, rel: rel, key: strings.ToLower(rel)})
 		}
 		return nil
 	})
-	sort.Strings(pages)
+	// 遍历顺序不稳定：先按路径排序作兜底，再按 one2html 目录页（<nav>）里的链接顺序重排，
+	// 还原 OneNote 里的分区 / 页面顺序（目录页本身不导入，只当顺序索引）。
+	sort.Slice(pages, func(i, j int) bool { return pages[i].rel < pages[j].rel })
+	rank, tocs := oneOutputOrder(pages)
+	sort.SliceStable(pages, func(i, j int) bool { return rank[pages[i].key] < rank[pages[j].key] })
 
 	// 附件 key 带本次输出目录名前缀（页面 HTML 里的图片 src 相对输出根目录）
 	runKey := path.Base(filepath.ToSlash(outDir))
@@ -202,13 +356,15 @@ func (s *parseSession) convertOneFile(source, inputPath string, size int64) {
 	}
 
 	before := len(s.items)
-	for _, p := range pages {
+	for _, pf := range pages {
 		if s.ctx.Err() != nil {
 			return
 		}
-		relHTML, _ := filepath.Rel(outDir, p)
-		relHTML = filepath.ToSlash(relHTML)
-		raw, err := os.ReadFile(p)
+		if tocs[pf.key] {
+			continue // TOC 页（节 / 笔记本目录页）只当顺序索引，不导入
+		}
+		relHTML := pf.rel
+		raw, err := os.ReadFile(pf.abs)
 		if err != nil {
 			continue
 		}

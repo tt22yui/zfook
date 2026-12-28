@@ -641,14 +641,16 @@ func (m *importManager) commitPhase(ctx context.Context, job *importJob, dir str
 	for _, r := range job.Results {
 		existing[r.Index] = true
 	}
+	prior := append([]importer.CommitResult(nil), job.Results...)
 	cerr := importer.Commit(m.s, parsed, items, importer.CommitOptions{
 		TargetDir: job.Options.TargetDir,
 		Conflict:  job.Options.Conflict,
 		KeepDirs:  job.Options.KeepDirs,
 		KeepMtime: job.Options.KeepMtime,
 	}, importer.CommitHooks{
-		Ctx:      ctx,
-		Existing: existing,
+		Ctx:          ctx,
+		Existing:     existing,
+		PriorResults: prior,
 		OnResults: func(rows []importer.CommitResult) {
 			// 每批结束无条件落盘：Commit 保证先回调 OnProgress 再回调 OnResults，
 			// 所以这里一次写入就把「进度 + 结果 + 汇总」同步推进到同一批的末尾。

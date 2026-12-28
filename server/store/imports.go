@@ -144,3 +144,69 @@ func (s *Store) ImportNotes(list []ImportNote) ([]*Note, []error) {
 	}
 	return notes, errs
 }
+
+// ReorderFolderNotes 把各目录里指定的笔记按给定顺序排到目录最前，其余笔记保持原有相对顺序。
+// 导入按批落盘时每批都会插到目录顶部（后一批会盖到前一批上面），同一目录跨多批时顺序会颠倒；
+// 落盘结束后用这里按解析顺序收口一次。不在该目录里的 id 与重复 id 忽略。
+func (s *Store) ReorderFolderNotes(orders map[string][]string) error {
+	if len(orders) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed := false
+	for dir, ids := range orders {
+		dirC, err := CleanDir(dir)
+		if err != nil {
+			continue
+		}
+		fe := s.mf.Folders[dirC]
+		if fe == nil || len(fe.Notes) == 0 || len(ids) == 0 {
+			continue
+		}
+		inDir := make(map[string]bool, len(fe.Notes))
+		for _, id := range fe.Notes {
+			inDir[id] = true
+		}
+		picked := make(map[string]bool, len(ids))
+		head := make([]string, 0, len(ids))
+		for _, id := range ids {
+			id = strings.TrimSpace(id)
+			if id == "" || picked[id] || !inDir[id] {
+				continue
+			}
+			picked[id] = true
+			head = append(head, id)
+		}
+		if len(head) == 0 {
+			continue
+		}
+		next := make([]string, 0, len(fe.Notes))
+		next = append(next, head...)
+		for _, id := range fe.Notes {
+			if !picked[id] {
+				next = append(next, id)
+			}
+		}
+		if !sameStrings(next, fe.Notes) {
+			fe.Notes = next
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return s.saveManifestLocked()
+}
+
+func sameStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
