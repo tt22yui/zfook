@@ -76,7 +76,7 @@ const targetNote = computed(() => {
   if (state.importSource === 'context') {
     return `来自目录右键「导入到此处…」：带入该目录 ${targetDir.value || '根目录'}。`
   }
-  return '左上方入口：默认导入到根目录（与 inbox、notes 平级）；带文件夹的按原文件夹名建顶层目录，散文件放进顶层「导入」目录。'
+  return '默认导入到根目录（与 inbox、notes 平级）：带文件夹的按原文件夹名建顶层目录，散文件放进顶层「导入」目录。'
 })
 
 /* ---------------- 选文件 ---------------- */
@@ -304,11 +304,13 @@ async function startImport() {
       >
         <!-- 目标位置：根目录（顶层）或指定文件夹 -->
         <div class="imp-target" id="impTargetInfo">
-          <span class="imp-target-lab">导入到</span>
-          <select id="impTarget" v-model="targetDir" class="imp-select imp-target-select" aria-label="导入到目录">
-            <option value="">根目录（顶层）</option>
-            <option v-for="d in dirOptions" :key="d" :value="d">{{ d }}</option>
-          </select>
+          <div class="imp-target-row">
+            <span class="imp-target-lab">导入到</span>
+            <select id="impTarget" v-model="targetDir" class="imp-select imp-target-select" aria-label="导入到目录">
+              <option value="">根目录（顶层）</option>
+              <option v-for="d in dirOptions" :key="d" :value="d">{{ d }}</option>
+            </select>
+          </div>
           <span class="imp-target-note" id="impTargetNote">{{ targetNote }}</span>
         </div>
 
@@ -331,10 +333,9 @@ async function startImport() {
             <button type="button" class="imp-link" id="impFolderBtn" @click="openFolderPicker">
               <svg class="i"><use href="#i-folder"></use></svg>选择文件夹
             </button>
-            <span class="grow"></span>
-            <span class="imp-pick-tip">按拖入的文件自动适配导入规则，无需选择类型</span>
           </div>
-          <div v-if="ignoredLocal" class="imp-empty-hint">已忽略 {{ ignoredLocal }} 个不支持的文件</div>
+          <div class="imp-hint" id="impPickHint">按拖入的文件自动适配导入规则，无需选择类型</div>
+          <div v-if="ignoredLocal" class="imp-hint" id="impIgnoredHint">已忽略 {{ ignoredLocal }} 个不支持的文件</div>
         </template>
 
         <!-- 已选：只报文件数与总大小（可展开看名字，不带类型标签） -->
@@ -363,8 +364,8 @@ async function startImport() {
                 <span class="sz">{{ fmtSize(p.file.size) }}</span>
               </div>
             </div>
-            <div v-if="!picked.length" class="imp-empty-hint">还需要至少选择一个笔记文件</div>
-            <div v-else-if="ignoredLocal" class="imp-empty-hint">已忽略 {{ ignoredLocal }} 个不支持的文件</div>
+            <div v-if="!picked.length" class="imp-hint imp-picked-hint">还需要至少选择一个笔记文件</div>
+            <div v-else-if="ignoredLocal" class="imp-hint imp-picked-hint">已忽略 {{ ignoredLocal }} 个不支持的文件</div>
           </div>
 
           <!-- 导入选项：两行直接可见、默认已选好 -->
@@ -424,7 +425,6 @@ async function startImport() {
       </div>
 
       <div class="imp-foot">
-        <span class="imp-foot-hint" id="impFootHint">{{ uploading ? '上传中请勿关闭窗口' : '上传成功后自动关闭；出错才在此提示' }}</span>
         <span class="grow"></span>
         <button type="button" class="plain-btn" id="impCancel" :disabled="uploading" @click="tryClose">
           {{ uploading ? '上传中…' : '取消' }}
