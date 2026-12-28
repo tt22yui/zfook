@@ -89,12 +89,28 @@ func Commit(st *store.Store, parsedDir string, items []ParsedItem, opt CommitOpt
 	if conflict != "skip" {
 		conflict = "rename"
 	}
+	// 目标位置：TargetDir 为空表示根目录（与 inbox / notes 平级的顶层）。
+	// 保留目录结构时按条目相对路径建顶层 / 子目录；没有文件夹段的散文件（以及取消保留目录结构时）
+	// 归入顶层「导入」目录，不直接挂在树根上（笔记必须属于某个目录）。
 	target, err := store.CleanDir(opt.TargetDir)
+	rootTarget := false
 	if err != nil || target == "" {
-		target = "inbox"
+		if strings.TrimSpace(opt.TargetDir) != "" {
+			return store.ErrInvalidDir
+		}
+		rootTarget = true
+		target = ""
 	}
-	if _, err := st.CreateDir(target); err != nil {
-		return err
+	if !rootTarget {
+		if _, err := st.CreateDir(target); err != nil {
+			return err
+		}
+	}
+	fallbackDir := func() string {
+		if rootTarget {
+			return "导入"
+		}
+		return target
 	}
 
 	// 目标目录下已有的标题（含子目录），用于重名判断
@@ -161,11 +177,18 @@ func Commit(st *store.Store, parsedDir string, items []ParsedItem, opt CommitOpt
 			done++
 			current = it.Title
 
-			dir := target
-			if opt.KeepDirs && it.Dir != "" {
-				// 目录非法（空段 / 隐藏目录等）时回退到目标目录本身
-				if d, derr := store.CleanDir(target + "/" + it.Dir); derr == nil {
-					dir = d
+			dir := fallbackDir()
+			if opt.KeepDirs && strings.TrimSpace(it.Dir) != "" {
+				rel := strings.Trim(strings.ReplaceAll(it.Dir, "\\", "/"), "/")
+				if rel != "" {
+					cand := rel
+					if !rootTarget {
+						cand = target + "/" + rel
+					}
+					// 目录非法（空段 / 隐藏目录等）时回退到默认落点
+					if d, derr := store.CleanDir(cand); derr == nil {
+						dir = d
+					}
 				}
 			}
 			content, rerr := readParsedNote(parsedDir, it.NoteFile)

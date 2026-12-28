@@ -1238,3 +1238,94 @@ func TestSearchLikeWildcardsLiteral(t *testing.T) {
 		t.Fatalf("search 100%%达成 = %d %+v err=%v", total, hits, err)
 	}
 }
+
+func TestTopLevelDirsAlongsideInboxNotes(t *testing.T) {
+	s := newTestStore(t)
+
+	// 导入生成的顶层目录与 inbox / notes 平级，追加在 Roots 末尾
+	if _, err := s.CreateDir("导入资料/例会"); err != nil {
+		t.Fatalf("CreateDir top-level nested: %v", err)
+	}
+	if _, err := s.CreateDir("导入"); err != nil {
+		t.Fatalf("CreateDir 导入: %v", err)
+	}
+	paths := s.AllDirs()
+	wantOrder := []string{"inbox", "notes", "导入资料", "导入资料/例会", "导入"}
+	if strings.Join(paths, ",") != strings.Join(wantOrder, ",") {
+		t.Fatalf("AllDirs = %v, want %v", paths, wantOrder)
+	}
+	roots := s.BuildTree("", "")
+	gotRoots := make([]string, 0, len(roots))
+	for _, r := range roots {
+		gotRoots = append(gotRoots, r.Path)
+	}
+	if strings.Join(gotRoots, ",") != "inbox,notes,导入资料,导入" {
+		t.Fatalf("BuildTree roots = %v", gotRoots)
+	}
+
+	// 笔记可以落在任意顶层目录及其子目录下
+	n, err := s.CreateNote("导入资料/例会", "例会正文", nil, "项目周会")
+	if err != nil {
+		t.Fatalf("CreateNote top-level: %v", err)
+	}
+	if n.Dir != "导入资料/例会" {
+		t.Fatalf("note dir = %q", n.Dir)
+	}
+	// 顶层目录可重命名（子树与笔记归属跟着搬）
+	if _, err := s.RenameDir("导入资料", "归档"); err != nil {
+		t.Fatalf("RenameDir top-level: %v", err)
+	}
+	got, err := s.ReadNote(n.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Dir != "归档/例会" {
+		t.Fatalf("note dir after rename = %q, want 归档/例会", got.Dir)
+	}
+	// 顶层目录可移动进 inbox（重新挂到 inbox 的 Dirs 下、Roots 里移除）
+	if np, err := s.MoveDir("归档", "inbox", 0); err != nil || np != "inbox/归档" {
+		t.Fatalf("MoveDir top-level -> inbox = %q, %v", np, err)
+	}
+	roots = s.BuildTree("", "")
+	gotRoots = gotRoots[:0]
+	for _, r := range roots {
+		gotRoots = append(gotRoots, r.Path)
+	}
+	if strings.Join(gotRoots, ",") != "inbox,notes,导入" {
+		t.Fatalf("BuildTree roots after move = %v", gotRoots)
+	}
+	// 空顶层目录可删除；内置根目录不可删
+	if err := s.DeleteDir("导入"); err != nil {
+		t.Fatalf("DeleteDir top-level empty: %v", err)
+	}
+	if err := s.DeleteDir("inbox"); err != ErrInvalidDir {
+		t.Fatalf("DeleteDir(inbox) = %v, want ErrInvalidDir", err)
+	}
+	// 非法顶层名仍拒绝
+	for _, bad := range []string{"../evil", ".hidden", "a//b"} {
+		if _, err := CleanDir(bad); err != ErrInvalidDir {
+			t.Fatalf("CleanDir(%q) = %v, want ErrInvalidDir", bad, err)
+		}
+	}
+}
+
+func TestLegacyManifestWithoutRootsLoadsExtraTopDirs(t *testing.T) {
+	dir := t.TempDir()
+	legacy := `{"version":1,"folders":{"inbox":{"dirs":[],"notes":[]},"notes":{"dirs":[],"notes":[]},"项目":{"dirs":["项目/子"],"notes":[]},"项目/子":{"dirs":[],"notes":[]}},"trash":{}}`
+	if err := os.WriteFile(filepath.Join(dir, "dirs.json"), []byte(legacy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open legacy manifest: %v", err)
+	}
+	t.Cleanup(func() { s.Close() })
+	paths := s.AllDirs()
+	joined := strings.Join(paths, ",")
+	if !strings.Contains(joined, "项目") || !strings.Contains(joined, "项目/子") {
+		t.Fatalf("AllDirs = %v, want 项目 preserved", paths)
+	}
+	if paths[0] != "inbox" || paths[1] != "notes" || paths[2] != "项目" {
+		t.Fatalf("AllDirs order = %v, want inbox,notes then 项目", paths)
+	}
+}

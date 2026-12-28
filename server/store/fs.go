@@ -179,7 +179,8 @@ func CleanID(id string) (string, error) {
 	return id, nil
 }
 
-// CleanDir 校验并归一化目录路径（inbox / notes 或 notes/a/b）。
+// CleanDir 校验并归一化目录路径。顶层目录不限 inbox / notes：
+// 导入生成的顶层目录（如「导入」「导入资料」）与它们平级；每段不允许空段 / . / .. / 隐藏名。
 func CleanDir(dir string) (string, error) {
 	dir = strings.TrimSpace(strings.ReplaceAll(dir, "\\", "/"))
 	dir = strings.Trim(dir, "/")
@@ -187,9 +188,6 @@ func CleanDir(dir string) (string, error) {
 		return "", ErrInvalidDir
 	}
 	parts := strings.Split(dir, "/")
-	if parts[0] != "inbox" && parts[0] != "notes" {
-		return "", ErrInvalidDir
-	}
 	for _, p := range parts {
 		if p == "" || p == "." || p == ".." || strings.HasPrefix(p, ".") {
 			return "", ErrInvalidDir
@@ -772,8 +770,14 @@ func (s *Store) AllDirs() []string {
 			}
 		}
 	}
-	walk("inbox")
-	walk("notes")
+	for _, r := range s.mf.Roots {
+		walk(r)
+	}
+	// 兼容：若 Roots 尚未初始化（极旧 manifest），仍保证 inbox / notes 被遍历到
+	if len(s.mf.Roots) == 0 {
+		walk("inbox")
+		walk("notes")
+	}
 	// 保险：理论上所有目录都可达，不可达的也按名字列出
 	rest := make([]string, 0)
 	for f := range s.mf.Folders {

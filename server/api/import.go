@@ -232,11 +232,15 @@ func (h *handler) importCreateJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 选项归一：目标目录非法回退 inbox；重名策略只有 rename / skip
-	if t, terr := store.CleanDir(opts.TargetDir); terr == nil && t != "" {
-		opts.TargetDir = t
-	} else {
-		opts.TargetDir = "inbox"
+	// 选项归一：targetDir 为空表示根目录（与 inbox / notes 平级的顶层）；
+	// 非空时必须是合法目录，非法回退 inbox；重名策略只有 rename / skip。
+	opts.TargetDir = strings.Trim(strings.ReplaceAll(strings.TrimSpace(opts.TargetDir), "\\", "/"), "/")
+	if opts.TargetDir != "" {
+		if t, terr := store.CleanDir(opts.TargetDir); terr == nil && t != "" {
+			opts.TargetDir = t
+		} else {
+			opts.TargetDir = "inbox"
+		}
 	}
 	if opts.Conflict != "skip" {
 		opts.Conflict = "rename"

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import {
+  clearCurrentNote,
   createDir,
   expandPath,
   foldAll,
@@ -22,6 +23,7 @@ import {
   phaseLabel,
   restoreImportBackground,
   togglePanel,
+  undoBgJob,
 } from '../lib/importBg'
 import NoteTree from './NoteTree.vue'
 
@@ -161,11 +163,14 @@ const btnTitle = computed(() => {
   }
   if (btnState.value === 'done') return '导入完成 · 目录已自动刷新'
   if (isBgBusy()) return '正在转入后台…'
-  return '导入笔记（→ 根目录 inbox）'
+  return '导入笔记（→ 根目录）'
 })
 
 const panelMeta = computed(() => {
-  const dir = importBg.targetDir || 'inbox'
+  const dir = importBg.targetDir || '根目录'
+  if (importBg.phase === 'done') {
+    return `${dir} · 已导入 ${importBg.job?.summary?.imported ?? 0} 篇 · 目录已刷新`
+  }
   const status = importBg.job?.status || ''
   const p = importBg.job?.progress
   const total = p?.total || 0
@@ -174,23 +179,42 @@ const panelMeta = computed(() => {
   return `${dir} · ${importBg.cancelling ? '取消中' : phaseLabel(status)}${detail}`
 })
 
-const pctText = computed(() => Math.round(importBg.pct) + '%')
+const pctText = computed(() => (importBg.phase === 'done' ? '完成' : Math.round(importBg.pct) + '%'))
 
 function onImportClick() {
-  // 后台导入中：点按钮开关任务小面板
-  if (importBg.phase === 'bg') {
+  // 后台导入中 / 完成态：点按钮开关任务小面板（完成态里可看本次结果并撤销）
+  if (importBg.phase === 'bg' || importBg.phase === 'done') {
     syncAnchor()
     togglePanel()
     return
   }
   // 上传中 / 飞入途中：通道已占用，按钮先不响应（互斥）
   if (importBg.phase === 'upload' || importBg.phase === 'fly') return
-  // 空闲 / 完成态：打开导入弹窗（完成态会直接落在结果页）
+  // 空闲：打开导入弹窗（单页；上传成功自动关闭转后台）
   openImport()
 }
 
 async function onCancelBg() {
   await cancelBg()
+}
+
+const undoing = ref(false)
+
+/** 完成态小面板：撤销本次导入（新建笔记整体移入回收站并刷新目录） */
+async function onUndoBg() {
+  if (undoing.value) return
+  undoing.value = true
+  try {
+    const r = await undoBgJob()
+    const currentId = state.note?.id || ''
+    if (currentId && (r.ids || []).includes(currentId)) clearCurrentNote()
+    await Promise.all([refreshTree().catch(() => {}), refreshTrash().catch(() => {})])
+    toast(`已撤销本次导入，${r.trashed} 篇笔记已移入回收站`)
+  } catch (e: any) {
+    toast('撤销失败：' + (e?.message || e))
+  } finally {
+    undoing.value = false
+  }
 }
 
 function onPanelClose() {
@@ -372,8 +396,15 @@ watch(
   () => {
     const ev = importBg.event
     if (ev.kind === 'done') {
-      const dir = (ev.dir || 'inbox').trim() || 'inbox'
-      expandPath(dir)
+      const dir = (ev.dir || '').trim()
+      if (dir) expandPath(dir)
+      // 根目录导入（dir 为空）：展开了哪些顶层目录由本次结果决定，逐个展开（含顶层目录本身）
+      for (const r of importBg.job?.results || []) {
+        if (r.status !== 'created' || !r.dir) continue
+        const segs = r.dir.split('/')
+        expandPath(segs[0])
+        expandPath(r.dir)
+      }
       persistPrefs()
       void refreshTree().catch(() => {})
       void refreshTrash().catch(() => {})
@@ -486,8 +517,8 @@ onBeforeUnmount(() => {
       @mousedown.stop
     >
       <div class="p-head">
-        <span class="p-dot"></span>
-        <span class="p-title">后台导入</span>
+        <span class="p-dot" :class="{ ok: importBg.phase === 'done' }"></span>
+        <span class="p-title">{{ importBg.phase === 'done' ? '导入完成' : '后台导入' }}</span>
         <span class="p-pct" id="impPanelPct">{{ pctText }}</span>
         <button class="p-x" type="button" title="收起" aria-label="收起" @click.stop="onPanelClose">
           <svg class="i"><use href="#i-x"></use></svg>
@@ -501,6 +532,7 @@ onBeforeUnmount(() => {
       </div>
       <div class="p-foot">
         <button
+          v-if="importBg.phase !== 'done'"
           class="plain-btn p-cancel"
           type="button"
           id="impPanelCancel"
@@ -509,7 +541,17 @@ onBeforeUnmount(() => {
         >
           {{ importBg.cancelling ? '取消中…' : '取消任务' }}
         </button>
-        <span class="p-tip">同时仅 1 个任务</span>
+        <button
+          v-else
+          class="plain-btn p-cancel"
+          type="button"
+          id="impPanelUndo"
+          :disabled="undoing"
+          @click.stop="onUndoBg"
+        >
+          {{ undoing ? '撤销中…' : '撤销本次导入' }}
+        </button>
+        <span class="p-tip">{{ importBg.phase === 'done' ? '已自动刷新目录' : '同时仅 1 个任务' }}</span>
       </div>
     </div>
 

@@ -41,7 +41,10 @@ type trashEntry struct {
 // manifest 是 /data/dirs.json 的结构：目录树、目录顺序、笔记顺序与回收站归属的唯一真相源。
 // 笔记文件本身只存内容与 tags/created/updated/deleted。
 type manifest struct {
-	Version int                     `json:"version"`
+	Version int `json:"version"`
+	// Roots 是顶层目录顺序：inbox、notes 固定在前，导入生成的顶层目录（如「导入」「导入资料」）
+	// 追加在后，与它们平级。Folders 里所有目录仍按完整路径平铺存放。
+	Roots   []string                `json:"roots,omitempty"`
 	Folders map[string]*folderEntry `json:"folders"`
 	Trash   map[string]*trashEntry  `json:"trash,omitempty"`
 }
@@ -49,6 +52,7 @@ type manifest struct {
 func newManifest() *manifest {
 	return &manifest{
 		Version: 1,
+		Roots:   []string{"inbox", "notes"},
 		Folders: map[string]*folderEntry{
 			"inbox": {Dirs: []string{}, Notes: []string{}},
 			"notes": {Dirs: []string{}, Notes: []string{}},
@@ -57,7 +61,11 @@ func newManifest() *manifest {
 	}
 }
 
+// isRootDir 内置顶层目录（inbox / notes）：不可重命名、删除或移动。
 func isRootDir(d string) bool { return d == "inbox" || d == "notes" }
+
+// isTopDir 是否为顶层目录路径（含 inbox / notes 与导入创建的顶层目录）。
+func isTopDir(d string) bool { return d != "" && !strings.Contains(d, "/") }
 
 // validFolderPath 要求路径是规范化的 CleanDir 结果。
 func validFolderPath(p string) bool {
@@ -80,29 +88,32 @@ func (m *manifest) folderFor(id string) string {
 	return "inbox"
 }
 
-// ensureFolderEntryLocked 确保目录及其所有祖先在 manifest 里存在；新建的子目录追加到父目录末尾。
+// ensureFolderEntryLocked 确保目录及其所有祖先在 manifest 里存在；
+// 新建的子目录追加到父目录末尾，新建的顶层目录追加到 Roots 末尾。
 func (s *Store) ensureFolderEntryLocked(path string) (bool, error) {
 	clean, err := CleanDir(path)
 	if err != nil {
 		return false, err
 	}
-	changed := false
 	if _, ok := s.mf.Folders[clean]; ok {
 		return false, nil
 	}
-	if !isRootDir(clean) {
-		parent := dirOf(clean)
-		if c, err := s.ensureFolderEntryLocked(parent); err != nil {
-			return false, err
-		} else if c {
-			changed = true
+	if isTopDir(clean) {
+		if !containsStr(s.mf.Roots, clean) {
+			s.mf.Roots = append(s.mf.Roots, clean)
 		}
-		if pe := s.mf.Folders[parent]; pe != nil && !containsStr(pe.Dirs, clean) {
-			pe.Dirs = append(pe.Dirs, clean)
-		}
+		s.mf.Folders[clean] = &folderEntry{Dirs: []string{}, Notes: []string{}}
+		return true, nil
+	}
+	parent := dirOf(clean)
+	if _, err := s.ensureFolderEntryLocked(parent); err != nil {
+		return false, err
+	}
+	if pe := s.mf.Folders[parent]; pe != nil && !containsStr(pe.Dirs, clean) {
+		pe.Dirs = append(pe.Dirs, clean)
 	}
 	s.mf.Folders[clean] = &folderEntry{Dirs: []string{}, Notes: []string{}}
-	return true || changed, nil
+	return true, nil
 }
 
 func containsStr(list []string, v string) bool {
@@ -276,7 +287,7 @@ func (s *Store) reconcileLocked() bool {
 	mf := s.mf
 	changed := false
 
-	// 1. 顶层目录必须存在
+	// 1. 内置顶层目录必须存在
 	for _, r := range []string{"inbox", "notes"} {
 		if _, ok := mf.Folders[r]; !ok {
 			mf.Folders[r] = &folderEntry{Dirs: []string{}, Notes: []string{}}
@@ -293,7 +304,7 @@ func (s *Store) reconcileLocked() bool {
 	}
 	keys := sortedKeys(mf.Folders)
 	for _, f := range keys {
-		if isRootDir(f) {
+		if isTopDir(f) {
 			continue
 		}
 		parent := dirOf(f)
@@ -302,6 +313,52 @@ func (s *Store) reconcileLocked() bool {
 				changed = true
 			}
 		}
+	}
+
+	// 2b. 顶层目录顺序：inbox、notes 固定在最前，其余顶层目录（导入生成）保留自定义顺序、缺的按名字补末尾
+	newRoots := make([]string, 0, len(mf.Roots)+2)
+	seenRoots := map[string]bool{}
+	for _, r := range mf.Roots {
+		if !isTopDir(r) || seenRoots[r] {
+			changed = true
+			continue
+		}
+		if _, ok := mf.Folders[r]; !ok {
+			changed = true
+			continue
+		}
+		seenRoots[r] = true
+		newRoots = append(newRoots, r)
+	}
+	// inbox / notes 必须在前两个位置
+	ordered := make([]string, 0, len(newRoots)+2)
+	for _, r := range []string{"inbox", "notes"} {
+		ordered = append(ordered, r)
+		if !seenRoots[r] {
+			seenRoots[r] = true
+			changed = true
+		}
+	}
+	for _, r := range newRoots {
+		if !isRootDir(r) {
+			ordered = append(ordered, r)
+		}
+	}
+	extra := make([]string, 0)
+	for f := range mf.Folders {
+		if isTopDir(f) && !seenRoots[f] {
+			extra = append(extra, f)
+		}
+	}
+	sort.Strings(extra)
+	for _, r := range extra {
+		seenRoots[r] = true
+		ordered = append(ordered, r)
+		changed = true
+	}
+	if !strSliceEqual(ordered, mf.Roots) {
+		mf.Roots = ordered
+		changed = true
 	}
 
 	// 3. 每个目录的 Dirs 必须恰好列出其直接子目录（保序，缺的按名字补到末尾）
@@ -368,8 +425,9 @@ func (s *Store) reconcileLocked() bool {
 			walk(c)
 		}
 	}
-	walk("inbox")
-	walk("notes")
+	for _, r := range mf.Roots {
+		walk(r)
+	}
 	// 理论上所有目录都可达；保险起见给不可达目录里的笔记也留个去处
 	for _, f := range sortedKeys(mf.Folders) {
 		if !visitedFolders[f] {
@@ -429,6 +487,11 @@ func folderInManifest(mf *manifest, path string) bool {
 // rewriteSubtreeLocked 把目录 from 及其整个子树的完整路径前缀改成 to（含 Dirs 引用与回收站归属）。
 func (s *Store) rewriteSubtreeLocked(from, to string) {
 	mf := s.mf
+	for i, r := range mf.Roots {
+		if r == from || strings.HasPrefix(r, from+"/") {
+			mf.Roots[i] = to + strings.TrimPrefix(r, from)
+		}
+	}
 	keys := make([]string, 0)
 	for f := range mf.Folders {
 		if f == from || strings.HasPrefix(f, from+"/") {
@@ -604,7 +667,9 @@ func (s *Store) DeleteDir(dir string) error {
 	if len(fe.Notes) > 0 || len(fe.Dirs) > 0 {
 		return ErrDirNotEmpty
 	}
-	if pe := s.mf.Folders[dirOf(dirC)]; pe != nil {
+	if isTopDir(dirC) {
+		s.mf.Roots, _ = removeStr(s.mf.Roots, dirC)
+	} else if pe := s.mf.Folders[dirOf(dirC)]; pe != nil {
 		pe.Dirs, _ = removeStr(pe.Dirs, dirC)
 	}
 	delete(s.mf.Folders, dirC)
@@ -652,7 +717,9 @@ func (s *Store) MoveDir(path, parent string, index int) (string, error) {
 	if _, exists := s.mf.Folders[newPath]; exists {
 		return "", ErrConflict
 	}
-	if oe := s.mf.Folders[oldParent]; oe != nil {
+	if oldParent == "" {
+		s.mf.Roots, _ = removeStr(s.mf.Roots, pathC)
+	} else if oe := s.mf.Folders[oldParent]; oe != nil {
 		oe.Dirs, _ = removeStr(oe.Dirs, pathC)
 	}
 	s.rewriteSubtreeLocked(pathC, newPath)

@@ -3291,8 +3291,8 @@ async function main() {
     });
   const toastText = () => page.evaluate(() => (document.querySelector('#toast')?.textContent || '').trim());
 
-  // [17] 导入笔记（Markdown / TXT）：上传即自动转后台 + 自动刷新展开 + 重名策略 + 撤销 + 需求 4 目标目录归属
-  console.log('\n[17] 导入笔记（OneNote / Markdown / TXT）+ 上传完自动转后台');
+  // [17] 导入笔记：单页（不区分格式）+ 上传成功自动关闭 + 根目录/右键入口 + 后台自动完成 + 撤销
+  console.log('\n[17] 导入笔记（单页 / 根目录与右键入口 / 自动转后台 / 撤销）');
   {
     const os = require('os');
     const path = require('path');
@@ -3304,7 +3304,7 @@ async function main() {
     fs.writeFileSync(path.join(impDir, 'b.md'), mdB);
     fs.writeFileSync(path.join(impDir, 't.txt'), txt);
 
-    // 需求 4：先把左侧选中目录切到别处，验证顶部入口仍固定导到 inbox
+    // 先把左侧选中目录切到别处，验证左上方入口仍默认导到根目录（与 inbox、notes 平级）
     const selDir = 'inbox/导入时选中的目录';
     await page.evaluate(async (p) => {
       await fetch('/api/dirs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: p }) });
@@ -3316,41 +3316,74 @@ async function main() {
       4000
     );
     const dirBefore = await page.evaluate(async () => (await (await fetch('/api/ui')).json()).dir);
+    const inboxBefore = await page.evaluate(async () => {
+      const tree = await fetch('/api/tree').then((r) => r.json());
+      const inbox = (tree.roots || []).find((r) => r.path === 'inbox');
+      return { notes: (inbox?.notes || []).length, dirs: (inbox?.dirs || []).length };
+    });
 
     await page.click('#importBtn');
     await page.waitForTimeout(150);
     check('导入弹窗从侧栏按钮打开', await page.locator('#importOverlay.open').isVisible());
-    check('未选文件时开始导入禁用', await page.locator('#impNext').isDisabled());
+    check(
+      '单页弹窗：没有步骤条 / 没有格式卡片',
+      (await page.locator('#importDlg .imp-steps').count()) === 0 && (await page.locator('#importDlg .imp-src').count()) === 0
+    );
+    check('未选文件时上传禁用', await page.locator('#impNext').isDisabled());
     const targetInfo = await page.evaluate(() => ({
-      dir: (document.querySelector('#impTargetDir')?.textContent || '').trim(),
+      value: document.querySelector('#impTarget')?.value ?? null,
+      label: document.querySelector('#impTarget')?.selectedOptions?.[0]?.textContent?.trim() || '',
       note: (document.querySelector('#impTargetNote')?.textContent || '').trim(),
     }));
     check(
-      '需求 4：顶部导入固定导到根目录 inbox（不跟随左侧选中目录）',
+      '左上方入口默认根目录（与 inbox、notes 平级，不跟随左侧选中目录）',
       dirBefore === selDir &&
-        targetInfo.dir === 'inbox' &&
-        targetInfo.note.includes('固定导入到根目录 inbox') &&
-        targetInfo.note.includes('不再跟随左侧当前选中目录'),
+        targetInfo.value === '' &&
+        targetInfo.label.includes('根目录') &&
+        targetInfo.note.includes('根目录') &&
+        targetInfo.note.includes('平级'),
       { dirBefore, targetInfo }
     );
+    check('主按钮文案为「上传」', (await page.locator('#impNext').innerText()).trim() === '上传');
+
     await page.setInputFiles('#importDlg input[data-imp-file]', [path.join(impDir, 'a.md'), path.join(impDir, 'b.md'), path.join(impDir, 't.txt')]);
     await page.waitForTimeout(120);
-    check('已选文件列出 3 个', (await page.locator('#impPickedList .imp-frow').count()) === 3);
-    const chips = await page.locator('#importDlg .imp-chip').allInnerTexts();
-    check('按扩展名自动识别格式（Markdown 2 / TXT 1）', chips.some((t) => t.includes('Markdown') && t.includes('2')) && chips.some((t) => t.includes('TXT') && t.includes('1')), chips);
+    const sumInfo = await page.evaluate(() => ({
+      count: (document.querySelector('#impPickedCount')?.textContent || '').trim(),
+      size: (document.querySelector('#impPickedSize')?.textContent || '').trim(),
+      chips: document.querySelectorAll('#importDlg .imp-chip').length,
+      listVisible: !!document.querySelector('#impPickedList'),
+      optionsVisible: !!document.querySelector('#importDlg .imp-opts'),
+      dirsChecked: document.querySelector('#impKeepDirs')?.checked,
+      timeChecked: document.querySelector('#impKeepMtime')?.checked,
+      radios: document.querySelectorAll('#importDlg input[type="radio"][name="impConflict"]').length,
+    }));
     check(
-      '第 1 步就给出导入选项（目标目录 / 重名策略 / 保留结构 / 保留时间）',
-      (await page.locator('#impTarget').isVisible()) &&
-        (await page.locator('#importDlg input[type="radio"][value="skip"]').isVisible()) &&
-        (await page.locator('#importDlg input[type="checkbox"]').count()) === 2
+      '已选只报文件数与总大小（不分类、无格式芯片）',
+      sumInfo.count === '3' && /^[\d.]+ (B|KB|MB)$/.test(sumInfo.size) && sumInfo.chips === 0 && sumInfo.listVisible === false,
+      sumInfo
     );
-    check('第 1 步主按钮文案为「开始导入」', (await page.locator('#impNext').innerText()).trim() === '开始导入');
+    check(
+      '导入选项两行常显且默认已选好（重名 / 保留目录结构 / 保留修改时间）',
+      sumInfo.optionsVisible && sumInfo.dirsChecked === true && sumInfo.timeChecked === true && sumInfo.radios === 2,
+      sumInfo
+    );
+    await page.click('#impPickedToggle');
+    await page.waitForTimeout(120);
+    const rows = await page.locator('#impPickedList .imp-picked-f').count();
+    const rowText = await page.locator('#impPickedList').innerText();
+    check(
+      '展开列表只显示文件名与大小（无类型标签 / 解析方式）',
+      rows === 3 && rowText.includes('a.md') && !rowText.includes('将按') && !rowText.includes('Markdown 解析') && !rowText.includes('TXT 解析'),
+      { rows, rowText }
+    );
+
     await page.click('#impNext');
-    // 需求 5：上传 0→100% 后自动关闭弹窗并转后台，不再需要用户点「后台运行」
     const autoClosed = await waitUntil(async () => !(await page.locator('#importOverlay.open').isVisible()), 10000);
-    check('上传完成自动关闭弹窗（无需用户点「后台运行」）', autoClosed);
-    check('第 2 步不再有「后台运行」确认按钮（DOM 无 #impRunBg）', (await page.locator('#impRunBg').count()) === 0);
-    // 后台任务完成：按钮进完成态 + 目录树自动刷新并展开目标目录（不用点「完成」）
+    check(
+      '上传成功自动关闭弹窗（没有成功页 / 结果页）',
+      autoClosed && (await page.locator('#impDoneSummary').count()) === 0 && (await page.locator('#impResultList').count()) === 0
+    );
     await waitUntil(async () => (await btnPhase()).state === 'done', 20000, 40);
     const doneBtn = await btnPhase();
     const doneBubble = ((await page.locator('#impBubble').textContent()) || '').trim();
@@ -3363,32 +3396,66 @@ async function main() {
       async () =>
         await page.evaluate(() => {
           const t = document.querySelector('#tree').innerText;
-          const open = document.querySelector('.tree-dir[data-dir="inbox"] .caret')?.getAttribute('aria-expanded');
+          const rootDir = document.querySelector('.tree-dir[data-dir="导入"]');
+          const open = rootDir?.querySelector('.caret')?.getAttribute('aria-expanded');
           return t.includes('导入测试A') && t.includes('导入测试B') && t.includes('导入测试TXT') && open === 'true';
         }),
       8000
     );
-    check('后台完成自动刷新目录树并展开目标目录（新笔记可见，无需确认）', treeAuto, await page.evaluate(() => document.querySelector('#tree').innerText.slice(0, 200)));
-    // 完成态里点导入按钮 = 查看结果页（撤销入口保留）
+    check('根目录导入：散文件进顶层「导入」目录并自动展开显示新笔记（无需确认）', treeAuto, await page.evaluate(() => document.querySelector('#tree').innerText.slice(0, 300)));
+    const afterTree = await page.evaluate(async () => {
+      const tree = await fetch('/api/tree').then((r) => r.json());
+      const roots = (tree.roots || []).map((r) => r.path);
+      const inbox = (tree.roots || []).find((r) => r.path === 'inbox');
+      const imp = (tree.roots || []).find((r) => r.path === '导入');
+      return { roots, inboxNotes: (inbox?.notes || []).length, inboxDirs: (inbox?.dirs || []).length, impNotes: (imp?.notes || []).length };
+    });
+    check(
+      '根目录导入落顶层「导入」目录（与 inbox、notes 平级），inbox 不被写入',
+      afterTree.roots.slice(0, 2).join(',') === 'inbox,notes' &&
+        afterTree.roots.includes('导入') &&
+        afterTree.impNotes === 3 &&
+        afterTree.inboxNotes === inboxBefore.notes &&
+        afterTree.inboxDirs === inboxBefore.dirs,
+      { afterTree, inboxBefore }
+    );
+    // 完成态点导入按钮 = 打开小面板（可看本次结果并撤销）
     await page.click('#importBtn');
-    await page.waitForSelector('#impResultList', { timeout: 8000 });
-    await page.waitForTimeout(200);
-    const doneText = (await page.locator('#impDoneSummary').innerText()).replace(/\s+/g, ' ');
-    check('后台自动导入完成 3 篇', doneText.includes('已导入 3 篇'), doneText);
-    check('结果页保留撤销本次导入入口', (await page.locator('#impUndo').isVisible()));
+    await page.waitForTimeout(280);
+    const panelDone = await page.evaluate(() => {
+      const el = document.querySelector('#impPanel');
+      const cs = el ? getComputedStyle(el) : null;
+      return {
+        visible: !!el && cs.visibility === 'visible' && cs.opacity === '1',
+        title: (el?.querySelector('.p-title')?.textContent || '').trim(),
+        pct: (el?.querySelector('#impPanelPct')?.textContent || '').trim(),
+        meta: (el?.querySelector('#impPanelMeta')?.textContent || '').trim(),
+        undo: !!el?.querySelector('#impPanelUndo'),
+        cancel: !!el?.querySelector('#impPanelCancel'),
+      };
+    });
+    check(
+      '完成态小面板：导入完成 + 已导入 3 篇 + 撤销本次导入',
+      panelDone.visible && panelDone.title.includes('导入完成') && panelDone.pct === '完成' && panelDone.meta.includes('已导入 3 篇') && panelDone.undo && !panelDone.cancel,
+      panelDone
+    );
     const noteA = await page.evaluate(async () => {
       const tree = await fetch('/api/tree').then((r) => r.json());
-      const inbox = (tree.roots || []).find((r) => r.path === 'inbox');
-      const hit = (inbox?.notes || []).find((n) => n.title === '导入测试A');
+      const imp = (tree.roots || []).find((r) => r.path === '导入');
+      const hit = (imp?.notes || []).find((n) => n.title === '导入测试A');
       return hit ? (await fetch('/api/notes/' + hit.id)).json() : null;
     });
     check('Markdown front matter title/tags 保留', !!noteA && noteA.title === '导入测试A' && (noteA.tags || []).includes('导入') && noteA.content.includes('# 第一章'), noteA);
-    await page.click('#impDone');
+    // 再点导入按钮收起面板（完成态静默复位）
+    await page.click('#importBtn');
+    await page.waitForTimeout(260);
+    check('再点导入按钮收起面板', (await page.evaluate(() => getComputedStyle(document.querySelector('#impPanel')).visibility)) === 'hidden');
     await waitUntil(async () => (await btnPhase()).phase === 'idle', 4000);
 
     // 再次导入同名 txt：重名策略选「跳过」
     await page.click('#importBtn');
     await page.waitForTimeout(180);
+    check('重新打开弹窗回到干净的单页（已选文件已清空）', (await page.locator('#impPick').isVisible()) && (await page.locator('#impNext').innerText()).trim() === '上传');
     await page.setInputFiles('#importDlg input[data-imp-file]', path.join(impDir, 't.txt'));
     await page.waitForTimeout(100);
     await page.locator('#importDlg input[type="radio"][value="skip"]').check();
@@ -3396,39 +3463,35 @@ async function main() {
     await waitUntil(async () => !(await page.locator('#importOverlay.open').isVisible()), 10000);
     await waitUntil(async () => (await btnPhase()).state === 'done', 20000, 40);
     await page.click('#importBtn');
-    await page.waitForSelector('#impResultList', { timeout: 8000 });
-    await page.waitForTimeout(200);
-    const skipText = (await page.locator('#impDoneSummary').innerText()).replace(/\s+/g, ' ');
-    check('重名跳过：跳过 1 篇', skipText.includes('跳过 1 篇') && skipText.includes('已导入 0 篇'), skipText);
-    check('跳过条目给出原因', (await page.locator('#impResultList').innerText()).includes('已存在同名笔记'));
+    await page.waitForTimeout(280);
+    const skipMeta = (await page.locator('#impPanelMeta').innerText()).trim();
+    const txtCount = await page.evaluate(() => (document.querySelector('#tree').innerText.match(/导入测试TXT/g) || []).length);
+    check('重名跳过：已导入 0 篇，目录里没有重复的导入测试TXT', skipMeta.includes('已导入 0 篇') && txtCount === 1, { skipMeta, txtCount });
+    await page.click('#importBtn');
+    await waitUntil(async () => (await btnPhase()).phase === 'idle', 4000);
 
-    // 再导入一批（第 3 步 → 第 1 步），这次重名策略用「自动加序号」
-    await page.click('#impAgain');
-    await page.waitForTimeout(200);
-    check(
-      '再导入一批回到第 1 步（已选文件已清空）',
-      (await page.locator('#impPick').isVisible()) && (await page.locator('#impNext').innerText()).trim() === '开始导入'
-    );
+    // 再导入同名 txt：自动加序号（默认）
+    await page.click('#importBtn');
+    await page.waitForTimeout(180);
     await page.setInputFiles('#importDlg input[data-imp-file]', path.join(impDir, 't.txt'));
     await page.waitForTimeout(100);
-    await page.locator('#importDlg input[type="radio"][value="rename"]').check();
     await page.click('#impNext');
     await waitUntil(async () => !(await page.locator('#importOverlay.open').isVisible()), 10000);
     await waitUntil(async () => (await btnPhase()).state === 'done', 20000, 40);
     await page.click('#importBtn');
-    await page.waitForSelector('#impResultList', { timeout: 8000 });
-    await page.waitForTimeout(200);
-    check('导入后标题自动加序号', (await page.locator('#impResultList').innerText()).includes('导入测试TXT (2)'));
-    await page.click('#impUndo');
+    await page.waitForTimeout(280);
+    const renameMeta = (await page.locator('#impPanelMeta').innerText()).trim();
+    check('导入后标题自动加序号（导入测试TXT (2)）', renameMeta.includes('已导入 1 篇') && (await page.locator('#tree').innerText()).includes('导入测试TXT (2)'), renameMeta);
+    await page.click('#impPanelUndo');
     await page.waitForFunction(() => !document.querySelector('#tree').innerText.includes('导入测试TXT (2)'), null, { timeout: 10000 }).catch(() => {});
     check('撤销本次导入：笔记移入回收站', !(await page.locator('#tree').innerText()).includes('导入测试TXT (2)'));
-    await page.click('#impDone');
+    check('撤销后 Toast 提示', (await toastText()).includes('已撤销本次导入'));
     await waitUntil(async () => (await btnPhase()).phase === 'idle', 4000);
 
-    // 断线恢复：先把目录全部折叠，后台任务完成后目标目录应自动展开让新笔记可见
+    // 断线恢复：先把目录全部折叠，后台任务完成后顶层目标目录应自动展开让新笔记可见
     await page.click('#foldAllBtn');
     await page.waitForTimeout(250);
-    const foldedBeforeImport = await page.evaluate(() => document.querySelector('.tree-dir[data-dir="inbox"] .caret')?.getAttribute('aria-expanded'));
+    const foldedBeforeImport = await page.evaluate(() => document.querySelector('.tree-dir[data-dir="导入"] .caret')?.getAttribute('aria-expanded'));
     check('导入前目录处于折叠态', foldedBeforeImport === 'false', foldedBeforeImport);
     await page.click('#importBtn');
     await page.waitForTimeout(180);
@@ -3441,26 +3504,31 @@ async function main() {
       async () =>
         await page.evaluate(() => {
           const t = document.querySelector('#tree').innerText;
-          const open = document.querySelector('.tree-dir[data-dir="inbox"] .caret')?.getAttribute('aria-expanded');
+          const open = document.querySelector('.tree-dir[data-dir="导入"] .caret')?.getAttribute('aria-expanded');
           return t.includes('导入测试A (2)') && open === 'true';
         }),
       8000
     );
     check('后台任务结束后新笔记进目录树（弹窗全程关闭）', importTree);
     check(
-      '导入完成后目标目录折叠态被自动展开（新笔记可见）',
-      (await page.evaluate(() => document.querySelector('.tree-dir[data-dir="inbox"] .caret')?.getAttribute('aria-expanded'))) === 'true'
+      '导入完成后顶层目录折叠态被自动展开（新笔记可见）',
+      (await page.evaluate(() => document.querySelector('.tree-dir[data-dir="导入"] .caret')?.getAttribute('aria-expanded'))) === 'true'
     );
     await waitUntil(async () => (await btnPhase()).phase === 'idle', 4000);
 
-    // 目录右键「导入到此处…」入口：打开弹窗（带入该目录）并取消
+    // 目录右键「导入到此处…」入口：默认带入该目录并取消
     await page.click('.tree-dir[data-dir="inbox"]', { button: 'right' });
     await page.waitForTimeout(150);
     await page.click('#noteCtx [data-act="import"]');
     await page.waitForTimeout(250);
     check('目录右键入口打开导入弹窗', await page.locator('#importOverlay.open').isVisible());
     const ctxNote = (await page.locator('#impTargetNote').innerText()).trim();
-    check('需求 4：右键入口带入该目录（弹窗标注「来自目录右键」）', ctxNote.includes('导入到此处') && ctxNote.includes('带入该目录 inbox') && !ctxNote.includes('不再跟随'), ctxNote);
+    const ctxDirVal = await page.locator('#impTarget').inputValue();
+    check(
+      '右键入口默认导入到该文件夹（弹窗标注「来自目录右键」）',
+      ctxDirVal === 'inbox' && ctxNote.includes('导入到此处') && ctxNote.includes('带入该目录 inbox'),
+      { ctxDirVal, ctxNote }
+    );
     await page.click('#importDlg .imp-foot .plain-btn:not(.primary)');
     await page.waitForTimeout(150);
     check('取消后导入弹窗关闭', !(await page.locator('#importOverlay.open').isVisible()));
@@ -3629,8 +3697,8 @@ async function main() {
     await page.click('#importBtn');
     await page.waitForTimeout(150);
     await page.setInputFiles('#importDlg input[data-imp-file]', bgFiles);
-    await waitUntil(async () => (await page.locator('#impPickedList .imp-frow').count()) === 320, 8000);
-    check('已选 320 个文件（用于拉长后台任务，便于观察按钮态）', (await page.locator('#impPickedList .imp-frow').count()) === 320);
+    await waitUntil(async () => (await page.locator('#impPickedCount').innerText()).trim() === '320', 8000);
+    check('已选 320 个文件（用于拉长后台任务，便于观察按钮态）', (await page.locator('#impPickedCount').innerText()).trim() === '320');
     await page.click('#impNext');
 
     // 飞入途中：弹窗已自动关闭、按钮仍是默认外观但通道已占用
@@ -3685,7 +3753,7 @@ async function main() {
     });
     check(
       '点导入按钮（后台中）打开小面板：进度% + 进度条 + 目标目录/阶段 + 文件数 + 取消任务',
-      panel.visible && /^\d+%$/.test(panel.pct) && panel.meta.includes('inbox ·') && panel.count.includes('共 320 个文件') && panel.cancel && /^\d+%$/.test(panel.barW) && panel.tip.includes('同时仅 1 个任务'),
+      panel.visible && /^\d+%$/.test(panel.pct) && panel.meta.includes('根目录 ·') && panel.count.includes('共 320 个文件') && panel.cancel && /^\d+%$/.test(panel.barW) && panel.tip.includes('同时仅 1 个任务'),
       panel
     );
     await page.click('#importBtn');
@@ -3751,7 +3819,7 @@ async function main() {
       async () =>
         await page.evaluate(() => {
           const t = document.querySelector('#tree').innerText;
-          const open = document.querySelector('.tree-dir[data-dir="inbox"] .caret')?.getAttribute('aria-expanded');
+          const open = document.querySelector('.tree-dir[data-dir="导入"] .caret')?.getAttribute('aria-expanded');
           return t.includes('后台0') && t.includes('后台319') && open === 'true';
         }),
       15000
@@ -3773,7 +3841,7 @@ async function main() {
     await page.click('#importBtn');
     await page.waitForTimeout(150);
     await page.setInputFiles('#importDlg input[data-imp-file]', bgFiles2);
-    await waitUntil(async () => (await page.locator('#impPickedList .imp-frow').count()) === N2, 8000);
+    await waitUntil(async () => (await page.locator('#impPickedCount').innerText()).trim() === String(N2), 8000);
     await page.click('#impNext');
     await waitUntil(async () => (await btnPhase()).phase === 'bg', 20000, 30);
     const jobIdInLs = await page.evaluate(() => localStorage.getItem('zfook.import.job') || '');
@@ -3788,7 +3856,7 @@ async function main() {
       async () =>
         await page.evaluate(() => {
           const t = document.querySelector('#tree').innerText;
-          const open = document.querySelector('.tree-dir[data-dir="inbox"] .caret')?.getAttribute('aria-expanded');
+          const open = document.querySelector('.tree-dir[data-dir="导入"] .caret')?.getAttribute('aria-expanded');
           return t.includes('恢复0') && t.includes('恢复419') && open === 'true';
         }),
       20000

@@ -594,3 +594,89 @@ func openStore(t *testing.T) *store.Store {
 	t.Cleanup(func() { _ = st.Close() })
 	return st
 }
+
+// 根目录导入：targetDir 为空时，带文件夹结构的按相对路径建顶层目录，
+// 散文件归入顶层「导入」目录（与 inbox / notes 平级）。
+func TestCommitRootTargetKeepsFolderStructure(t *testing.T) {
+	st := openStore(t)
+	parsedDir, items := parseFiles(t, map[string][]byte{
+		"导入资料/例会/项目周会.md": []byte("# 项目周会\n\n周会正文\n"),
+		"导入资料/需求评审.md":    []byte("# 需求评审\n\n评审正文\n"),
+		"灵感碎片.txt":        []byte("灵感碎片\n\n散文件正文\n"),
+	}, "")
+
+	results, err := commitAll(t, st, parsedDir, items, CommitOptions{TargetDir: "", Conflict: "rename", KeepDirs: true})
+	if err != nil {
+		t.Fatalf("Commit root: %v", err)
+	}
+	if len(results) != 3 {
+		t.Fatalf("results = %+v", results)
+	}
+	byTitle := map[string]string{}
+	for _, r := range results {
+		if r.Status != "created" {
+			t.Fatalf("result not created: %+v", r)
+		}
+		byTitle[r.Title] = r.Dir
+	}
+	if byTitle["项目周会"] != "导入资料/例会" || byTitle["需求评审"] != "导入资料" {
+		t.Fatalf("dirs = %+v, want 导入资料/例会 & 导入资料", byTitle)
+	}
+	if byTitle["灵感碎片"] != "导入" {
+		t.Fatalf("loose file dir = %q, want 导入", byTitle["灵感碎片"])
+	}
+	roots := st.BuildTree("", "")
+	var top []string
+	for _, r := range roots {
+		top = append(top, r.Path)
+	}
+	if strings.Join(top, ",") != "inbox,notes,导入资料,导入" {
+		t.Fatalf("tree roots = %v, want inbox,notes,导入资料,导入", top)
+	}
+	// inbox 不应被写入任何导入笔记
+	inbox := roots[0]
+	if len(inbox.Notes) != 0 || len(inbox.Dirs) != 0 {
+		t.Fatalf("inbox polluted: %+v", inbox)
+	}
+}
+
+// 取消保留目录结构：根目录导入全部平铺进顶层「导入」。
+func TestCommitRootTargetFlatGoesToImportDir(t *testing.T) {
+	st := openStore(t)
+	parsedDir, items := parseFiles(t, map[string][]byte{
+		"导入资料/例会/项目周会.md": []byte("# 项目周会\n\n周会正文\n"),
+		"灵感碎片.txt":        []byte("灵感碎片\n\n散文件正文\n"),
+	}, "")
+	results, err := commitAll(t, st, parsedDir, items, CommitOptions{TargetDir: "", Conflict: "rename", KeepDirs: false})
+	if err != nil {
+		t.Fatalf("Commit root flat: %v", err)
+	}
+	for _, r := range results {
+		if r.Status != "created" || r.Dir != "导入" {
+			t.Fatalf("flat result = %+v, want dir 导入", r)
+		}
+	}
+}
+
+// 指定目录导入：相对路径仍建在该目录下，散文件直接进该目录（保持旧行为）。
+func TestCommitTargetDirStillNestsRelativePath(t *testing.T) {
+	st := openStore(t)
+	if _, err := st.CreateDir("inbox/工作"); err != nil {
+		t.Fatal(err)
+	}
+	parsedDir, items := parseFiles(t, map[string][]byte{
+		"导入资料/例会/项目周会.md": []byte("# 项目周会\n\n周会正文\n"),
+		"灵感碎片.txt":        []byte("灵感碎片\n\n散文件正文\n"),
+	}, "")
+	results, err := commitAll(t, st, parsedDir, items, CommitOptions{TargetDir: "inbox/工作", Conflict: "rename", KeepDirs: true})
+	if err != nil {
+		t.Fatalf("Commit ctx: %v", err)
+	}
+	byTitle := map[string]string{}
+	for _, r := range results {
+		byTitle[r.Title] = r.Dir
+	}
+	if byTitle["项目周会"] != "inbox/工作/导入资料/例会" || byTitle["灵感碎片"] != "inbox/工作" {
+		t.Fatalf("dirs = %+v", byTitle)
+	}
+}

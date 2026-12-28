@@ -265,7 +265,7 @@ export const api = {
         fd.append('paths', f.path)
         fd.append('files', f.file, f.file.name || 'file')
       }
-      fd.append('targetDir', options.targetDir || 'inbox')
+      fd.append('targetDir', options.targetDir ?? '')
       fd.append('conflict', options.conflict)
       fd.append('keepDirs', options.keepDirs ? '1' : '0')
       fd.append('keepMtime', options.keepMtime ? '1' : '0')

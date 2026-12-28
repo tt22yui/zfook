@@ -51,7 +51,7 @@ export const state = reactive({
   aboutOpen: false,
   paletteOpen: false,
   importOpen: false,
-  importDir: 'inbox',
+  importDir: '',
   /**
    * 导入入口来源：top = 顶部入口（侧栏导入按钮 / 命令面板），固定导到根目录 inbox；
    * context = 目录右键「导入到此处…」，带入该目录。弹窗据此给出不同的目标目录说明。
@@ -1135,10 +1135,12 @@ export async function setDirColor(path: string, color: string, recursive = false
 
 /* ---------------- 导入笔记弹窗 ---------------- */
 
+/** 导入目标目录说明：'' 表示根目录（与 inbox、notes 平级的顶层）；非空是具体文件夹路径。 */
 /**
  * 打开导入弹窗。
- * - 不带目录（侧栏导入按钮 / 命令面板「导入笔记…」）：**固定导到根目录 inbox**，不再跟随左侧当前选中目录；
- * - 带目录（目录右键「导入到此处…」）：用指定目录，弹窗里标注「带入该目录」。
+ * - 不带目录（左上方导入按钮 / 命令面板「导入笔记…」）：默认导到**根目录**（与 inbox、notes 平级），
+ *   带文件夹的按原文件夹名建顶层目录，散文件放进顶层「导入」目录；
+ * - 带目录（目录右键「导入到此处…」）：默认带入该文件夹。
  * 互斥：同一时间只支持一个后台导入任务（含飞入途中），占用期间任何入口都不得开启新导入。
  */
 export function openImport(dir?: string) {
@@ -1150,7 +1152,7 @@ export function openImport(dir?: string) {
     showAttn()
     return
   }
-  state.importDir = dir || 'inbox'
+  state.importDir = dir ?? ''
   state.importSource = dir ? 'context' : 'top'
   state.importOpen = true
 }

@@ -725,3 +725,56 @@ func TestImportInterruptedWithoutInputs(t *testing.T) {
 		t.Fatalf("inputs not cleaned: %v", err)
 	}
 }
+
+// TestImportJobRootTarget 根目录导入（targetDir 为空）：与 inbox / notes 平级的顶层目录；
+// 带文件夹按相对路径建顶层目录，散文件进顶层「导入」；取消保留目录结构全部进「导入」。
+func TestImportJobRootTarget(t *testing.T) {
+	srv, _ := newTestServer(t)
+	jv := startJob(t, srv.URL, []importUpload{
+		{rel: "导入资料/例会/周会.md", data: []byte("# 周会记录\n\n正文")},
+		{rel: "散文件.txt", data: []byte("灵感碎片\n\n散文件正文")},
+	}, map[string]string{"targetDir": "", "conflict": "rename", "keepDirs": "1"})
+	if jv.Status != "done" || jv.Summary.Imported != 2 {
+		t.Fatalf("job = %+v", jv)
+	}
+	if _, _, dir, _ := findResult(jv, "周会记录"); dir != "导入资料/例会" {
+		t.Fatalf("周会记录 dir = %q, want 导入资料/例会", dir)
+	}
+	if _, _, dir, _ := findResult(jv, "灵感碎片"); dir != "导入" {
+		t.Fatalf("灵感碎片 dir = %q, want 导入", dir)
+	}
+	_, tree := doJSON(t, "GET", srv.URL+"/api/tree", nil)
+	roots, _ := tree["roots"].([]any)
+	var names []string
+	for _, r := range roots {
+		m, _ := r.(map[string]any)
+		p, _ := m["path"].(string)
+		names = append(names, p)
+	}
+	if strings.Join(names, ",") != "inbox,notes,导入资料,导入" {
+		t.Fatalf("tree roots = %v, want inbox,notes,导入资料,导入", names)
+	}
+	// inbox 不被写入
+	for _, r := range roots {
+		m := r.(map[string]any)
+		if m["path"] == "inbox" {
+			if notes, _ := m["notes"].([]any); len(notes) != 0 {
+				t.Fatalf("inbox notes = %v, want empty", notes)
+			}
+			if dirs, _ := m["dirs"].([]any); len(dirs) != 0 {
+				t.Fatalf("inbox dirs = %v, want empty", dirs)
+			}
+		}
+	}
+
+	// 平铺：全部进顶层「导入」
+	jv2 := startJob(t, srv.URL, []importUpload{
+		{rel: "导入资料/例会/周会2.md", data: []byte("# 周会记录2\n\n正文")},
+	}, map[string]string{"targetDir": "", "conflict": "rename", "keepDirs": "0"})
+	if jv2.Status != "done" || jv2.Summary.Imported != 1 {
+		t.Fatalf("flat job = %+v", jv2)
+	}
+	if _, _, dir, _ := findResult(jv2, "周会记录2"); dir != "导入" {
+		t.Fatalf("flat dir = %q, want 导入", dir)
+	}
+}

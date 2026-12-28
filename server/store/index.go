@@ -480,8 +480,12 @@ func (s *Store) BuildTree(tag, q string) []*TreeNode {
 		}
 		return node
 	}
-	top := make([]*TreeNode, 0, 2)
-	for _, r := range []string{"inbox", "notes"} {
+	roots := append([]string{}, s.mf.Roots...)
+	if len(roots) == 0 {
+		roots = []string{"inbox", "notes"}
+	}
+	top := make([]*TreeNode, 0, len(roots))
+	for _, r := range roots {
 		if n := build(r); n != nil {
 			top = append(top, n)
 		}

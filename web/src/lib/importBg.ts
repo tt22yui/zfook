@@ -55,7 +55,7 @@ export interface ImportBgState {
   uploadPct: number
   /** 后台进度 0..100（按钮进度环 / 小面板进度条用） */
   pct: number
-  /** 目标目录（弹窗 / 小面板 / 复位后展开目录都用它） */
+  /** 目标位置：'' = 根目录（与 inbox、notes 平级的顶层），非空 = 指定文件夹路径 */
   targetDir: string
   /** 本次导入的文件数 */
   fileCount: number
@@ -92,7 +92,7 @@ export const importBg = reactive<ImportBgState>({
   job: null,
   uploadPct: 0,
   pct: 0,
-  targetDir: 'inbox',
+  targetDir: '',
   fileCount: 0,
   fileNames: [],
   panelOpen: false,
@@ -277,11 +277,15 @@ function hideBubble() {
 }
 
 export function togglePanel() {
-  importBg.panelOpen = !importBg.panelOpen
+  if (importBg.panelOpen) closePanel()
+  else importBg.panelOpen = true
 }
 
 export function closePanel() {
+  const wasOpen = importBg.panelOpen
   importBg.panelOpen = false
+  // 完成态靠面板承接「撤销本次导入」：面板收起后按钮静默回默认箭头
+  if (wasOpen && importBg.phase === 'done' && !importBg.dialogOpen) finishDone()
 }
 
 /** 互斥提醒：按钮脉冲一下（由视图层按 attnAt 播放动画）。 */
@@ -317,7 +321,7 @@ export function beginUpload(fileCount: number, targetDir: string, fileNames: str
   importBg.job = null
   importBg.fileCount = fileCount
   importBg.fileNames = fileNames.slice(0, 8)
-  importBg.targetDir = targetDir || 'inbox'
+  importBg.targetDir = targetDir ?? ''
   importBg.panelOpen = false
   importBg.cancelling = false
   importBg.flyAt = 0
@@ -358,7 +362,7 @@ export function startBackground(input: StartBackgroundInput) {
   hideBubble()
   importBg.jobId = input.jobId
   importBg.job = null
-  importBg.targetDir = input.targetDir || 'inbox'
+  importBg.targetDir = input.targetDir ?? ''
   importBg.fileCount = input.fileCount
   importBg.fileNames = input.fileNames.slice(0, 8)
   importBg.uploadPct = 100
@@ -390,7 +394,7 @@ function enterBg() {
 function applyJob(j: ImportJob) {
   importBg.job = j
   importBg.jobId = j.id
-  importBg.targetDir = j.options?.targetDir || importBg.targetDir || 'inbox'
+  importBg.targetDir = j.options?.targetDir ?? importBg.targetDir ?? ''
   importBg.pct = jobProgressPct(j)
   if (isActiveStatus(j.status)) {
     if (importBg.phase !== 'bg') {
@@ -407,7 +411,7 @@ function applyJob(j: ImportJob) {
 function settle(j: ImportJob) {
   clearPoll()
   lsRemove(JOB_KEY)
-  const dir = (j.options?.targetDir || importBg.targetDir || 'inbox').trim() || 'inbox'
+  const dir = (j.options?.targetDir ?? importBg.targetDir ?? '').trim()
   if (j.status === 'done') {
     importBg.pct = 100
     importBg.phase = 'done'
@@ -421,8 +425,8 @@ function settle(j: ImportJob) {
     holdTimer = window.setTimeout(() => {
       holdTimer = undefined
       if (importBg.phase !== 'done') return
-      // 弹窗还开着（结果页）：等它关掉再复位，否则结果会被清掉
-      if (importBg.dialogOpen) return
+      // 弹窗 / 完成态小面板还开着：等它关掉再复位，否则撤销入口会被清掉
+      if (importBg.dialogOpen || importBg.panelOpen) return
       finishDone()
     }, DONE_HOLD_MS)
     return
@@ -508,7 +512,17 @@ async function pollNow() {
 
 /* ---------------- 取消任务 ---------------- */
 
-/** 取消后台任务（小面板 / 弹窗第 2 步的「取消任务」）。终态由轮询收尾。 */
+/** 撤销本次导入（完成态小面板的「撤销本次导入」）：把新建的笔记整体移入回收站并复位按钮。 */
+export async function undoBgJob(): Promise<{ trashed: number; ids: string[] }> {
+  const id = importBg.jobId
+  if (!id) throw new Error('没有可撤销的导入任务')
+  const r = await api.importUndoJob(id)
+  if (importBg.job) importBg.job.undone = true
+  finishDone()
+  return r
+}
+
+/** 取消后台任务（小面板 / 弹窗的「取消任务」）。终态由轮询收尾。 */
 export async function cancelBg(): Promise<void> {
   const id = importBg.jobId
   if (!id || importBg.cancelling) return
@@ -581,7 +595,7 @@ export async function restoreImportBackground(): Promise<void> {
   lsSet(JOB_KEY, job.id)
   importBg.jobId = job.id
   importBg.job = job
-  importBg.targetDir = job.options?.targetDir || 'inbox'
+  importBg.targetDir = job.options?.targetDir ?? ''
   importBg.fileCount = job.progress?.total || 0
   importBg.pct = jobProgressPct(job)
   importBg.phase = 'bg'
