@@ -50,13 +50,18 @@ function openRow(id: string) {
   openNote(id).catch((e: any) => toast('打开失败：' + (e?.message || e)))
 }
 
-/** 目录行 click：只选中（展开/折叠由 caret 单独负责）；拖拽后的补发 click 直接忽略 */
+/**
+ * 目录行 click：选中该目录 + 展开 / 收起（toggleDir）。
+ * 之前只有 caret 能开合，点目录行没反应 —— 这里两件事一起做，展开状态照旧持久化到 prefs.collapsed。
+ * 拖拽刚结束 300ms 内补发的 click 直接忽略（避免拖完目录被误开合 / 误选中）。
+ */
 function onDirClick(path: string) {
   if (isRowClickSuppressed()) return
   selectDir(path)
+  toggleDir(path)
 }
 
-/** caret click：展开 / 折叠；拖拽后的补发 click 同样忽略 */
+/** caret click：只展开 / 收起，不改变选中；拖拽后的补发 click 同样忽略 */
 function onCaretClick(path: string) {
   if (isRowClickSuppressed()) return
   toggleDir(path)

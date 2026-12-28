@@ -10,17 +10,13 @@ const headMenuRef = ref<HTMLElement | null>(null)
 const headOpen = ref(false)
 const headPos = reactive({ left: 0, top: 0 })
 
-const listBtnRef = ref<HTMLButtonElement | null>(null)
-const listMenuRef = ref<HTMLElement | null>(null)
-const listOpen = ref(false)
-const listPos = reactive({ left: 0, top: 0 })
-
-const LIST_OPTIONS = [
-  { kind: 'ul' as MdAction, label: '无序列表', tag: '•' },
-  { kind: 'ol' as MdAction, label: '有序列表', tag: '1.' },
-  { kind: 'task' as MdAction, label: '任务列表', tag: '☑' },
+// 需求 1（方案 B 分段紧凑）：列表工具从二级菜单改为三个独立按钮平铺在工具条上
+// （位置：引用之后、代码之前），无下拉箭头、不再有 #listMenu。
+const LIST_BUTTONS: { kind: MdAction; label: string; icon: string }[] = [
+  { kind: 'ul', label: '无序列表', icon: '#i-ul' },
+  { kind: 'ol', label: '有序列表', icon: '#i-ol' },
+  { kind: 'task', label: '任务列表', icon: '#i-task' },
 ]
-
 const tableBtnRef = ref<HTMLButtonElement | null>(null)
 const tableMenuRef = ref<HTMLElement | null>(null)
 const tableOpen = ref(false)
@@ -67,7 +63,6 @@ async function toggleHeadMenu() {
     return
   }
   tableOpen.value = false
-  listOpen.value = false
   headOpen.value = true
   await nextTick()
   placeMenu(headBtnRef.value, headMenuRef.value, headPos)
@@ -75,25 +70,6 @@ async function toggleHeadMenu() {
 
 function pickHead(kind: MdAction) {
   headOpen.value = false
-  emit('action', kind)
-}
-
-/* ---------------- 列表二级菜单（无序 / 有序 / 任务） ---------------- */
-
-async function toggleListMenu() {
-  if (listOpen.value) {
-    listOpen.value = false
-    return
-  }
-  headOpen.value = false
-  closeTableMenu()
-  listOpen.value = true
-  await nextTick()
-  placeMenu(listBtnRef.value, listMenuRef.value, listPos)
-}
-
-function pickList(kind: MdAction) {
-  listOpen.value = false
   emit('action', kind)
 }
 
@@ -114,7 +90,6 @@ async function toggleTableMenu() {
     return
   }
   headOpen.value = false
-  listOpen.value = false
   tRows.value = 1
   tCols.value = 1
   tableOpen.value = true
@@ -167,14 +142,12 @@ function onDocPointerUp() {
 
 function closeAll() {
   headOpen.value = false
-  listOpen.value = false
   closeTableMenu()
 }
 
 function onDocMousedown(e: MouseEvent) {
   const t = e.target as Node | null
   if (headOpen.value && !headBtnRef.value?.contains(t) && !headMenuRef.value?.contains(t)) headOpen.value = false
-  if (listOpen.value && !listBtnRef.value?.contains(t) && !listMenuRef.value?.contains(t)) listOpen.value = false
   if (tableOpen.value && !tableBtnRef.value?.contains(t) && !tableMenuRef.value?.contains(t)) closeTableMenu()
 }
 
@@ -234,20 +207,22 @@ onBeforeUnmount(() => {
     <button class="tb" data-md="quote" title="引用" aria-label="引用" @mousedown.prevent @click="fire('quote')">
       <svg class="i"><use href="#i-quote"></use></svg>
     </button>
-    <button
-      ref="listBtnRef"
-      class="tb"
-      data-md="list"
-      title="列表（无序 / 有序 / 任务）"
-      aria-label="列表"
-      aria-haspopup="menu"
-      :aria-expanded="listOpen ? 'true' : 'false'"
-      :aria-pressed="listOpen ? 'true' : 'false'"
-      @mousedown.prevent
-      @click="toggleListMenu"
-    >
-      <svg class="i"><use href="#i-ul"></use></svg>
-    </button>
+    <!-- 列表三件套：分段紧凑（共享底色 + 细分隔线），直接点，不再有二级菜单 -->
+    <span class="tb-seg" id="tbListGroup" role="group" aria-label="列表">
+      <button
+        v-for="opt in LIST_BUTTONS"
+        :key="opt.kind"
+        class="tb tb-list"
+        :data-md="opt.kind"
+        :data-list="opt.kind"
+        :title="opt.label"
+        :aria-label="opt.label"
+        @mousedown.prevent
+        @click="fire(opt.kind)"
+      >
+        <svg class="i"><use :href="opt.icon"></use></svg>
+      </button>
+    </span>
     <button
       class="tb"
       data-md="code"
@@ -308,33 +283,6 @@ onBeforeUnmount(() => {
         <button class="md-menu-item md-menu-plain" role="menuitem" data-level="0" @mousedown.prevent @click="pickHead('paragraph')">
           <span class="md-menu-tag">¶</span>
           <span class="md-menu-text">正文</span>
-        </button>
-      </div>
-
-      <div
-        v-if="listOpen"
-        ref="listMenuRef"
-        class="md-menu"
-        id="listMenu"
-        role="menu"
-        aria-label="列表类型"
-        :style="{ left: listPos.left + 'px', top: listPos.top + 'px' }"
-      >
-        <div class="md-menu-head">列表</div>
-        <button
-          v-for="opt in LIST_OPTIONS"
-          :key="opt.kind"
-          class="md-menu-item"
-          role="menuitem"
-          :data-kind="opt.kind"
-          @mousedown.prevent
-          @click="pickList(opt.kind)"
-        >
-          <span class="md-menu-tag">
-            <svg v-if="opt.kind === 'task'" class="i" style="width: 15px; height: 15px"><use href="#i-task"></use></svg>
-            <template v-else>{{ opt.tag }}</template>
-          </span>
-          <span class="md-menu-text">{{ opt.label }}</span>
         </button>
       </div>
 

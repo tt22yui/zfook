@@ -24,7 +24,10 @@
  * 手机端 B 方案同版锁定（无工具条 / 无源码按钮、进入即锁定、点一行解锁定位光标、
  * 点「完成」或焦点离开重新锁定、桌面宽度行为不变、缩窄时自动退出源码模式）、
  * 标签功能已移除（无标签云 / 标签编辑 / 搜索面板标签分组，旧笔记 front matter 的 tags 仍原样保留，
- * 网络层不请求 /api/tags、/api/tree 不带 tag=、老 .ui.json 的 tag 字段不再被写回）。
+ * 网络层不请求 /api/tags、/api/tree 不带 tag=、老 .ui.json 的 tag 字段不再被写回）、
+ * 交互改版 5 项（[10e] 目录行点击=选中+开合 / caret 只开合；[18] 列表三件套分段紧凑、无下拉菜单；
+ * [19] 树头刷新按钮旋转 + 重新拉取 + Toast；[17] 顶部导入固定 inbox、右键带入目录、上传完自动转后台；
+ * [20] 按钮 data-phase 轨迹 / 进度环呼吸 / 小面板 / 前后端互斥 / 刷新恢复）。
  */
 const fs = require('fs');
 const { chromium } = require('playwright-core');
@@ -239,10 +242,8 @@ async function toolbarCase(page, noteId, name, { from, to, action, again, type, 
     await page.click(`#tableMenu .tcell[data-r="${tableSize[0]}"][data-c="${tableSize[1]}"]`);
     await page.waitForTimeout(300);
   } else if (action === 'ul' || action === 'ol' || action === 'task') {
-    // 方案 B：无序 / 有序 / 任务收进「列表」二级菜单
-    await page.click('.tb[data-md="list"]');
-    await page.waitForTimeout(180);
-    await page.click(`#listMenu [data-kind="${action}"]`);
+    // 需求 1（方案 B 分段紧凑）：无序 / 有序 / 任务是三个平铺按钮，直接点，不再有二级菜单
+    await page.click(`.tb[data-md="${action}"]`);
     await page.waitForTimeout(300);
   } else if (action) {
     await page.click(`.tb[data-md="${action}"]`);
@@ -250,13 +251,7 @@ async function toolbarCase(page, noteId, name, { from, to, action, again, type, 
   }
   const selAction = await page.evaluate(() => getSelection().toString());
   if (again) {
-    if (action === 'ul' || action === 'ol' || action === 'task') {
-      await page.click('.tb[data-md="list"]');
-      await page.waitForTimeout(180);
-      await page.click(`#listMenu [data-kind="${action}"]`);
-    } else {
-      await page.click(`.tb[data-md="${action}"]`);
-    }
+    await page.click(`.tb[data-md="${action}"]`);
     await page.waitForTimeout(300);
   }
   if (type) {
@@ -314,6 +309,7 @@ async function main() {
     if (m.type() === 'error') errors.push('console: ' + m.text());
   });
   page.on('pageerror', (e) => errors.push('pageerror: ' + e.message));
+  // 预期内的 409：导入任务互斥（需求 5）在 Node 侧单独验证，不走页面请求，故这里照常收集异常响应
   page.on('response', (r) => {
     if (r.status() >= 400) errors.push('HTTP ' + r.status() + ' ' + r.url());
   });
@@ -387,10 +383,10 @@ async function main() {
   await toolbarCase(page, noteId, '标题：二级菜单选 H2', { from: 2, to: 2, action: 'head', headLevel: 2, expect: '## 第一段文字\n\n第二段文字\n' });
   await toolbarCase(page, noteId, '标题：二级菜单选 H5', { from: 2, to: 2, action: 'head', headLevel: 5, expect: '##### 第一段文字\n\n第二段文字\n' });
   await toolbarCase(page, noteId, '引用', { from: 0, to: 0, action: 'quote', expect: '> 第一段文字\n\n第二段文字\n' });
-  await toolbarCase(page, noteId, '无序列表（列表菜单）', { from: 0, to: 0, action: 'ul', expect: '- 第一段文字\n\n第二段文字\n' });
-  await toolbarCase(page, noteId, '有序列表（列表菜单）', { from: 0, to: 0, action: 'ol', expect: '1. 第一段文字\n\n第二段文字\n' });
+  await toolbarCase(page, noteId, '无序列表（工具条直接按钮）', { from: 0, to: 0, action: 'ul', expect: '- 第一段文字\n\n第二段文字\n' });
+  await toolbarCase(page, noteId, '有序列表（工具条直接按钮）', { from: 0, to: 0, action: 'ol', expect: '1. 第一段文字\n\n第二段文字\n' });
   // Lute 重新序列化任务项时会在 [ ] 后保留两个空格，落盘内容以 Lute 输出为准
-  await toolbarCase(page, noteId, '任务列表（列表菜单）', { from: 0, to: 0, action: 'task', expect: '- [ ]  第一段文字\n\n第二段文字\n' });
+  await toolbarCase(page, noteId, '任务列表（工具条直接按钮）', { from: 0, to: 0, action: 'task', expect: '- [ ]  第一段文字\n\n第二段文字\n' });
   await toolbarCase(page, noteId, '任务列表：再点一次取消', { from: 0, to: 0, action: 'task', again: true, expect: '第一段文字\n\n第二段文字\n' });
   await toolbarCase(page, noteId, '行内代码：无选中→整行代码', {
     from: 2,
@@ -1622,7 +1618,7 @@ async function main() {
     await page.waitForTimeout(500);
   }
 
-  console.log('\n[10e] 目录行点击只选中 + 拖动阈值 / 抑制误展开 / drop 后展开');
+  console.log('\n[10e] 目录行点击=选中+开合 + caret 只开合 + 拖动阈值 / 抑制误触 / drop 后展开');
   {
     await resetAndOpen(page, noteId, '目录选中测试\n');
     const notesRow = '.tree-dir[data-dir="notes"]';
@@ -1640,23 +1636,54 @@ async function main() {
       await page.waitForTimeout(200);
     }
     const beforeSel = await readDir();
+    // 需求 2（修复）：点目录行 = 选中 + 展开/收起切换
     await page.click(`${notesRow} .tname`);
     await page.waitForTimeout(250);
     const afterClick = await readDir();
     check(
-      '点击目录行只选中：aria-selected 变 true，caret aria-expanded 不变',
-      beforeSel.expanded === 'true' && afterClick.expanded === 'true' && afterClick.selected === 'true',
+      '需求 2：点击目录行 = 选中 + 收起（aria-selected=true 且 aria-expanded 反转）',
+      beforeSel.expanded === 'true' && afterClick.expanded === 'false' && afterClick.selected === 'true',
       { beforeSel, afterClick }
     );
+    await page.click(`${notesRow} .tname`);
+    await page.waitForTimeout(250);
+    const afterClick2 = await readDir();
+    check(
+      '需求 2：再点一次目录行重新展开（选中保持）',
+      afterClick2.expanded === 'true' && afterClick2.selected === 'true',
+      afterClick2
+    );
+    // caret 只开合，不改选中
+    const otherRow = '.tree-dir[data-dir="inbox"]';
+    await page.click(`${otherRow} .tname`);
+    await page.waitForTimeout(250);
+    const beforeCaret = await readDir();
     await page.click(caretSel);
     await page.waitForTimeout(250);
     const afterCaret = await readDir();
-    check('点 caret 才展开/折叠，且不影响已选中的目录', afterCaret.expanded === 'false' && afterCaret.selected === 'true', afterCaret);
+    check(
+      'caret 只展开/折叠，不改变已选中的目录（选中仍在 inbox）',
+      beforeCaret.selected === 'false' && afterCaret.expanded === 'false' && afterCaret.selected === 'false' &&
+        (await page.evaluate(() => document.querySelector('.tree-dir[data-dir="inbox"]')?.getAttribute('aria-selected'))) === 'true',
+      { beforeCaret, afterCaret }
+    );
     await page.click(caretSel);
-    await page.waitForTimeout(200);
+    await page.waitForTimeout(250);
+    check('caret 再点一次重新展开', (await readDir()).expanded === 'true');
+    // 展开状态持久化（刷新后仍是展开）
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.waitForTimeout(600);
+    check('目录开合状态已持久化（刷新后仍展开）', (await readDir()).expanded === 'true', await readDir());
+    if ((await readDir()).expanded === 'false') {
+      await page.click(caretSel);
+      await page.waitForTimeout(200);
+    }
 
-    // 真实鼠标 1px 微动点击目录行：只选中，不折叠
+    // 真实鼠标 1px 微动点击目录行：仍按「点行」处理（选中 + 开合），不进入拖拽
     const inboxBox = await page.locator('.tree-dir[data-dir="inbox"]').boundingBox();
+    const inboxExpandedBefore = await page.evaluate(
+      () => document.querySelector('.tree-dir[data-dir="inbox"] .caret')?.getAttribute('aria-expanded')
+    );
     await page.mouse.move(inboxBox.x + 60, inboxBox.y + inboxBox.height / 2);
     await page.mouse.down();
     await page.mouse.move(inboxBox.x + 61, inboxBox.y + inboxBox.height / 2, { steps: 1 });
@@ -1664,9 +1691,23 @@ async function main() {
     await page.waitForTimeout(250);
     const micro = await page.evaluate(() => {
       const row = document.querySelector('.tree-dir[data-dir="inbox"]');
-      return { expanded: row.querySelector('.caret')?.getAttribute('aria-expanded'), selected: row.getAttribute('aria-selected') };
+      return {
+        expanded: row.querySelector('.caret')?.getAttribute('aria-expanded'),
+        selected: row.getAttribute('aria-selected'),
+        dragging: row.classList.contains('is-dragging'),
+      };
     });
-    check('真实鼠标 1px 微动点击目录行：只选中、不折叠', micro.expanded === 'true' && micro.selected === 'true', micro);
+    check(
+      '真实鼠标 1px 微动点击目录行：选中 + 开合（展开状态反转），不进入拖拽',
+      micro.selected === 'true' && micro.expanded !== inboxExpandedBefore && micro.dragging === false,
+      { inboxExpandedBefore, micro }
+    );
+    // 复原 inbox 展开态，避免影响后续断言
+    await page.evaluate(() => {
+      const row = document.querySelector('.tree-dir[data-dir="inbox"]');
+      if (row.querySelector('.caret')?.getAttribute('aria-expanded') === 'false') row.querySelector('.caret').click();
+    });
+    await page.waitForTimeout(250);
 
     // 位移阈值：mousedown 后位移不足 2px 的程序化 dragstart 被取消（真正防误触靠 300ms 抑制）
     const thresh = await page.evaluate(() => {
@@ -2537,17 +2578,10 @@ async function main() {
   const savedTitle = await page.evaluate(async (id) => (await (await fetch('/api/notes/' + id)).json()).title, noteId);
   check('标题栏：失焦保存写回独立标题', savedTitle === '自定义标题', savedTitle);
 
-  // 任务列表：列表二级菜单选任务列表 → 编辑器渲染 checkbox，落盘为 - [ ]
+  // 任务列表：直接点工具条上的任务列表按钮（分段紧凑三件套）→ 编辑器渲染 checkbox，落盘为 - [ ]
   await resetAndOpen(page, noteId, BASE_MD);
   await selectOffsets(page, 0, 0);
-  await page.click('.tb[data-md="list"]');
-  await page.waitForTimeout(180);
-  const listMenuInfo = await page.evaluate(() => ({
-    open: !!document.querySelector('#listMenu'),
-    kinds: [...document.querySelectorAll('#listMenu [data-kind]')].map((e) => e.dataset.kind),
-  }));
-  check('列表按钮：二级菜单含无序 / 有序 / 任务三项', listMenuInfo.open && listMenuInfo.kinds.join(',') === 'ul,ol,task', listMenuInfo);
-  await page.click('#listMenu [data-kind="task"]');
+  await page.click('.tb[data-md="task"]');
   await page.waitForTimeout(350);
   const taskRendered = await page.evaluate(() => !!document.querySelector('#edVditor li.vditor-task input[type="checkbox"]'));
   const taskSaved = await saveAndGet(page, noteId);
@@ -3069,9 +3103,8 @@ async function main() {
     );
   };
   const pickList = async (kind) => {
-    await page.click('.tb[data-md="list"]');
-    await page.waitForTimeout(150);
-    await page.click(`#listMenu [data-kind="${kind}"]`);
+    // 需求 1（方案 B）：列表三件套直接平铺在工具条上，点一次即插入 / 取消
+    await page.click(`.tb[data-md="${kind}"]`);
     await page.waitForTimeout(300);
   };
 
@@ -3244,8 +3277,22 @@ async function main() {
     { codeBlockState, codeBlockMd }
   );
 
-  // [17] 导入笔记（Markdown / TXT）：上传即后台解析并自动落盘、断线恢复、重名策略、撤销
-  console.log('\n[17] 导入笔记（OneNote / Markdown / TXT）');
+  // 导入按钮的 data-phase / data-state 快照（需求 5：idle|upload|fly|bg|done）
+  const btnPhase = () =>
+    page.evaluate(() => {
+      const b = document.querySelector('#importBtn');
+      return {
+        phase: b?.dataset.phase || '',
+        state: b?.dataset.state || '',
+        variant: b?.dataset.variant || '',
+        title: b?.title || '',
+        p: b?.style.getPropertyValue('--p') || '',
+      };
+    });
+  const toastText = () => page.evaluate(() => (document.querySelector('#toast')?.textContent || '').trim());
+
+  // [17] 导入笔记（Markdown / TXT）：上传即自动转后台 + 自动刷新展开 + 重名策略 + 撤销 + 需求 4 目标目录归属
+  console.log('\n[17] 导入笔记（OneNote / Markdown / TXT）+ 上传完自动转后台');
   {
     const os = require('os');
     const path = require('path');
@@ -3257,10 +3304,35 @@ async function main() {
     fs.writeFileSync(path.join(impDir, 'b.md'), mdB);
     fs.writeFileSync(path.join(impDir, 't.txt'), txt);
 
+    // 需求 4：先把左侧选中目录切到别处，验证顶部入口仍固定导到 inbox
+    const selDir = 'inbox/导入时选中的目录';
+    await page.evaluate(async (p) => {
+      await fetch('/api/dirs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: p }) });
+    }, selDir);
+    await resetAndOpen(page, noteId, '导入前选中目录\n');
+    await page.click(`.tree-dir[data-dir="${selDir}"] .tname`);
+    await waitUntil(
+      async () => (await page.evaluate(async () => (await (await fetch('/api/ui')).json()).dir)) === selDir,
+      4000
+    );
+    const dirBefore = await page.evaluate(async () => (await (await fetch('/api/ui')).json()).dir);
+
     await page.click('#importBtn');
     await page.waitForTimeout(150);
     check('导入弹窗从侧栏按钮打开', await page.locator('#importOverlay.open').isVisible());
     check('未选文件时开始导入禁用', await page.locator('#impNext').isDisabled());
+    const targetInfo = await page.evaluate(() => ({
+      dir: (document.querySelector('#impTargetDir')?.textContent || '').trim(),
+      note: (document.querySelector('#impTargetNote')?.textContent || '').trim(),
+    }));
+    check(
+      '需求 4：顶部导入固定导到根目录 inbox（不跟随左侧选中目录）',
+      dirBefore === selDir &&
+        targetInfo.dir === 'inbox' &&
+        targetInfo.note.includes('固定导入到根目录 inbox') &&
+        targetInfo.note.includes('不再跟随左侧当前选中目录'),
+      { dirBefore, targetInfo }
+    );
     await page.setInputFiles('#importDlg input[data-imp-file]', [path.join(impDir, 'a.md'), path.join(impDir, 'b.md'), path.join(impDir, 't.txt')]);
     await page.waitForTimeout(120);
     check('已选文件列出 3 个', (await page.locator('#impPickedList .imp-frow').count()) === 3);
@@ -3274,22 +3346,45 @@ async function main() {
     );
     check('第 1 步主按钮文案为「开始导入」', (await page.locator('#impNext').innerText()).trim() === '开始导入');
     await page.click('#impNext');
-    // 上传完即在后台解析并自动落盘，这里直接等进入第 3 步结果页
-    await page.waitForSelector('#impResultList', { timeout: 30000 });
-    await page.waitForTimeout(250);
+    // 需求 5：上传 0→100% 后自动关闭弹窗并转后台，不再需要用户点「后台运行」
+    const autoClosed = await waitUntil(async () => !(await page.locator('#importOverlay.open').isVisible()), 10000);
+    check('上传完成自动关闭弹窗（无需用户点「后台运行」）', autoClosed);
+    check('第 2 步不再有「后台运行」确认按钮（DOM 无 #impRunBg）', (await page.locator('#impRunBg').count()) === 0);
+    // 后台任务完成：按钮进完成态 + 目录树自动刷新并展开目标目录（不用点「完成」）
+    await waitUntil(async () => (await btnPhase()).state === 'done', 20000, 40);
+    const doneBtn = await btnPhase();
+    const doneBubble = ((await page.locator('#impBubble').textContent()) || '').trim();
+    check(
+      '后台完成：按钮变完成态（data-state=done / 方案 B）+ 气泡「导入完成 · 目录已自动刷新」',
+      doneBtn.state === 'done' && doneBtn.variant === 'B' && doneBubble.includes('导入完成 · 目录已自动刷新'),
+      { doneBtn, doneBubble }
+    );
+    const treeAuto = await waitUntil(
+      async () =>
+        await page.evaluate(() => {
+          const t = document.querySelector('#tree').innerText;
+          const open = document.querySelector('.tree-dir[data-dir="inbox"] .caret')?.getAttribute('aria-expanded');
+          return t.includes('导入测试A') && t.includes('导入测试B') && t.includes('导入测试TXT') && open === 'true';
+        }),
+      8000
+    );
+    check('后台完成自动刷新目录树并展开目标目录（新笔记可见，无需确认）', treeAuto, await page.evaluate(() => document.querySelector('#tree').innerText.slice(0, 200)));
+    // 完成态里点导入按钮 = 查看结果页（撤销入口保留）
+    await page.click('#importBtn');
+    await page.waitForSelector('#impResultList', { timeout: 8000 });
+    await page.waitForTimeout(200);
     const doneText = (await page.locator('#impDoneSummary').innerText()).replace(/\s+/g, ' ');
     check('后台自动导入完成 3 篇', doneText.includes('已导入 3 篇'), doneText);
-    await page.click('#impDone');
-    await page.waitForTimeout(400);
-    const treeTxt = await page.locator('#tree').innerText();
-    check('导入的笔记出现在目录树', treeTxt.includes('导入测试A') && treeTxt.includes('导入测试B') && treeTxt.includes('导入测试TXT'), treeTxt.slice(0, 200));
-    const noteA = await apiGet(page, '/api/tree').then(async () => {
-      const tree = await page.evaluate(() => fetch('/api/tree').then((r) => r.json()));
+    check('结果页保留撤销本次导入入口', (await page.locator('#impUndo').isVisible()));
+    const noteA = await page.evaluate(async () => {
+      const tree = await fetch('/api/tree').then((r) => r.json());
       const inbox = (tree.roots || []).find((r) => r.path === 'inbox');
       const hit = (inbox?.notes || []).find((n) => n.title === '导入测试A');
-      return hit ? apiGet(page, '/api/notes/' + hit.id) : null;
+      return hit ? (await fetch('/api/notes/' + hit.id)).json() : null;
     });
-    check('Markdown front matter title/tags 保留', !!noteA && noteA.body?.title === '导入测试A' && (noteA.body?.tags || []).includes('导入') && noteA.body?.content?.includes('# 第一章'), noteA && noteA.body);
+    check('Markdown front matter title/tags 保留', !!noteA && noteA.title === '导入测试A' && (noteA.tags || []).includes('导入') && noteA.content.includes('# 第一章'), noteA);
+    await page.click('#impDone');
+    await waitUntil(async () => (await btnPhase()).phase === 'idle', 4000);
 
     // 再次导入同名 txt：重名策略选「跳过」
     await page.click('#importBtn');
@@ -3298,7 +3393,10 @@ async function main() {
     await page.waitForTimeout(100);
     await page.locator('#importDlg input[type="radio"][value="skip"]').check();
     await page.click('#impNext');
-    await page.waitForSelector('#impResultList', { timeout: 30000 });
+    await waitUntil(async () => !(await page.locator('#importOverlay.open').isVisible()), 10000);
+    await waitUntil(async () => (await btnPhase()).state === 'done', 20000, 40);
+    await page.click('#importBtn');
+    await page.waitForSelector('#impResultList', { timeout: 8000 });
     await page.waitForTimeout(200);
     const skipText = (await page.locator('#impDoneSummary').innerText()).replace(/\s+/g, ' ');
     check('重名跳过：跳过 1 篇', skipText.includes('跳过 1 篇') && skipText.includes('已导入 0 篇'), skipText);
@@ -3306,7 +3404,7 @@ async function main() {
 
     // 再导入一批（第 3 步 → 第 1 步），这次重名策略用「自动加序号」
     await page.click('#impAgain');
-    await page.waitForTimeout(150);
+    await page.waitForTimeout(200);
     check(
       '再导入一批回到第 1 步（已选文件已清空）',
       (await page.locator('#impPick').isVisible()) && (await page.locator('#impNext').innerText()).trim() === '开始导入'
@@ -3315,16 +3413,19 @@ async function main() {
     await page.waitForTimeout(100);
     await page.locator('#importDlg input[type="radio"][value="rename"]').check();
     await page.click('#impNext');
-    await page.waitForSelector('#impResultList', { timeout: 30000 });
+    await waitUntil(async () => !(await page.locator('#importOverlay.open').isVisible()), 10000);
+    await waitUntil(async () => (await btnPhase()).state === 'done', 20000, 40);
+    await page.click('#importBtn');
+    await page.waitForSelector('#impResultList', { timeout: 8000 });
     await page.waitForTimeout(200);
     check('导入后标题自动加序号', (await page.locator('#impResultList').innerText()).includes('导入测试TXT (2)'));
     await page.click('#impUndo');
     await page.waitForFunction(() => !document.querySelector('#tree').innerText.includes('导入测试TXT (2)'), null, { timeout: 10000 }).catch(() => {});
     check('撤销本次导入：笔记移入回收站', !(await page.locator('#tree').innerText()).includes('导入测试TXT (2)'));
     await page.click('#impDone');
-    await page.waitForTimeout(150);
+    await waitUntil(async () => (await btnPhase()).phase === 'idle', 4000);
 
-    // 断线恢复 + 需求 6：先把目录全部折叠，后台任务完成后目标目录应自动展开让新笔记可见
+    // 断线恢复：先把目录全部折叠，后台任务完成后目标目录应自动展开让新笔记可见
     await page.click('#foldAllBtn');
     await page.waitForTimeout(250);
     const foldedBeforeImport = await page.evaluate(() => document.querySelector('.tree-dir[data-dir="inbox"] .caret')?.getAttribute('aria-expanded'));
@@ -3334,37 +3435,367 @@ async function main() {
     await page.setInputFiles('#importDlg input[data-imp-file]', path.join(impDir, 'a.md'));
     await page.waitForTimeout(100);
     await page.click('#impNext');
-    await page.waitForTimeout(60);
-    await page.click('.imp-x'); // 处理中允许关闭：关掉弹窗，任务继续
-    await page.waitForTimeout(150);
-    check('处理中可以直接关闭弹窗（后台继续）', !(await page.locator('#importOverlay.open').isVisible()));
-    await page.click('#importBtn');
-    await page.waitForSelector('#impProgress, #impResultList', { timeout: 30000 });
-    const resumed = await page.locator('#importOverlay').isVisible();
-    await page.waitForSelector('#impResultList', { timeout: 30000 });
-    await page.waitForTimeout(250);
-    const resumeText = (await page.locator('#impDoneSummary').innerText()).replace(/\s+/g, ' ');
-    check('重新打开弹窗恢复显示任务结果（无需重新选文件）', resumed && resumeText.includes('已导入 1 篇'), resumeText);
-    await page.waitForFunction(() => document.querySelector('#tree').innerText.includes('导入测试A (2)'), null, { timeout: 10000 }).catch(() => {});
-    const importTree = await page.evaluate(() => ({
-      text: document.querySelector('#tree').innerText,
-      inboxExpanded: document.querySelector('.tree-dir[data-dir="inbox"] .caret')?.getAttribute('aria-expanded'),
-    }));
-    check('后台任务结束后新笔记进目录树', importTree.text.includes('导入测试A (2)'));
-    check('导入完成后目标目录折叠态被自动展开（新笔记可见）', importTree.inboxExpanded === 'true', importTree);
-    await page.click('#impDone');
-    await page.waitForTimeout(150);
+    await waitUntil(async () => !(await page.locator('#importOverlay.open').isVisible()), 10000);
+    await waitUntil(async () => (await btnPhase()).state === 'done', 20000, 40);
+    const importTree = await waitUntil(
+      async () =>
+        await page.evaluate(() => {
+          const t = document.querySelector('#tree').innerText;
+          const open = document.querySelector('.tree-dir[data-dir="inbox"] .caret')?.getAttribute('aria-expanded');
+          return t.includes('导入测试A (2)') && open === 'true';
+        }),
+      8000
+    );
+    check('后台任务结束后新笔记进目录树（弹窗全程关闭）', importTree);
+    check(
+      '导入完成后目标目录折叠态被自动展开（新笔记可见）',
+      (await page.evaluate(() => document.querySelector('.tree-dir[data-dir="inbox"] .caret')?.getAttribute('aria-expanded'))) === 'true'
+    );
+    await waitUntil(async () => (await btnPhase()).phase === 'idle', 4000);
 
-    // 目录右键「导入到此处…」入口：打开弹窗并取消
+    // 目录右键「导入到此处…」入口：打开弹窗（带入该目录）并取消
     await page.click('.tree-dir[data-dir="inbox"]', { button: 'right' });
     await page.waitForTimeout(150);
     await page.click('#noteCtx [data-act="import"]');
     await page.waitForTimeout(250);
     check('目录右键入口打开导入弹窗', await page.locator('#importOverlay.open').isVisible());
+    const ctxNote = (await page.locator('#impTargetNote').innerText()).trim();
+    check('需求 4：右键入口带入该目录（弹窗标注「来自目录右键」）', ctxNote.includes('导入到此处') && ctxNote.includes('带入该目录 inbox') && !ctxNote.includes('不再跟随'), ctxNote);
     await page.click('#importDlg .imp-foot .plain-btn:not(.primary)');
     await page.waitForTimeout(150);
     check('取消后导入弹窗关闭', !(await page.locator('#importOverlay.open').isVisible()));
     fs.rmSync(impDir, { recursive: true, force: true });
+  }
+
+  console.log('\n[18] 需求 1（方案 B 分段紧凑）：列表三件套平铺，无下拉菜单');
+  {
+    await resetAndOpen(page, noteId, BASE_MD);
+    const tb = await page.evaluate(() => {
+      const seg = document.querySelector('#tbListGroup');
+      const btns = seg ? [...seg.querySelectorAll('button')] : [];
+      const tools = [...document.querySelectorAll('#mdTools > *')];
+      const idx = (el) => tools.indexOf(el);
+      const rects = btns.map((b) => b.getBoundingClientRect());
+      const segCs = seg ? getComputedStyle(seg) : null;
+      return {
+        hasGroup: !!seg,
+        bg: segCs ? segCs.backgroundColor : '',
+        borderW: segCs ? segCs.borderTopWidth : '',
+        radius: segCs ? segCs.borderTopLeftRadius : '',
+        kinds: btns.map((b) => b.dataset.md).join(','),
+        titles: btns.map((b) => b.title).join(','),
+        labels: btns.map((b) => b.getAttribute('aria-label')).join(','),
+        icons: btns.map((b) => b.querySelector('use')?.getAttribute('href')).join(','),
+        sameRow: rects.length === 3 && rects.every((r) => Math.round(r.top) === Math.round(rects[0].top)),
+        gap: rects.length === 3 ? Math.abs(Math.round(rects[1].left - rects[0].right)) : -1,
+        divider: btns[1] ? getComputedStyle(btns[1]).boxShadow : '',
+        widths: rects.map((r) => Math.round(r.width)).join(','),
+        listMenu: !!document.querySelector('#listMenu'),
+        legacyBtn: !!document.querySelector('#mdTools [data-md="list"]'),
+        quoteIdx: idx(document.querySelector('#mdTools [data-md="quote"]')),
+        segIdx: idx(seg),
+        codeIdx: idx(document.querySelector('#mdTools [data-md="code"]')),
+      };
+    });
+    check('需求 1B：无下拉菜单（DOM 无 #listMenu、无 data-md="list" 汇总按钮）', !tb.listMenu && !tb.legacyBtn, tb);
+    check(
+      '需求 1B：三个列表按钮（ul / ol / task）放同一分段容器，同一行、彼此紧贴',
+      tb.hasGroup && tb.kinds === 'ul,ol,task' && tb.titles === '无序列表,有序列表,任务列表' && tb.labels === '无序列表,有序列表,任务列表' &&
+        tb.icons === '#i-ul,#i-ol,#i-task' && tb.sameRow && tb.gap === 0,
+      tb
+    );
+    check('需求 1B：分段紧凑样式（共享底色 + 1px 边框 + 圆角 + 按钮间细分隔线）', tb.bg !== 'rgba(0, 0, 0, 0)' && tb.borderW === '1px' && tb.radius !== '0px' && tb.divider.includes('inset'), tb);
+    check('需求 1B：位置在原列表按钮处（引用之后、代码之前）', tb.quoteIdx >= 0 && tb.segIdx === tb.quoteIdx + 1 && tb.codeIdx === tb.segIdx + 1, tb);
+
+    // 直接点即插入 / 再点取消，全程不弹菜单
+    await selectOffsets(page, 0, 0);
+    await page.click('#tbListGroup [data-md="ul"]');
+    await page.waitForTimeout(320);
+    const ulSaved = await saveAndGet(page, noteId);
+    const noMenu = await page.evaluate(() => !document.querySelector('#listMenu') && !document.querySelector('#mdTools .md-menu'));
+    check('需求 1B：点「无序列表」直接插入（无二级菜单弹出）', noMenu && ulSaved === '- 第一段文字\n\n第二段文字\n', { noMenu, ulSaved });
+    await page.click('#tbListGroup [data-md="ul"]');
+    await page.waitForTimeout(320);
+    const ulOff = await saveAndGet(page, noteId);
+    check('需求 1B：再点一次取消无序列表', ulOff === '第一段文字\n\n第二段文字\n', ulOff);
+    await page.click('#tbListGroup [data-md="ol"]');
+    await page.waitForTimeout(320);
+    const olSaved = await saveAndGet(page, noteId);
+    check('需求 1B：点「有序列表」直接插入', olSaved === '1. 第一段文字\n\n第二段文字\n', olSaved);
+    await page.click('#tbListGroup [data-md="task"]');
+    await page.waitForTimeout(320);
+    const taskSaved2 = await saveAndGet(page, noteId);
+    check('需求 1B：点「任务列表」直接插入（- [ ]）', taskSaved2.startsWith('- [ ]') && taskSaved2.includes('第一段文字'), taskSaved2);
+  }
+
+  console.log('\n[19] 需求 3（方案 B 刷新靠标题）：树头刷新按钮');
+  {
+    await resetAndOpen(page, noteId, '刷新测试\n');
+    const head = await page.evaluate(() => {
+      const kids = [...document.querySelector('.tree-head').children];
+      const idOf = (e) => e.id || (e.classList.contains('grow') ? 'grow' : e.className || 'title');
+      const btn = document.querySelector('#refreshTreeBtn');
+      return {
+        order: kids.map(idOf),
+        title: btn?.title || '',
+        aria: btn?.getAttribute('aria-label') || '',
+        icon: btn?.querySelector('use')?.getAttribute('href') || '',
+        foldTitle: document.querySelector('#foldAllBtn')?.title || '',
+        unfoldTitle: document.querySelector('#unfoldAllBtn')?.title || '',
+      };
+    });
+    const order = head.order;
+    check(
+      '需求 3B：树头布局「标题 ｜ 刷新 ｜ …… 收起全部 / 展开全部」',
+      order.length === 5 &&
+        order[0] === 'title' &&
+        order[1] === 'refreshTreeBtn' &&
+        order[2] === 'grow' &&
+        order[3] === 'foldAllBtn' &&
+        order[4] === 'unfoldAllBtn',
+      order
+    );
+    check(
+      '需求 3B：刷新按钮紧贴标题、在收起/展开全部左侧，title/aria 为「刷新目录」',
+      head.title === '刷新目录' && head.aria === '刷新目录' && head.icon === '#i-refresh',
+      head
+    );
+    check(
+      '既有树头按钮保留（收起全部 / 展开全部）',
+      head.foldTitle === '收起全部' && head.unfoldTitle === '展开全部'
+    );
+
+    // 刷新应真的重新拉取 /api/tree，并把新增笔记刷进树里
+    const newNote = await page.evaluate(async () => {
+      const r = await fetch('/api/notes', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dir: 'inbox', content: '# 刷新后出现\n\n正文\n', tags: [] }),
+      });
+      return (await r.json()).id;
+    });
+    await page.waitForTimeout(200);
+    const treeBefore = await page.evaluate(() => document.querySelector('#tree').innerText);
+    const treeReqBefore = reqUrls.filter((u) => u.includes('/api/tree')).length;
+    await page.click('#refreshTreeBtn');
+    await page.waitForTimeout(160);
+    const spinning = await page.evaluate(() => document.querySelector('#refreshTreeBtn')?.classList.contains('spinning'));
+    const spinningIcon = await page.evaluate(() => {
+      const el = document.querySelector('#refreshTreeBtn use');
+      return el ? getComputedStyle(el.closest('svg')).animationName : '';
+    });
+    check('需求 3：点刷新先转起来（图标旋转动画）', spinning === true && spinningIcon !== 'none', { spinning, spinningIcon });
+    await page.waitForTimeout(1100);
+    const treeReqAfter = reqUrls.filter((u) => u.includes('/api/tree')).length;
+    const treeAfter = await page.evaluate(() => document.querySelector('#tree').innerText);
+    const stillSpinning = await page.evaluate(() => document.querySelector('#refreshTreeBtn')?.classList.contains('spinning'));
+    check('需求 3：约 700ms 后旋转停止', stillSpinning === false, stillSpinning);
+    check('需求 3：重新拉取 /api/tree 并把新笔记刷进目录树', treeReqAfter > treeReqBefore && !treeBefore.includes('刷新后出现') && treeAfter.includes('刷新后出现'), {
+      treeReqBefore,
+      treeReqAfter,
+    });
+    check('需求 3：刷新完成给轻提示 Toast「目录已刷新」', (await toastText()).includes('目录已刷新'), await toastText());
+    await page.evaluate(async (id) => fetch('/api/notes/' + id, { method: 'DELETE' }), newNote);
+    await page.click('#refreshTreeBtn');
+    await page.waitForTimeout(1200);
+  }
+
+  console.log('\n[20] 需求 5（方案 B 进度环 + 呼吸箭头）：按钮态轨迹 / 小面板 / 互斥 / 刷新恢复');
+  {
+    const os = require('os');
+    const path = require('path');
+    const bgDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zfook-bg-'));
+    const N = 320;
+    const bgFiles = [];
+    for (let i = 0; i < N; i++) {
+      const p = path.join(bgDir, `bg${i}.md`);
+      fs.writeFileSync(p, `# 后台${i}\n\n正文 ${i}\n`);
+      bgFiles.push(p);
+    }
+    await resetAndOpen(page, noteId, '后台导入测试\n');
+    // 记录按钮 data-phase 轨迹（upload → fly → bg → done → idle）
+    await page.evaluate(() => {
+      window.__phases = [];
+      const btn = document.querySelector('#importBtn');
+      const rec = () => {
+        const p = btn.getAttribute('data-phase');
+        if (window.__phases[window.__phases.length - 1] !== p) window.__phases.push(p);
+      };
+      rec();
+      window.__phaseObs = new MutationObserver(rec);
+      window.__phaseObs.observe(btn, { attributes: true, attributeFilter: ['data-phase'] });
+    });
+
+    await page.click('#importBtn');
+    await page.waitForTimeout(150);
+    await page.setInputFiles('#importDlg input[data-imp-file]', bgFiles);
+    await waitUntil(async () => (await page.locator('#impPickedList .imp-frow').count()) === 320, 8000);
+    check('已选 320 个文件（用于拉长后台任务，便于观察按钮态）', (await page.locator('#impPickedList .imp-frow').count()) === 320);
+    await page.click('#impNext');
+
+    // 飞入途中：弹窗已自动关闭、按钮仍是默认外观但通道已占用
+    const flying = await waitUntil(async () => (await btnPhase()).phase === 'fly', 15000, 30);
+    const flyState = await btnPhase();
+    check('上传完成自动进入 fly（弹窗已关闭，按钮保持默认外观）', flying && flyState.state === 'idle' && !(await page.locator('#importOverlay.open').isVisible()), flyState);
+
+    // 进入后台
+    await waitUntil(async () => (await btnPhase()).phase === 'bg', 8000, 30);
+    const bgState = await btnPhase();
+    const bgBubble = ((await page.locator('#impBubble').textContent()) || '').trim();
+    check(
+      '按钮进入后台导入中态（data-state=bg / 方案 B 进度环 + 呼吸箭头）',
+      bgState.state === 'bg' && bgState.variant === 'B' && bgState.title.includes('后台导入中'),
+      bgState
+    );
+    check('转入后台气泡「已转入后台，在这里查看」', bgBubble.includes('已转入后台，在这里查看'), bgBubble);
+    const btnVisual = await page.evaluate(() => {
+      const btn = document.querySelector('#importBtn');
+      const ring = btn.querySelector('.imp-ring');
+      const breathe = btn.querySelector('.imp-breathe');
+      return {
+        ring: !!ring,
+        ringMask: ring ? getComputedStyle(ring, '::after').webkitMaskImage || getComputedStyle(ring, '::after').maskImage : '',
+        breathe: !!breathe,
+        breatheAnim: breathe ? getComputedStyle(breathe).animationName : '',
+        p: btn.style.getPropertyValue('--p'),
+      };
+    });
+    check(
+      '方案 B 视觉：conic 进度环 + 箭头呼吸动画',
+      btnVisual.ring && btnVisual.breathe && btnVisual.breatheAnim !== 'none' && btnVisual.ringMask && btnVisual.ringMask !== 'none',
+      btnVisual
+    );
+
+    // 小面板：点导入按钮开关
+    await page.click('#importBtn');
+    await page.waitForTimeout(280);
+    const panel = await page.evaluate(() => {
+      const el = document.querySelector('#impPanel');
+      const cs = el ? getComputedStyle(el) : null;
+      const bar = el?.querySelector('.p-bar i');
+      return {
+        visible: !!el && cs.visibility === 'visible' && cs.opacity === '1',
+        pct: (el?.querySelector('#impPanelPct')?.textContent || '').trim(),
+        meta: (el?.querySelector('#impPanelMeta')?.textContent || '').trim(),
+        count: (el?.querySelector('#impPanelCount')?.textContent || '').trim(),
+        barW: bar ? bar.style.width : '',
+        cancel: !!el?.querySelector('#impPanelCancel'),
+        tip: (el?.querySelector('.p-tip')?.textContent || '').trim(),
+      };
+    });
+    check(
+      '点导入按钮（后台中）打开小面板：进度% + 进度条 + 目标目录/阶段 + 文件数 + 取消任务',
+      panel.visible && /^\d+%$/.test(panel.pct) && panel.meta.includes('inbox ·') && panel.count.includes('共 320 个文件') && panel.cancel && /^\d+%$/.test(panel.barW) && panel.tip.includes('同时仅 1 个任务'),
+      panel
+    );
+    await page.click('#importBtn');
+    await page.waitForTimeout(260);
+    check('再点导入按钮收起小面板', (await page.evaluate(() => getComputedStyle(document.querySelector('#impPanel')).visibility)) === 'hidden');
+
+    // 互斥（前端）：后台任务期间目录右键「导入到此处…」被挡下，不会开启新导入、不替换当前任务
+    const jobBefore = await page.evaluate(() => localStorage.getItem('zfook.import.job') || '');
+    await page.click('.tree-dir[data-dir="inbox"]', { button: 'right' });
+    await page.waitForTimeout(180);
+    await page.click('#noteCtx [data-act="import"]');
+    await page.waitForTimeout(260);
+    const blockInfo = await page.evaluate(() => ({
+      dialogOpen: !!document.querySelector('#importOverlay.open'),
+      attn: document.querySelector('#importBtn').classList.contains('attn'),
+      job: localStorage.getItem('zfook.import.job') || '',
+      phase: document.querySelector('#importBtn').dataset.phase,
+    }));
+    check(
+      '互斥：已有后台导入任务时任何入口都不得开启新导入（toast + 按钮脉冲 + 任务不被替换）',
+      blockInfo.dialogOpen === false &&
+        blockInfo.attn === true &&
+        blockInfo.job === jobBefore &&
+        blockInfo.job.length > 0 &&
+        blockInfo.phase === 'bg' &&
+        (await toastText()).includes('已有后台导入任务在进行中，同一时间只支持一个'),
+      { blockInfo, toast: await toastText(), jobBefore }
+    );
+
+    // 互斥（服务端）：绕过前端直接发第二个任务 → 409 import_busy
+    // 用 Node 侧的 fetch 打真实服务（不走页面请求，避免浏览器为 409 记控制台错误）
+    const conflictFd = new FormData();
+    conflictFd.append('paths', 'x.md');
+    conflictFd.append('files', new Blob(['# 第二个任务\n\n正文\n'], { type: 'text/markdown' }), 'x.md');
+    conflictFd.append('targetDir', 'inbox');
+    conflictFd.append('conflict', 'rename');
+    const conflictRes = await fetch(BASE + '/api/import/jobs', { method: 'POST', body: conflictFd });
+    let conflictBody = null;
+    try {
+      conflictBody = await conflictRes.json();
+    } catch {
+      conflictBody = null;
+    }
+    check(
+      '互斥（服务端）：已有活跃任务时 POST /api/import/jobs 返回 409 + import_busy',
+      conflictRes.status === 409 &&
+        conflictBody?.error?.code === 'import_busy' &&
+        String(conflictBody?.error?.message || '').includes('同一时间只支持一个'),
+      { status: conflictRes.status, body: conflictBody }
+    );
+
+    // 刷新页面之前先记下按钮 data-phase 轨迹（upload → fly → bg）
+    const traj = await page.evaluate(() => window.__phases || []);
+    check(
+      'data-phase 轨迹：upload → fly → bg（上传完成后自动转后台）',
+      traj.indexOf('upload') >= 0 && traj.indexOf('fly') > traj.indexOf('upload') && traj.indexOf('bg') > traj.indexOf('fly'),
+      traj
+    );
+
+    // 这一批后台任务等它自己跑完：完成后自动刷新目录树 + 展开目标目录，然后静默回 idle
+    const bgDone = await waitUntil(async () => (await btnPhase()).state === 'done', 30000, 40);
+    const bgTree = await waitUntil(
+      async () =>
+        await page.evaluate(() => {
+          const t = document.querySelector('#tree').innerText;
+          const open = document.querySelector('.tree-dir[data-dir="inbox"] .caret')?.getAttribute('aria-expanded');
+          return t.includes('后台0') && t.includes('后台319') && open === 'true';
+        }),
+      15000
+    );
+    check('后台任务完成后自动刷新目录树并展开目标目录（无需确认）', bgDone && bgTree);
+    // 完成后 1.9s 静默回默认箭头（data-phase -> idle）
+    const backToIdle = await waitUntil(async () => (await btnPhase()).phase === 'idle', 8000, 40);
+    const idleState = await btnPhase();
+    check('完成态约 1.9s 后静默回默认箭头（data-phase=idle / data-state=idle）', backToIdle && idleState.state === 'idle', idleState);
+
+    // ---- 刷新页面恢复：新起一个更长的任务，进后台后立刻刷新页面 ----
+    const N2 = 420;
+    const bgFiles2 = [];
+    for (let i = 0; i < N2; i++) {
+      const p = path.join(bgDir, `re${i}.md`);
+      fs.writeFileSync(p, `# 恢复${i}\n\n正文 ${i}\n`);
+      bgFiles2.push(p);
+    }
+    await page.click('#importBtn');
+    await page.waitForTimeout(150);
+    await page.setInputFiles('#importDlg input[data-imp-file]', bgFiles2);
+    await waitUntil(async () => (await page.locator('#impPickedList .imp-frow').count()) === N2, 8000);
+    await page.click('#impNext');
+    await waitUntil(async () => (await btnPhase()).phase === 'bg', 20000, 30);
+    const jobIdInLs = await page.evaluate(() => localStorage.getItem('zfook.import.job') || '');
+    check('后台任务号写入 localStorage（刷新后据此恢复）', jobIdInLs.length >= 16, jobIdInLs);
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    const restored = await waitUntil(async () => (await btnPhase()).phase === 'bg', 6000, 40);
+    const restoredState = await btnPhase();
+    check('刷新页面后自动恢复按钮后台态并继续轮询（不弹窗卡住）', restored && restoredState.state === 'bg', restoredState);
+    // 恢复后依旧会跑到完成：自动刷新目录树 + 展开目标目录
+    const resDone = await waitUntil(async () => (await btnPhase()).state === 'done', 40000, 40);
+    const resTree = await waitUntil(
+      async () =>
+        await page.evaluate(() => {
+          const t = document.querySelector('#tree').innerText;
+          const open = document.querySelector('.tree-dir[data-dir="inbox"] .caret')?.getAttribute('aria-expanded');
+          return t.includes('恢复0') && t.includes('恢复419') && open === 'true';
+        }),
+      20000
+    );
+    check('刷新恢复的任务完成后同样自动刷新目录并展开目标目录', resDone && resTree);
+    await waitUntil(async () => (await btnPhase()).phase === 'idle', 8000, 40);
+    fs.rmSync(bgDir, { recursive: true, force: true });
   }
 
   await resetAndOpen(page, noteId, BASE_MD);

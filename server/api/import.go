@@ -76,12 +76,21 @@ func writePartToFile(r io.Reader, dst string, limit int64) (int64, error) {
 	return n, nil
 }
 
+// importBusyMsg 已有后台导入任务时的统一提示（前端直接展示）。
+const importBusyMsg = "已有后台导入任务在进行中，同一时间只支持一个"
+
 // importCreateJob：上传文件，落盘后返回任务号，由后台 worker 自动解析并写入笔记。
 //
 //	POST /api/import/jobs  multipart：paths=<相对路径> + files=<文件> 交替，末尾是选项字段
 //
 // 用 MultipartReader 流式读：原件直接写到 .imports/<id>/inputs/，不进内存。
+// 服务端互斥：已有排队 / 解析 / 写入中的任务时直接 409（import_busy），不再堆队列。
 func (h *handler) importCreateJob(w http.ResponseWriter, r *http.Request) {
+	// 先做一次便宜的前置检查：已有活跃任务就别让客户端白传几百 MB
+	if h.imports.activeJobID() != "" {
+		writeErr(w, http.StatusConflict, "import_busy", importBusyMsg)
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxImportBody)
 	mr, err := r.MultipartReader()
 	if err != nil {
@@ -247,13 +256,23 @@ func (h *handler) importCreateJob(w http.ResponseWriter, r *http.Request) {
 		Options:   opts,
 		Results:   []importer.CommitResult{},
 	}
+	// 权威互斥检查：上传期间可能有另一个上传先建好了任务，这里在锁里再确认一次。
+	// 命中则 409（defer 会把这次半截任务目录删掉，不留垃圾）。
+	h.imports.createMu.Lock()
+	if h.imports.activeJobID() != "" {
+		h.imports.createMu.Unlock()
+		writeErr(w, http.StatusConflict, "import_busy", importBusyMsg)
+		return
+	}
 	if err := saveImportJob(dir, job); err != nil {
+		h.imports.createMu.Unlock()
 		log.Printf("zfook: 写入导入任务失败: %v", err)
 		writeErr(w, http.StatusInternalServerError, "internal", "创建导入任务失败")
 		return
 	}
 	keepDir = true
 	h.imports.enqueue(id)
+	h.imports.createMu.Unlock()
 	writeJSON(w, http.StatusCreated, map[string]any{"id": id})
 }
 

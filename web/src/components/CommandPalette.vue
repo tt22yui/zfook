@@ -215,7 +215,7 @@ async function loadList(q: string) {
     hits.slice(0, 20).forEach((hit) => out.push(noteItemFromHit(hit, raw)))
     if ('导入笔记'.includes(lower) || 'import'.includes(lower) || 'onenote'.includes(lower)) {
       out.push(
-        cmdItem('import', '导入笔记…', 'OneNote / Markdown / TXT', () => openImport(), raw)
+        cmdItem('import', '导入笔记…', 'OneNote / Markdown / TXT · 固定导入到根目录 inbox', () => openImport(), raw)
       )
     }
     out.push(
@@ -244,7 +244,7 @@ async function loadList(q: string) {
       cmdItem(
         'import',
         '导入笔记…',
-        'OneNote / Markdown / TXT · 导入到 ' + (state.prefs.dir || 'inbox'),
+        'OneNote / Markdown / TXT · 固定导入到根目录 inbox',
         () => openImport(),
         ''
       )

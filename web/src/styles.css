@@ -51,7 +51,8 @@ svg.i{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.6;
   width:var(--rail-w);flex:0 0 var(--rail-w);display:flex;flex-direction:column;
   background:var(--panel);border-right:1px solid var(--line);position:relative;z-index:20;
 }
-.rail-top{padding:14px 14px 8px;display:flex;align-items:center;gap:8px}
+/* position:relative：导入按钮的脉冲扩散（.btn-pulse）以它为定位上下文 */
+.rail-top{padding:14px 14px 8px;display:flex;align-items:center;gap:8px;position:relative}
 .rail-brand{display:flex;align-items:center;gap:9px;min-width:0}
 .brand-mark{width:22px;height:22px;display:block}
 .rail-brand b{font-size:13.5px;letter-spacing:.1em;font-weight:600}
@@ -1370,4 +1371,155 @@ html[data-theme="light"] .ctx-sw[aria-pressed="true"]::after{background:rgba(255
   #printDoc blockquote{border-left:2px solid #b9a98e;color:#444}
   #printDoc a{color:#7a541c;border-bottom:0}
   #printDoc .md-tag{background:#f4eee2;color:#7a541c;border:0}
+}
+
+/* ========== 10. 交互改版：列表分段紧凑 / 树头刷新 / 后台导入（方案 B） ========== */
+
+/* ---- 10a. Markdown 工具条：列表三件套分段紧凑（共享底色 + 细分隔线） ---- */
+.tb-seg{
+  display:inline-flex;align-items:center;background:var(--panel-2);
+  border:1px solid var(--line);border-radius:9px;padding:1px;margin:0 5px;flex:0 0 auto;
+}
+.tb-seg .tb{width:26px;height:26px;border-radius:5px}
+.tb-seg .tb + .tb{box-shadow:inset 1px 0 0 var(--line)}
+.tb-seg .tb:hover{background:var(--bg);color:var(--accent)}
+.tb-seg .tb svg.i{width:14px;height:14px}
+
+/* ---- 10b. 树头刷新按钮（方案 B：刷新靠标题） ---- */
+.tree-head .mini.fold-btn.refresh-btn svg.i{width:14px;height:14px;stroke-width:1.7}
+.tree-head .mini.fold-btn.refresh-btn.spinning{color:var(--accent)}
+.tree-head .mini.fold-btn.refresh-btn.spinning svg.i{animation:spin .7s linear}
+/* 刷新中的节点微闪，提示目录已重新拉取 */
+#tree.tree-refreshing .tree-row{animation:zfShimmer 640ms ease}
+@keyframes zfShimmer{0%{background:transparent}45%{background:var(--panel-2)}100%{background:transparent}}
+
+/* ---- 10c. 导入弹窗：目标目录与来源说明 ---- */
+.imp-target{
+  display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+  padding:8px 10px;margin-bottom:10px;border:1px dashed var(--line);
+  border-radius:8px;background:var(--panel-2);font-size:11.5px;color:var(--fg-mute);
+}
+.imp-target-lab{font-size:11px;letter-spacing:.04em}
+.imp-target-dir{
+  font-family:var(--font-mono);font-size:10.5px;color:var(--accent);
+  background:var(--accent-soft);border:1px solid var(--accent-line);border-radius:6px;padding:2px 7px;
+}
+.imp-target-note{flex:1;min-width:150px;font-size:10.5px;line-height:1.6;color:var(--fg-dim)}
+html[data-theme="light"] .imp-target{background:var(--panel)}
+
+/* ---- 10d. 侧栏导入按钮：三态（默认箭头 / 进度环 + 呼吸箭头 / 环变绿 + ✓） ---- */
+.imp-btn{position:relative}
+.imp-btn .imp-arrow{width:17px;height:17px}
+.imp-btn[data-state="bg"],
+.imp-btn[data-state="bg"]:hover{color:var(--accent);background:var(--accent-soft)}
+.imp-btn[data-state="done"],
+.imp-btn[data-state="done"]:hover{
+  color:var(--ok);background:color-mix(in srgb, var(--ok) 16%, transparent);
+}
+/* 进度环：conic-gradient + radial mask（--p 由按钮内联样式给出） */
+.imp-ring{
+  position:absolute;left:50%;top:50%;width:28px;height:28px;margin:-14px 0 0 -14px;
+  border-radius:50%;pointer-events:none;
+}
+.imp-ring::after{
+  content:"";position:absolute;inset:0;border-radius:50%;
+  background:conic-gradient(var(--ring-c,var(--accent)) calc(var(--p,0) * 1%), var(--line) 0);
+  -webkit-mask:radial-gradient(farthest-side, transparent calc(100% - 2.5px), #000 calc(100% - 2px));
+  mask:radial-gradient(farthest-side, transparent calc(100% - 2.5px), #000 calc(100% - 2px));
+}
+.imp-ring.full{--ring-c:var(--ok);--p:100}
+.imp-ring.full::after{background:conic-gradient(var(--ok) 100%, var(--ok) 0)}
+.imp-breathe{
+  position:absolute;inset:0;display:grid;place-items:center;
+  animation:zfBreathe 1.6s ease-in-out infinite alternate;
+}
+.imp-check{
+  position:absolute;inset:0;display:grid;place-items:center;color:var(--ok);
+  animation:zfPopIn 420ms cubic-bezier(.34,1.56,.64,1);
+}
+.imp-check .i{width:17px;height:17px;stroke-width:2.1}
+.imp-btn.arrived{animation:zfPop 460ms cubic-bezier(.34,1.56,.64,1)}
+.imp-btn.attn{animation:zfAttn 620ms ease 2}
+/* 脉冲扩散：left/top/width/height 由 Rail.vue 按导入按钮实测 rect 写成 px（挂在 .rail-top 内，
+   它已 position:relative）。不用 inset:-2px 撑满父级 —— 那样会相对整条侧栏铺开。 */
+.btn-pulse{
+  position:absolute;border-radius:11px;border:1px solid var(--accent);
+  pointer-events:none;animation:zfPulseOut 650ms ease-out forwards;
+}
+@keyframes zfBreathe{from{transform:translateY(0)}to{transform:translateY(-1.8px)}}
+@keyframes zfPop{0%{transform:scale(1)}35%{transform:scale(1.22)}70%{transform:scale(.94)}100%{transform:scale(1)}}
+@keyframes zfPopIn{0%{transform:scale(.6);opacity:0}60%{transform:scale(1.12);opacity:1}100%{transform:scale(1);opacity:1}}
+@keyframes zfAttn{0%,100%{box-shadow:0 0 0 0 rgba(217,178,106,0)}50%{box-shadow:0 0 0 5px var(--accent-soft)}}
+@keyframes zfPulseOut{0%{transform:scale(1);opacity:.85}100%{transform:scale(2);opacity:0}}
+
+/* ---- 10e. 飞入卡片（方案 B 带 2 个残影拖尾） ---- */
+.fly-card{
+  position:fixed;z-index:150;pointer-events:none;display:inline-flex;align-items:center;gap:6px;
+  height:34px;padding:0 12px;border-radius:999px;background:var(--panel-2);
+  border:1px solid var(--accent-line);color:var(--fg);font-size:11.5px;
+  box-shadow:0 12px 30px -12px rgba(0,0,0,.7);will-change:transform,opacity;transform-origin:center;
+}
+.fly-card .fly-ic{display:grid;place-items:center;color:var(--accent)}
+.fly-card .fly-ic .i{width:13px;height:13px}
+.fly-card .fly-t{font-family:var(--font-mono);font-size:10.5px;color:var(--fg-dim)}
+.fly-card.ghost{background:var(--accent-soft);color:var(--accent)}
+
+/* ---- 10f. 气泡 + 后台任务小面板（绝对定位在 #rail 内） ---- */
+.imp-bubble{
+  position:absolute;z-index:45;max-width:220px;background:var(--panel-2);
+  border:1px solid var(--accent-line);color:var(--fg);font-size:11.5px;line-height:1.2;
+  padding:8px 10px;border-radius:8px;pointer-events:none;
+  box-shadow:0 10px 26px -14px rgba(0,0,0,.8);
+  opacity:0;visibility:hidden;transform:translateY(-4px);
+  transition:opacity 220ms ease,transform 220ms ease,visibility 220ms;
+}
+.imp-bubble.on{opacity:1;visibility:visible;transform:none}
+
+.imp-panel{
+  position:absolute;z-index:50;width:236px;background:var(--panel);
+  border:1px solid var(--line);border-radius:12px;padding:10px;
+  box-shadow:0 18px 44px -18px rgba(0,0,0,.55);
+  opacity:0;visibility:hidden;pointer-events:none;transform:translateY(-6px) scale(.98);
+  transition:opacity 180ms ease,transform 180ms ease,visibility 180ms;
+}
+.imp-panel.on{opacity:1;visibility:visible;pointer-events:auto;transform:none}
+.imp-panel .p-head{display:flex;align-items:center;gap:6px;font-size:11.5px}
+.imp-panel .p-dot{
+  width:6px;height:6px;border-radius:50%;background:var(--accent);
+  box-shadow:0 0 0 3px var(--accent-soft);animation:zfBlink 1.6s ease-in-out infinite;flex:0 0 auto;
+}
+.imp-panel .p-title{font-weight:600;color:var(--fg)}
+.imp-panel .p-pct{margin-left:auto;font-family:var(--font-mono);font-size:10.5px;color:var(--accent)}
+.imp-panel .p-x{width:20px;height:20px;border-radius:5px;display:grid;place-items:center;color:var(--fg-mute);flex:0 0 auto}
+.imp-panel .p-x:hover{background:var(--panel-2);color:var(--fg)}
+.imp-panel .p-x .i{width:11px;height:11px}
+.imp-panel .p-bar{margin:8px 0 6px;height:4px;border-radius:99px;background:var(--line);overflow:hidden}
+.imp-panel .p-bar i{
+  display:block;height:100%;width:0;border-radius:99px;
+  background:linear-gradient(90deg,var(--accent),#f0d9a8);transition:width 400ms ease;
+}
+.imp-panel .p-meta{font-size:10.5px;color:var(--fg-dim);font-family:var(--font-mono);line-height:1.5}
+.imp-panel .p-files{display:flex;gap:4px;flex-wrap:wrap;margin-top:7px}
+.imp-panel .p-file{
+  font-family:var(--font-mono);font-size:9.5px;color:var(--fg-mute);
+  border:1px solid var(--line);border-radius:4px;padding:1px 5px;
+  max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+.imp-panel .p-foot{
+  display:flex;align-items:center;gap:8px;margin-top:9px;padding-top:8px;
+  border-top:1px dashed var(--line-soft);
+}
+.imp-panel .p-cancel{
+  height:26px;padding:0 9px;font-size:11.5px;border-radius:7px;flex:0 0 auto;
+  color:var(--danger);border-color:color-mix(in srgb, var(--danger) 45%, var(--line));
+}
+.imp-panel .p-cancel:hover{background:var(--panel-2);border-color:var(--danger)}
+.imp-panel .p-cancel[disabled]{opacity:.55;cursor:default}
+.imp-panel .p-tip{font-size:9.5px;color:var(--fg-mute);margin-left:auto}
+@keyframes zfBlink{0%,100%{opacity:1}50%{opacity:.35}}
+
+/* 窄屏（rail 以浮层出现、多一个收起按钮）：气泡 / 面板不遮挡按钮 */
+@media (max-width: 880px){
+  .imp-bubble{max-width:200px}
+  .imp-panel{width:min(236px, calc(100vw - 32px))}
 }

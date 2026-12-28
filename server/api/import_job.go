@@ -158,6 +158,10 @@ type importManager struct {
 
 	queue chan string
 
+	// createMu 串行化「检查有没有活跃任务 + 落盘建任务」，保证同一时间只有一个后台导入任务
+	//（服务端互斥，兜住两个并发上传同时通过检查的情况）。
+	createMu sync.Mutex
+
 	startOnce sync.Once
 }
 
@@ -338,6 +342,16 @@ func (m *importManager) listJobs(active bool) []importJobSummary {
 		out = out[:20]
 	}
 	return out
+}
+
+// activeJobID 返回当前排队 / 处理中的任务号（没有返回空串）。
+// 服务端互斥用：同一时间只支持一个后台导入任务，避免队列堆积与解析组件（one2html）资源冲突。
+func (m *importManager) activeJobID() string {
+	jobs := m.listJobs(true)
+	if len(jobs) == 0 {
+		return ""
+	}
+	return jobs[0].ID
 }
 
 // getJob 读取一个任务。任务文件不存在或内容已损坏都按「不存在」处理（前端会清记录回到第 1 步）；

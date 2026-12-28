@@ -3,6 +3,7 @@ import { api } from './api'
 import type { Note, NoteMeta, Prefs, ThemePref, TrashItem, TreeNode } from './types'
 import { deriveTitle, effectiveTitle, hhmm, safeFileName, titleOf } from './lib/utils'
 import { renderDoc } from './lib/markdown'
+import { isBgBusy, showAttn } from './lib/importBg'
 
 export interface EditorApi {
   getValue(): string
@@ -51,6 +52,11 @@ export const state = reactive({
   paletteOpen: false,
   importOpen: false,
   importDir: 'inbox',
+  /**
+   * 导入入口来源：top = 顶部入口（侧栏导入按钮 / 命令面板），固定导到根目录 inbox；
+   * context = 目录右键「导入到此处…」，带入该目录。弹窗据此给出不同的目标目录说明。
+   */
+  importSource: 'top' as 'top' | 'context',
   dirPopOpen: false,
   dirInputNonce: 0,
   printHTML: '',
@@ -491,8 +497,9 @@ export function toggleDir(path: string) {
 }
 
 /**
- * 选中目录：只设置选中目录并把视图切回编辑区（展开/折叠由 caret 单独负责）。
- * 目录行点击不再 toggle collapsed —— 避免「点一下想选中却把目录折起来」。
+ * 选中目录：只设置选中目录并把视图切回编辑区。
+ * 注意这里「不动 collapsed」：目录行的展开 / 收起由 NoteTree 在 click 里另调 toggleDir
+ * （点行 = 选中 + 开合；点 caret = 只开合不改选中），展开状态照旧持久化。
  */
 export function selectDir(path: string) {
   state.prefs.dir = path
@@ -1128,12 +1135,23 @@ export async function setDirColor(path: string, color: string, recursive = false
 
 /* ---------------- 导入笔记弹窗 ---------------- */
 
-/** 打开导入弹窗；dir 为空时落在当前选中的目录（C 方案：目录右键「导入到此处…」传目录路径） */
+/**
+ * 打开导入弹窗。
+ * - 不带目录（侧栏导入按钮 / 命令面板「导入笔记…」）：**固定导到根目录 inbox**，不再跟随左侧当前选中目录；
+ * - 带目录（目录右键「导入到此处…」）：用指定目录，弹窗里标注「带入该目录」。
+ * 互斥：同一时间只支持一个后台导入任务（含飞入途中），占用期间任何入口都不得开启新导入。
+ */
 export function openImport(dir?: string) {
   closeNoteCtx()
   state.settingsOpen = false
   state.paletteOpen = false
-  state.importDir = dir || state.prefs.dir || 'inbox'
+  if (isBgBusy()) {
+    toast('已有后台导入任务在进行中，同一时间只支持一个')
+    showAttn()
+    return
+  }
+  state.importDir = dir || 'inbox'
+  state.importSource = dir ? 'context' : 'top'
   state.importOpen = true
 }
 

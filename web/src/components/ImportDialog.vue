@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { api } from '../api'
-import type { ImportJob, ImportJobStatus } from '../api'
+import type { ImportJob } from '../api'
 import {
   allDirPaths,
   clearCurrentNote,
@@ -14,21 +14,27 @@ import {
   state,
   toast,
 } from '../state'
+import {
+  abortUpload,
+  beginUpload,
+  cancelBg,
+  importBg,
+  isActiveStatus,
+  isBgBusy,
+  jobPct,
+  resetImportBg,
+  setDialogOpen,
+  setUploadPct,
+  showAttn,
+  startBackground,
+} from '../lib/importBg'
 
 type Picked = { path: string; file: File }
 
-/** 当前任务的 id 存在这里：关掉弹窗 / 刷新页面后回来还能接着看进度与结果。 */
-const JOB_KEY = 'zfook.import.job'
-/** 轮询间隔：太频繁没必要，太慢进度条会卡顿。 */
-const POLL_MS = 900
 /** 结果列表最多渲染多少行（几千篇时 DOM 会拖死浏览器）。 */
 const MAX_ROWS = 200
 
 const step = ref<1 | 2 | 3>(1)
-/** uploading 只表示「正在上传」：处理中允许关闭弹窗，任务在后台继续。 */
-const uploading = ref(false)
-const uploadPct = ref(0)
-const cancelBusy = ref(false)
 const errMsg = ref('')
 const picked = ref<Picked[]>([])
 const assets = ref<Picked[]>([])
@@ -40,50 +46,29 @@ const conflict = ref<'rename' | 'skip'>('rename')
 const keepDirs = ref(true)
 const keepMtime = ref(true)
 
-const jobId = ref('')
-const job = ref<ImportJob | null>(null)
 const undoBusy = ref(false)
 const undone = ref(false)
 
+const dialogRef = ref<HTMLElement | null>(null)
 const fileInput = ref<HTMLInputElement | null>(null)
 const folderInput = ref<HTMLInputElement | null>(null)
 
 const NOTE_EXT = new Set(['md', 'markdown', 'txt', 'one', 'onepkg'])
 const IMG_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp'])
 
-let pollTimer: number | undefined
+/* ---------------- 与后台任务状态机的绑定 ---------------- */
+
+/** 上传中：靠状态机的 phase 判断，避免两处各存一份。 */
+const uploading = computed(() => importBg.phase === 'upload')
+const uploadPct = computed(() => importBg.uploadPct)
+const job = computed<ImportJob | null>(() => importBg.job)
+const cancelling = computed(() => importBg.cancelling)
 
 /* ---------------- 基础工具 ---------------- */
-
-function lsGet(key: string): string {
-  try {
-    return localStorage.getItem(key) || ''
-  } catch {
-    return ''
-  }
-}
-function lsSet(key: string, val: string) {
-  try {
-    localStorage.setItem(key, val)
-  } catch {
-    /* 隐私模式下 localStorage 可能不可用，忽略 */
-  }
-}
-function lsRemove(key: string) {
-  try {
-    localStorage.removeItem(key)
-  } catch {
-    /* 同上 */
-  }
-}
 
 function extOf(name: string): string {
   const i = name.lastIndexOf('.')
   return i >= 0 ? name.slice(i + 1).toLowerCase() : ''
-}
-
-function isActiveStatus(status: ImportJobStatus): boolean {
-  return status === 'queued' || status === 'parsing' || status === 'committing'
 }
 
 /** 后端在排队/处理中的任务状态文案。 */
@@ -107,12 +92,7 @@ const phaseText = computed(() => {
 })
 
 /** 进度百分比；total 未知时返回 null（进度条用不确定态动画）。 */
-const progressPct = computed<number | null>(() => {
-  const total = job.value?.progress?.total || 0
-  const done = job.value?.progress?.done || 0
-  if (total <= 0) return null
-  return Math.max(0, Math.min(100, Math.round((done / total) * 100)))
-})
+const progressPct = computed<number | null>(() => jobPct(job.value))
 
 const progressDetail = computed(() => {
   const p = job.value?.progress
@@ -139,6 +119,15 @@ const dirOptions = computed(() => {
 })
 
 const stepSub = computed(() => `第 ${step.value} 步 / 共 3 步`)
+
+/**
+ * 需求 4：顶部入口（侧栏导入按钮 / 命令面板）固定导到根目录 inbox，不再跟随左侧当前选中目录；
+ * 目录右键「导入到此处…」则带入该目录。
+ */
+const targetNote = computed(() => {
+  if (state.importSource === 'context') return `来自目录右键「导入到此处…」：带入该目录 ${targetDir.value || 'inbox'}。`
+  return '顶部入口：固定导入到根目录 inbox，不再跟随左侧当前选中目录。'
+})
 
 const counts = computed(() => {
   const c = { one: 0, md: 0, txt: 0 }
@@ -267,141 +256,20 @@ function fmtSize(n: number): string {
   return (n / 1024 / 1024).toFixed(1) + ' MB'
 }
 
-/* ---------------- 任务轮询 ---------------- */
+/* ---------------- 完成后刷新目录 ---------------- */
 
-function stopPolling() {
-  if (pollTimer !== undefined) {
-    clearInterval(pollTimer)
-    pollTimer = undefined
-  }
-}
-
-function startPolling() {
-  stopPolling()
-  pollTimer = window.setInterval(() => void pollOnce(), POLL_MS)
-}
-
+/** 结果页 / 撤销后刷新：目标目录若折叠则先展开（含所有祖先），否则新笔记在树里看不见 */
 async function refreshAfterImport() {
-  // 导入完成后目标目录若处于折叠态，新笔记在树里看不到：先展开目标目录（含所有祖先）再刷新
-  const dir = (job.value?.options?.targetDir || targetDir.value || state.importDir || 'inbox').trim() || 'inbox'
+  const dir = (importBg.targetDir || state.importDir || 'inbox').trim() || 'inbox'
   expandPath(dir)
   persistPrefs()
-  await Promise.all([
-    refreshTree().catch(() => {}),
-    refreshTrash().catch(() => {}),
-  ])
+  await Promise.all([refreshTree().catch(() => {}), refreshTrash().catch(() => {})])
 }
 
-/** 进入终态（完成/失败/取消）后统一走这里：停轮询、进第 3 步、刷新目录树。 */
-function settle(j: ImportJob) {
-  job.value = j
-  undone.value = j.undone
-  if (!isActiveStatus(j.status)) {
-    stopPolling()
-    step.value = 3
-    void refreshAfterImport()
-  }
-}
-
-/** 连续 404 计数：只有连续确认两次才判定任务已过期，单次抖动的 404 不丢任务。 */
-let missSeq = 0
-
-/** 任务确实没了（超过保留期被清理）：清记录回到第 1 步。 */
-function markExpired() {
-  stopPolling()
-  lsRemove(JOB_KEY)
-  job.value = null
-  jobId.value = ''
-  missSeq = 0
-  step.value = 1
-  errMsg.value = '导入任务已过期，请重新选择文件'
-}
-
-async function pollOnce() {
-  const id = jobId.value
-  if (!id) return
-  try {
-    const j = await api.importGetJob(id)
-    if (jobId.value !== id) return // 轮询期间重置过
-    missSeq = 0
-    settle(j)
-  } catch (e: any) {
-    if (e?.status === 404) {
-      // 服务端读写 job.json 撞车（Windows 共享冲突）也可能回一次 404，先再确认一次；
-      // 读取失败（503）与网络抖动都保持现状，下一轮继续拉。
-      missSeq++
-      if (missSeq >= 2) markExpired()
-    }
-  }
-}
-
-/** 拉任务状态：404 隔一会儿再确认一次，避免把瞬时失败当「任务不存在」。 */
-async function fetchJob(id: string): Promise<ImportJob | null> {
-  for (let i = 0; i < 2; i++) {
-    try {
-      return await api.importGetJob(id)
-    } catch (e: any) {
-      if (e?.status !== 404 || i === 1) throw e
-      await new Promise((r) => setTimeout(r, 300))
-    }
-  }
-  return null
-}
-
-/** 打开弹窗时恢复上次的任务：先看 localStorage，再看服务端有没有跑着的任务。 */
-async function restore() {
-  missSeq = 0
-  const saved = lsGet(JOB_KEY)
-  if (saved) {
-    try {
-      const j = await fetchJob(saved)
-      if (j) {
-        jobId.value = j.id
-        job.value = j
-        undone.value = j.undone
-        if (isActiveStatus(j.status)) {
-          step.value = 2
-          startPolling()
-        } else {
-          step.value = 3
-          // 关着弹窗期间任务已经跑完：重新打开时补一次目录树刷新（并展开目标目录）
-          void refreshAfterImport()
-        }
-        return
-      }
-    } catch (e: any) {
-      if (e?.status === 404) lsRemove(JOB_KEY)
-    }
-  }
-  try {
-    const jobs = await api.importActiveJobs()
-    const first = jobs[0]
-    if (first?.id) {
-      const j = await fetchJob(first.id)
-      if (j) {
-        lsSet(JOB_KEY, j.id)
-        jobId.value = j.id
-        job.value = j
-        step.value = 2
-        startPolling()
-        return
-      }
-    }
-  } catch {
-    /* 拉不到就按没有任务处理 */
-  }
-  step.value = 1
-}
-
-/* ---------------- 主要动作 ---------------- */
+/* ---------------- 打开 / 关闭 ---------------- */
 
 function resetAll() {
-  stopPolling()
-  missSeq = 0
   step.value = 1
-  uploading.value = false
-  uploadPct.value = 0
-  cancelBusy.value = false
   errMsg.value = ''
   picked.value = []
   assets.value = []
@@ -410,27 +278,67 @@ function resetAll() {
   conflict.value = 'rename'
   keepDirs.value = true
   keepMtime.value = true
-  job.value = null
-  jobId.value = ''
   undoBusy.value = false
   undone.value = false
+}
+
+/** 打开弹窗时按状态机当前阶段落到对应步骤。 */
+function onOpen() {
+  resetAll()
+  setDialogOpen(true)
+  const phase = importBg.phase
+  if (phase === 'upload' || phase === 'fly' || phase === 'bg') {
+    targetDir.value = importBg.targetDir || state.importDir || 'inbox'
+    if (importBg.job) undone.value = importBg.job.undone
+    step.value = 2
+    return
+  }
+  if (phase === 'done') {
+    targetDir.value = importBg.targetDir || state.importDir || 'inbox'
+    if (importBg.job) undone.value = importBg.job.undone
+    step.value = 3
+    return
+  }
+  // 空闲：清掉上一次的终态结果（失败 / 取消留下的），回到第 1 步
+  resetImportBg()
+  targetDir.value = state.importDir || 'inbox'
+  step.value = 1
 }
 
 watch(
   () => state.importOpen,
   (open) => {
-    if (open) {
-      resetAll()
-      targetDir.value = state.importDir || 'inbox'
-      void restore()
-    } else {
-      // 关弹窗只是停止轮询，任务继续跑；记录留着下次回来接着看
-      stopPolling()
+    if (open) onOpen()
+    else setDialogOpen(false)
+  }
+)
+
+/** 后台任务阶段 / 状态变化：弹窗开着就同步到对应步骤 */
+watch(
+  () => importBg.phase,
+  (phase) => {
+    if (!state.importOpen) return
+    if (phase === 'done') {
+      step.value = 3
+      if (importBg.job) undone.value = importBg.job.undone
+      return
+    }
+    if (phase === 'bg' && step.value === 1) step.value = 2
+    if (phase !== 'idle') return
+    if (importBg.job && !isActiveStatus(importBg.job.status)) {
+      // 失败 / 取消：终态结果已经落在 store 里，切到结果页
+      step.value = 3
+      return
+    }
+    if (step.value === 2 && !importBg.job) {
+      // 任务在服务端过期被清理（连续 404）：别停在「处理中」，回到第 1 步并说明原因
+      step.value = 1
+      errMsg.value = '导入任务已过期，请重新选择文件'
     }
   }
 )
 
-onBeforeUnmount(stopPolling)
+onBeforeUnmount(() => setDialogOpen(false))
 
 function tryClose() {
   if (uploading.value) return // 上传进行中先不让关，避免半截上传
@@ -441,62 +349,58 @@ function onBackdrop(e: MouseEvent) {
   if (e.target === e.currentTarget) tryClose()
 }
 
-/** 上传文件并创建后台任务（成功后进入第 2 步开始轮询）。 */
+/** 弹窗中心（飞入动画的起点） */
+function dialogCenter(): { x: number; y: number } {
+  const el = dialogRef.value
+  const r = el
+    ? el.getBoundingClientRect()
+    : { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight }
+  return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height * 0.58) }
+}
+
+/**
+ * 上传并创建后台任务。
+ * 上传 0→100% 后**自动关闭弹窗并转入后台**（文件胶囊飞入侧栏按钮 + 轮询），
+ * 不再需要用户点「后台运行」确认。
+ */
 async function startImport() {
   if (uploading.value || !picked.value.length) return
-  uploading.value = true
-  uploadPct.value = 0
+  if (isBgBusy()) {
+    toast('已有后台导入任务在进行中，同一时间只支持一个')
+    showAttn()
+    return
+  }
   errMsg.value = ''
+  const dir = targetDir.value || 'inbox'
+  const names = picked.value.map((p) => p.path)
+  const payload = [...picked.value, ...assets.value].map((p) => ({ path: p.path, file: p.file }))
+  beginUpload(picked.value.length, dir, names)
   try {
-    const payload = [...picked.value, ...assets.value].map((p) => ({ path: p.path, file: p.file }))
     const resp = await api.importCreateJob(
       payload,
-      {
-        targetDir: targetDir.value || 'inbox',
-        conflict: conflict.value,
-        keepDirs: keepDirs.value,
-        keepMtime: keepMtime.value,
-      },
-      (p) => {
-        uploadPct.value = p
-      }
+      { targetDir: dir, conflict: conflict.value, keepDirs: keepDirs.value, keepMtime: keepMtime.value },
+      (p) => setUploadPct(p)
     )
-    jobId.value = resp.id
-    lsSet(JOB_KEY, resp.id)
-    job.value = null
-    step.value = 2
-    await pollOnce()
-    if (jobId.value === resp.id && step.value === 2) startPolling()
+    if (!resp?.id) throw new Error('上传失败：服务端没有返回任务号')
+    const from = dialogCenter()
+    startBackground({ jobId: resp.id, targetDir: dir, fileCount: names.length, fileNames: names, from })
+    // 上传完成即自动关闭弹窗，任务转入后台（不需要再点「后台运行」）
+    closeImport()
   } catch (e: any) {
-    errMsg.value = e?.message || String(e)
-  } finally {
-    uploading.value = false
-  }
-}
-
-/** 后台运行：关掉弹窗，任务在服务端继续（不清 localStorage）。 */
-function runInBackground() {
-  closeImport()
-}
-
-async function cancelTask() {
-  const id = jobId.value
-  if (!id || cancelBusy.value) return
-  cancelBusy.value = true
-  errMsg.value = ''
-  try {
-    const j = await api.importCancelJob(id)
-    settle(j)
-    if (isActiveStatus(j.status) && step.value === 2) startPolling()
-  } catch (e: any) {
-    if (e?.status === 404) {
-      markExpired()
-    } else {
-      errMsg.value = e?.message || String(e)
+    abortUpload()
+    if (e?.status === 409) {
+      // 服务端互斥：已有后台任务在跑（例如另一个标签页发起的）
+      toast('已有后台导入任务在进行中，同一时间只支持一个')
+      showAttn()
     }
-  } finally {
-    cancelBusy.value = false
+    errMsg.value = e?.message || String(e)
   }
+}
+
+/** 取消当前任务（第 2 步）：服务端收尾后由状态机把终态推进结果页。 */
+async function cancelTask() {
+  errMsg.value = ''
+  await cancelBg()
 }
 
 async function undoImport() {
@@ -506,7 +410,7 @@ async function undoImport() {
   try {
     const r = await api.importUndoJob(j.id)
     undone.value = true
-    if (job.value) job.value.undone = true
+    if (importBg.job) importBg.job.undone = true
     // 当前打开（或被选中）的笔记也在被撤销的批次里：清空编辑区，别让已删笔记还挂在界面上
     const currentId = state.note?.id || ''
     if (currentId && (r.ids || []).includes(currentId)) clearCurrentNote()
@@ -521,14 +425,13 @@ async function undoImport() {
 
 /** 再导入一批：清空结果回到第 1 步（目标目录选择保留）。 */
 function againImport() {
-  lsRemove(JOB_KEY)
+  resetImportBg()
   resetAll()
+  step.value = 1
 }
 
-/** 完成：关闭弹窗并清掉本地记录（服务端 job.json 保留 24 小时，可在任务记录里被清理）。 */
+/** 完成：关闭弹窗（完成态随之静默复位，按钮回默认箭头）。 */
 function finishImport() {
-  stopPolling()
-  lsRemove(JOB_KEY)
   closeImport()
 }
 
@@ -553,7 +456,7 @@ async function openResult(id?: string) {
     aria-label="导入笔记"
     @mousedown="onBackdrop"
   >
-    <div class="sheet import-dlg" id="importDlg">
+    <div class="sheet import-dlg" id="importDlg" ref="dialogRef">
       <div class="imp-head">
         <svg class="i"><use href="#i-import"></use></svg>
         <span class="imp-title">导入笔记</span>
@@ -580,6 +483,12 @@ async function openResult(id?: string) {
       >
         <!-- ============ 第 1 步：选择来源与选项 ============ -->
         <template v-if="step === 1">
+          <!-- 需求 4：目标目录与来源说明（顶部入口固定 inbox / 右键入口带入该目录） -->
+          <div class="imp-target" id="impTargetInfo">
+            <span class="imp-target-lab">目标目录</span>
+            <span class="imp-target-dir" id="impTargetDir">{{ targetDir || 'inbox' }}</span>
+            <span class="imp-target-note" id="impTargetNote">{{ targetNote }}</span>
+          </div>
           <button type="button" class="imp-pick" id="impPick" @click="openFilePicker">
             <span class="imp-pick-ico">
               <svg class="i"><use href="#i-import"></use></svg>
@@ -673,7 +582,8 @@ async function openResult(id?: string) {
             </div>
           </div>
           <div class="imp-note" v-if="picked.length">
-            上传完成后会<b>在后台自动解析并写入笔记</b>，关掉这个窗口、刷新页面或断网都不影响，回到导入弹窗就能看到进度和结果。
+            上传完成后会<b>自动转入后台解析并写入笔记</b>（弹窗自动关闭，侧栏导入按钮变「后台导入中」），
+            点按钮可看进度 / 取消；完成后会自动刷新目录树并展开目标目录，不需要再确认。
           </div>
           <div v-if="uploading" class="imp-upload">
             <div class="imp-upload-head">
@@ -684,7 +594,7 @@ async function openResult(id?: string) {
           </div>
         </template>
 
-        <!-- ============ 第 2 步：后台处理中 ============ -->
+        <!-- ============ 第 2 步：后台处理中（重新打开查看时可见） ============ -->
         <template v-else-if="step === 2">
           <div class="imp-wait" id="impProgress">
             <div class="imp-wait-head">
@@ -697,7 +607,8 @@ async function openResult(id?: string) {
             <div class="imp-cur" v-if="job?.progress?.current">当前：{{ job.progress.current }}</div>
             <div class="imp-cur" v-if="job?.progress?.message">{{ job.progress.message }}</div>
             <div class="imp-note">
-              上传完成即在后台处理，可以<b>关闭窗口、刷新或断网</b>，稍后回到导入会继续显示进度与结果。
+              任务已在后台处理（不需要点「后台运行」），可以<b>关闭窗口、刷新或断网</b>；
+              侧栏导入按钮会显示后台进度，点它可查看进度 / 取消任务。
             </div>
           </div>
         </template>
@@ -742,7 +653,7 @@ async function openResult(id?: string) {
             </div>
           </div>
           <div class="imp-note">
-            导入的笔记已是普通 .md，出现在左侧目录里。不满意可以点下方「撤销本次导入」，把这批新建的笔记整体移入回收站。
+            导入的笔记已是普通 .md，出现在左侧目录里（已自动刷新并展开目标目录）。不满意可以点下方「撤销本次导入」，把这批新建的笔记整体移入回收站。
           </div>
         </template>
 
@@ -765,12 +676,12 @@ async function openResult(id?: string) {
           </button>
         </template>
 
-        <!-- 第 2 步 -->
+        <!-- 第 2 步（重新打开查看时）：不再需要「后台运行」确认，上传完已自动转后台 -->
         <template v-else-if="step === 2">
           <span class="grow"></span>
-          <button type="button" class="plain-btn" id="impRunBg" @click="runInBackground">后台运行</button>
-          <button type="button" class="plain-btn danger" id="impCancel" :disabled="cancelBusy" @click="cancelTask">
-            {{ cancelBusy ? '取消中…' : '取消任务' }}
+          <button type="button" class="plain-btn" id="impHide" @click="tryClose">关闭</button>
+          <button type="button" class="plain-btn danger" id="impCancel" :disabled="cancelling" @click="cancelTask">
+            {{ cancelling ? '取消中…' : '取消任务' }}
           </button>
         </template>
 
