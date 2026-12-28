@@ -648,32 +648,112 @@ func (s *Store) RenameDir(from, to string) (string, error) {
 	return toC, nil
 }
 
-// DeleteDir 删除一个空目录（策略：仅空目录可删，目录内不能有笔记也不能有子目录）。
-// 根目录 inbox / notes 不可删除；删掉的只是 manifest 里的空目录项。
-func (s *Store) DeleteDir(dir string) error {
+// DeleteDir 删除目录及其整棵子树：子树内的笔记全部移入回收站（保留 30 天，可在回收站恢复），
+// 子目录与目录项一并从 manifest 移除；目录本身不进回收站（恢复其中笔记时原目录已不存在，会回到 inbox）。
+// 返回移入回收站的笔记数。根目录 inbox / notes 不可删除。
+func (s *Store) DeleteDir(dir string) (int, error) {
 	dirC, err := CleanDir(dir)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if isRootDir(dirC) {
-		return ErrInvalidDir
+		return 0, ErrInvalidDir
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	fe, ok := s.mf.Folders[dirC]
-	if !ok {
-		return ErrNotFound
+	if _, ok := s.mf.Folders[dirC]; !ok {
+		return 0, ErrNotFound
 	}
-	if len(fe.Notes) > 0 || len(fe.Dirs) > 0 {
-		return ErrDirNotEmpty
+
+	// 收集整棵子树的目录（按路径序）与其中的笔记，记下每篇笔记的原目录与原位置
+	folders := make([]string, 0, 4)
+	prefix := dirC + "/"
+	for k := range s.mf.Folders {
+		if k == dirC || strings.HasPrefix(k, prefix) {
+			folders = append(folders, k)
+		}
+	}
+	sort.Strings(folders)
+
+	type pendingTrash struct {
+		id      string
+		folder  string
+		index   int
+		content []byte
+	}
+	var pending []pendingTrash
+	now := time.Now()
+	for _, folder := range folders {
+		fe := s.mf.Folders[folder]
+		if fe == nil {
+			continue
+		}
+		for i, id := range fe.Notes {
+			clean, cerr := CleanID(id)
+			if cerr != nil {
+				continue
+			}
+			src := s.notePath(clean)
+			info, serr := os.Stat(src)
+			if serr != nil {
+				if errors.Is(serr, fs.ErrNotExist) {
+					continue
+				}
+				return 0, serr
+			}
+			raw, rerr := os.ReadFile(src)
+			if rerr != nil {
+				return 0, rerr
+			}
+			n := parseFile(clean, raw, info.ModTime())
+			n.Dir = folder
+			deletedAt := now
+			n.DeletedAt = &deletedAt
+			pending = append(pending, pendingTrash{
+				id: clean, folder: folder, index: i, content: renderNote(n),
+			})
+		}
+	}
+
+	// 先把回收站文件都写好（写失败则回滚已写的，原笔记与目录树保持不动），再移除原笔记文件
+	written := make([]string, 0, len(pending))
+	for _, p := range pending {
+		if err := writeAtomic(s.trashPath(p.id), p.content); err != nil {
+			for _, id := range written {
+				_ = os.Remove(s.trashPath(id))
+			}
+			return 0, err
+		}
+		written = append(written, p.id)
+	}
+	for _, p := range pending {
+		if err := os.Remove(s.notePath(p.id)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return 0, err
+		}
+	}
+
+	// 更新 manifest：记录回收站归属、移除整棵子树的目录项
+	if s.mf.Trash == nil {
+		s.mf.Trash = map[string]*trashEntry{}
+	}
+	for _, p := range pending {
+		s.mf.Trash[p.id] = &trashEntry{Folder: p.folder, Index: p.index}
+	}
+	for _, folder := range folders {
+		delete(s.mf.Folders, folder)
 	}
 	if isTopDir(dirC) {
 		s.mf.Roots, _ = removeStr(s.mf.Roots, dirC)
 	} else if pe := s.mf.Folders[dirOf(dirC)]; pe != nil {
 		pe.Dirs, _ = removeStr(pe.Dirs, dirC)
 	}
-	delete(s.mf.Folders, dirC)
-	return s.saveManifestLocked()
+	if err := s.saveManifestLocked(); err != nil {
+		return 0, err
+	}
+	for _, p := range pending {
+		s.idx.remove(p.id)
+	}
+	return len(pending), nil
 }
 
 // MoveDir 把目录移动到目标父目录的指定位置（原地即重排顺序）。返回新路径。

@@ -301,7 +301,7 @@ watch(customOpen, () => nextTick(measure))
         role="menuitem"
         data-act="delete"
         :disabled="state.ctxMenu.isRoot"
-        :title="state.ctxMenu.isRoot ? '根目录不支持删除' : undefined"
+        :title="state.ctxMenu.isRoot ? '根目录不支持删除' : '删除目录，其中的笔记移入回收站'"
         @mousedown.prevent
         @click="onDirDelete"
       >

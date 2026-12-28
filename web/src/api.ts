@@ -209,7 +209,7 @@ export const api = {
     return req<{ path: string }>('PUT', `/api/dirs/${encId(path)}`, { to })
   },
   async deleteDir(path: string) {
-    return req<{ ok: boolean }>('DELETE', `/api/dirs/${encId(path)}`)
+    return req<{ ok: boolean; trashed: number }>('DELETE', `/api/dirs/${encId(path)}`)
   },
   /** 设置目录颜色（空字符串清除；recursive=true 应用到整棵子树） */
   async setDirColor(path: string, color: string, recursive = false) {

@@ -415,11 +415,12 @@ func (h *handler) createDir(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) deleteDir(w http.ResponseWriter, r *http.Request) {
-	if err := h.s.DeleteDir(wildcardID(r)); err != nil {
+	trashed, err := h.s.DeleteDir(wildcardID(r))
+	if err != nil {
 		storeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "trashed": trashed})
 }
 
 func (h *handler) renameDir(w http.ResponseWriter, r *http.Request) {

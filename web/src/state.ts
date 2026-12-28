@@ -1437,7 +1437,19 @@ export async function renameDir(path: string, toRaw: string): Promise<string | n
   }
 }
 
-/** 删除目录（仅空目录可删）：非空时只提示不动手；空目录二次确认后删除 */
+/** 统计目录节点整棵子树里的笔记数与子目录数（不含自身） */
+function countDirTree(node: TreeNode): { notes: number; dirs: number } {
+  let notes = node.notes.length
+  let dirs = node.dirs.length
+  for (const d of node.dirs) {
+    const c = countDirTree(d)
+    notes += c.notes
+    dirs += c.dirs
+  }
+  return { notes, dirs }
+}
+
+/** 删除目录（含整棵子树）：里面的笔记移入回收站（30 天后自动清理），子目录一并删除；二次确认后执行 */
 export async function requestDeleteDir(path: string) {
   if (path === 'inbox' || path === 'notes') {
     toast('根目录不能删除')
@@ -1445,23 +1457,47 @@ export async function requestDeleteDir(path: string) {
   }
   const node = findTreeNode(state.roots, path)
   if (!node) return
-  if (node.notes.length > 0 || node.dirs.length > 0) {
-    const parts: string[] = []
-    if (node.notes.length > 0) parts.push(node.notes.length + ' 篇笔记')
-    if (node.dirs.length > 0) parts.push(node.dirs.length + ' 个子目录')
-    toast('目录非空（' + parts.join(' / ') + '），请先移走或删除其中的内容')
-    return
+  const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : ''
+  const inDeleted = (dir: string) => dir === path || dir.startsWith(path + '/')
+  const { notes, dirs } = countDirTree(node)
+  const desc: string[] = []
+  if (notes > 0) desc.push(`${notes} 篇笔记将移入回收站（30 天后自动清理）`)
+  if (dirs > 0) desc.push(`${dirs} 个子目录将一并删除`)
+  const msg = desc.length
+    ? `确定删除目录「${node.name}」？其中${desc.join('，')}。`
+    : `确定删除目录「${node.name}」？删除后不可恢复。`
+
+  const cur = state.note
+  const curInDeleted = !!cur && !cur.draft && inDeleted(cur.dir || '')
+  const selInDeleted = !!state.selected && flattenNotes(state.roots).some((n) => n.id === state.selected && inDeleted(n.dir || ''))
+  // 删除的是当前打开的笔记：先记下删除后要打开的替代笔记（优先父目录，其次其它目录）
+  let nextId: string | null = null
+  if (curInDeleted) {
+    const rest = flattenNotes(state.roots).filter((n) => !inDeleted(n.dir || ''))
+    const prefDir = parent || 'inbox'
+    nextId = (rest.find((n) => (n.dir || 'inbox') === prefDir) || rest[0] || null)?.id || null
   }
-  askConfirm(`确定删除空目录「${node.name}」？此目录为空，删除后不可恢复。`, '删除目录', async () => {
+
+  askConfirm(msg, '删除目录', async () => {
     try {
       if (state.dirty || hasPendingEdit()) {
         const ok = await commit()
         if (!ok) return
       }
-      await api.deleteDir(path)
-      const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : ''
+      const res = await api.deleteDir(path)
       if (state.prefs.dir === path || state.prefs.dir.startsWith(path + '/')) {
         state.prefs.dir = parent || 'inbox'
+      }
+      if (curInDeleted) {
+        state.note = null
+        state.sourceMode = false
+        state.dirty = false
+        state.saveState = 'saved'
+        state.saveText = '已保存'
+      }
+      if (curInDeleted || selInDeleted) {
+        state.selected = null
+        state.prefs.selected = null
       }
       const next: Record<string, boolean> = {}
       Object.keys(state.prefs.collapsed).forEach((k) => {
@@ -1473,8 +1509,16 @@ export async function requestDeleteDir(path: string) {
       if (state.renamingDir === path) state.renamingDir = null
       if (parent) expandPath(parent)
       persistPrefs()
-      await refreshTree()
-      toast('已删除目录「' + node.name + '」')
+      await Promise.all([refreshTree().catch(() => {}), refreshTrash().catch(() => {})])
+      if (curInDeleted && nextId) {
+        try {
+          await openNote(nextId, true)
+        } catch {
+          /* 打开替代笔记失败就停在空状态 */
+        }
+      }
+      const n = typeof res?.trashed === 'number' ? res.trashed : notes
+      toast(n > 0 ? `已删除目录「${node.name}」，${n} 篇笔记已移入回收站` : `已删除目录「${node.name}」`)
     } catch (e: any) {
       toast('删除失败：' + (e?.message || e))
       await refreshTree().catch(() => {})

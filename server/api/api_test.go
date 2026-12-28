@@ -287,23 +287,32 @@ func TestDirsMoveUIUpload(t *testing.T) {
 		t.Fatalf("note dir after rename = %d %v", code, out)
 	}
 
-	// 删除目录：仅空目录可删；非空 409 dir_not_empty；根目录 400
+	// 删除目录：空目录直接删；非空目录连同笔记一起进回收站；根目录 400
 	code, _ = doJSON(t, "POST", srv.URL+"/api/dirs", map[string]any{"path": "notes/临时空目录"})
 	if code != 201 {
 		t.Fatalf("create empty dir = %d", code)
 	}
 	code, out = doJSON(t, "DELETE", srv.URL+"/api/dirs/notes/临时空目录", nil)
-	if code != 200 || out["ok"] != true {
+	if code != 200 || out["ok"] != true || out["trashed"] != float64(0) {
 		t.Fatalf("delete empty dir = %d %v", code, out)
 	}
 	code, out = doJSON(t, "DELETE", srv.URL+"/api/dirs/notes/临时空目录", nil)
 	if code != 404 || errCode(out) != "not_found" {
 		t.Fatalf("delete missing dir = %d %v", code, out)
 	}
-	// 有笔记的目录不能删
+	// 非空目录（含子目录与笔记）：整棵子树删除，笔记移入回收站
 	code, out = doJSON(t, "DELETE", srv.URL+"/api/dirs/notes/产品/计划", nil)
-	if code != 409 || errCode(out) != "dir_not_empty" {
+	if code != 200 || out["ok"] != true || out["trashed"] != float64(1) {
 		t.Fatalf("delete non-empty dir = %d %v", code, out)
+	}
+	code, out = doJSON(t, "GET", srv.URL+"/api/notes/"+id, nil)
+	if code != 404 {
+		t.Fatalf("note in deleted dir should be gone = %d %v", code, out)
+	}
+	code, out = doJSON(t, "GET", srv.URL+"/api/trash", nil)
+	items, _ := out["items"].([]any)
+	if code != 200 || len(items) != 1 || items[0].(map[string]any)["id"] != id {
+		t.Fatalf("trash after dir delete = %d %v", code, out)
 	}
 	// 根目录不可删
 	code, out = doJSON(t, "DELETE", srv.URL+"/api/dirs/inbox", nil)

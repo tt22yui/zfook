@@ -562,48 +562,91 @@ func TestTitleBarRules(t *testing.T) {
 	}
 }
 
-func TestDeleteDirOnlyEmpty(t *testing.T) {
+func TestDeleteDirTreeToTrash(t *testing.T) {
 	s := newTestStore(t)
 	if _, err := s.CreateDir("notes/empty"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.DeleteDir("notes/empty"); err != nil {
-		t.Fatalf("delete empty dir: %v", err)
+	if cnt, err := s.DeleteDir("notes/empty"); err != nil || cnt != 0 {
+		t.Fatalf("delete empty dir = (%d, %v)", cnt, err)
 	}
-	if err := s.DeleteDir("notes/empty"); err != ErrNotFound {
+	if _, err := s.DeleteDir("notes/empty"); err != ErrNotFound {
 		t.Fatalf("delete again err = %v，期望 ErrNotFound", err)
 	}
-	// 有子目录的非空目录不能删；先删空子目录再删父目录
-	if _, err := s.CreateDir("notes/parent/child"); err != nil {
+
+	// 目录树：notes/项目 有直属笔记，子目录 notes/项目/子 有笔记；notes/其它 不受影响
+	if _, err := s.CreateDir("notes/项目/子"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.DeleteDir("notes/parent"); err != ErrDirNotEmpty {
-		t.Fatalf("parent with child err = %v，期望 ErrDirNotEmpty", err)
-	}
-	if err := s.DeleteDir("notes/parent/child"); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.DeleteDir("notes/parent"); err != nil {
-		t.Fatal(err)
-	}
-	// 有笔记的目录不能删
-	n, err := s.CreateNote("notes/hasnote", "正文", nil)
+	n1, err := s.CreateNote("notes/项目", "直属笔记正文", nil, "直属")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.DeleteDir("notes/hasnote"); err != ErrDirNotEmpty {
-		t.Fatalf("dir with note err = %v，期望 ErrDirNotEmpty", err)
-	}
-	// 删掉笔记（进回收站）后目录变空，可以删
-	if _, err := s.DeleteNote(n.ID); err != nil {
+	n2, err := s.CreateNote("notes/项目/子", "子目录笔记正文", nil, "子")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.DeleteDir("notes/hasnote"); err != nil {
-		t.Fatalf("dir after note deleted = %v", err)
+	n3, err := s.CreateNote("notes/其它", "别的目录正文", nil, "其它")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 删除整棵子树：两篇笔记都进回收站
+	cnt, err := s.DeleteDir("notes/项目")
+	if err != nil || cnt != 2 {
+		t.Fatalf("DeleteDir = (%d, %v), want 2", cnt, err)
+	}
+	for _, p := range []string{"notes/项目", "notes/项目/子"} {
+		if _, ok := s.mf.Folders[p]; ok {
+			t.Fatalf("folder %q still exists after delete", p)
+		}
+	}
+	if _, err := s.ReadNote(n1.ID); err == nil {
+		t.Fatal("note in deleted dir still readable")
+	}
+	if _, err := s.ReadNote(n2.ID); err == nil {
+		t.Fatal("nested note still readable")
+	}
+	if _, err := s.ReadNote(n3.ID); err != nil {
+		t.Fatalf("unrelated note lost: %v", err)
+	}
+	for _, id := range []string{n1.ID, n2.ID} {
+		if _, err := os.Stat(s.trashPath(id)); err != nil {
+			t.Fatalf("trash file missing for %s: %v", id, err)
+		}
+		if _, err := os.Stat(s.notePath(id)); !os.IsNotExist(err) {
+			t.Fatalf("source file still present for %s", id)
+		}
+	}
+	// 回收站记录原目录
+	trash, err := s.ListTrash()
+	if err != nil || len(trash) != 2 {
+		t.Fatalf("trash = %+v, err = %v", trash, err)
+	}
+	dirs := map[string]string{}
+	for _, m := range trash {
+		dirs[m.ID] = m.Dir
+	}
+	if dirs[n1.ID] != "notes/项目" || dirs[n2.ID] != "notes/项目/子" {
+		t.Fatalf("trash dirs = %+v", dirs)
+	}
+	// 搜索索引同步移除
+	if hits, _ := s.Search("直属笔记正文", 5); len(hits) != 0 {
+		t.Fatalf("deleted note still searchable: %+v", hits)
+	}
+	// 恢复：原目录已不存在 → 回到 inbox，索引恢复
+	r, err := s.RestoreTrash(n2.ID)
+	if err != nil || r.Dir != "inbox" {
+		t.Fatalf("restore = %+v, err = %v", r, err)
+	}
+	if _, err := s.ReadNote(n2.ID); err != nil {
+		t.Fatalf("restored note unreadable: %v", err)
+	}
+	if hits, _ := s.Search("子目录笔记正文", 5); len(hits) == 0 || hits[0].ID != n2.ID {
+		t.Fatalf("restored note not searchable: %+v", hits)
 	}
 	// 根目录与非法路径拒绝
 	for _, p := range []string{"inbox", "notes", "../evil", ""} {
-		if err := s.DeleteDir(p); err != ErrInvalidDir {
+		if _, err := s.DeleteDir(p); err != ErrInvalidDir {
 			t.Fatalf("DeleteDir(%q) err = %v，期望 ErrInvalidDir", p, err)
 		}
 	}
@@ -1089,7 +1132,7 @@ func TestDirColorFollowsRenameAndMove(t *testing.T) {
 	if _, err := s.SetDirColor("inbox/待删", "#a3a46a", false); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.DeleteDir("inbox/待删"); err != nil {
+	if _, err := s.DeleteDir("inbox/待删"); err != nil {
 		t.Fatalf("delete dir: %v", err)
 	}
 	if _, err := s.CreateDir("inbox/待删"); err != nil {
@@ -1294,11 +1337,11 @@ func TestTopLevelDirsAlongsideInboxNotes(t *testing.T) {
 	if strings.Join(gotRoots, ",") != "inbox,notes,导入" {
 		t.Fatalf("BuildTree roots after move = %v", gotRoots)
 	}
-	// 空顶层目录可删除；内置根目录不可删
-	if err := s.DeleteDir("导入"); err != nil {
+	// 顶层目录可删除；内置根目录不可删
+	if _, err := s.DeleteDir("导入"); err != nil {
 		t.Fatalf("DeleteDir top-level empty: %v", err)
 	}
-	if err := s.DeleteDir("inbox"); err != ErrInvalidDir {
+	if _, err := s.DeleteDir("inbox"); err != ErrInvalidDir {
 		t.Fatalf("DeleteDir(inbox) = %v, want ErrInvalidDir", err)
 	}
 	// 非法顶层名仍拒绝
