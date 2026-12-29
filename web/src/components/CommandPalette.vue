@@ -2,10 +2,13 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { api } from '../api'
 import {
+  displayDir,
   newDraft,
   openDirInput,
   openImport,
   openNote,
+  ROOT_DIR,
+  ROOT_LABEL,
   showTrash,
   state,
   toast,
@@ -77,7 +80,7 @@ const activeNoteId = computed(() => {
 const activeUpdated = computed(() => activeItem.value?.updated || '')
 const noNotes = computed(() => !!appliedQuery.value && !items.value.some((it) => it.type === 'note'))
 const previewTitleHTML = computed(() => markAllHtml(previewNote.value?.title || '无标题', appliedQuery.value))
-const previewDirHTML = computed(() => markAllHtml(previewNote.value?.dir || 'inbox', appliedQuery.value))
+const previewDirHTML = computed(() => markAllHtml(displayDir(previewNote.value?.dir || ROOT_DIR), appliedQuery.value))
 
 function close() {
   state.paletteOpen = false
@@ -110,8 +113,8 @@ function markAllHtml(text: string, q: string): string {
 }
 
 function dirText(dir: string): string {
-  const d = (dir || 'inbox').trim()
-  return d.split('/').join(' / ')
+  const d = displayDir((dir || ROOT_DIR).trim())
+  return d === ROOT_LABEL ? d : d.split('/').join(' / ')
 }
 
 function noteSubHTML(dir: string, updated: string, q: string): string {
@@ -140,7 +143,7 @@ function newDraftSafe(dir?: string, initial?: string) {
 
 function noteItemFromHit(hit: SearchHit, q: string): PItem {
   const title = hit.title || '无标题'
-  const dir = hit.dir || 'inbox'
+  const dir = hit.dir || ROOT_DIR
   return {
     type: 'note',
     icon: 'file',
@@ -157,7 +160,7 @@ function noteItemFromHit(hit: SearchHit, q: string): PItem {
 
 function noteItemFromMeta(n: NoteMeta, q: string): PItem {
   const title = n.title || '无标题'
-  const dir = n.dir || 'inbox'
+  const dir = n.dir || ROOT_DIR
   return {
     type: 'note',
     icon: 'file',
@@ -215,7 +218,7 @@ async function loadList(q: string) {
     hits.slice(0, 20).forEach((hit) => out.push(noteItemFromHit(hit, raw)))
     if ('导入笔记'.includes(lower) || 'import'.includes(lower) || 'onenote'.includes(lower)) {
       out.push(
-        cmdItem('import', '导入笔记…', 'OneNote / Markdown / TXT · 固定导入到根目录 inbox', () => openImport(), raw)
+        cmdItem('import', '导入笔记…', 'OneNote / Markdown / TXT · 默认导入到根目录', () => openImport(), raw)
       )
     }
     out.push(
@@ -235,16 +238,45 @@ async function loadList(q: string) {
     appliedQuery.value = ''
     recents.slice(0, 6).forEach((n) => out.push(noteItemFromMeta(n, '')))
     out.push(
-      cmdItem('plus', '新建笔记', '落在 ' + (state.prefs.dir || 'inbox'), () => newDraftSafe(), '', 'N')
+      cmdItem(
+        'plus',
+        '新建笔记',
+        '落在 ' + displayDir(state.prefs.dir || ROOT_DIR),
+        () => newDraftSafe(),
+        '',
+        'N'
+      )
     )
     out.push(
-      cmdItem('folder', '新建目录', '在 ' + (state.prefs.dir || 'inbox') + ' 下', () => openDirInput(), '')
+      cmdItem(
+        'folder',
+        '新建目录',
+        '在 ' + displayDir(state.prefs.dir || ROOT_DIR) + ' 下',
+        () => openDirInput(),
+        ''
+      )
+    )
+    out.push(
+      cmdItem('plus', '在根目录新建笔记', '落在 根目录', () => newDraftSafe(ROOT_DIR), '')
+    )
+    out.push(
+      cmdItem(
+        'folder',
+        '在根目录新建目录',
+        '在 根目录 下',
+        () => {
+          // 把当前选中目录切到根目录，再唤出顶部新建目录输入框（不新增 state 字段）
+          state.prefs.dir = ROOT_DIR
+          openDirInput()
+        },
+        ''
+      )
     )
     out.push(
       cmdItem(
         'import',
         '导入笔记…',
-        'OneNote / Markdown / TXT · 固定导入到根目录 inbox',
+        'OneNote / Markdown / TXT · 默认导入到根目录',
         () => openImport(),
         ''
       )
@@ -416,7 +448,7 @@ async function loadPreview(id: string, updated: string, q: string) {
       note = {
         id: n.id,
         title: n.title || '',
-        dir: n.dir || 'inbox',
+        dir: n.dir || ROOT_DIR,
         updated: n.updated || updated,
         content: n.content || '',
       }

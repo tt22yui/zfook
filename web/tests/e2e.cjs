@@ -146,7 +146,7 @@ async function resetAndOpen(page, id, md) {
     },
     { id, md }
   );
-  await uiPut(page, { theme: 'dark', autosaveMin: 5, collapsed: {}, selected: id, dir: 'inbox', tag: null });
+  await uiPut(page, { theme: 'dark', autosaveMin: 5, collapsed: {}, selected: id, dir: 'root/inbox', tag: null });
   await page.reload({ waitUntil: 'networkidle' });
   await page.waitForTimeout(450);
 }
@@ -322,6 +322,16 @@ async function main() {
   await page.goto(BASE + '/', { waitUntil: 'networkidle' });
   await page.waitForTimeout(500);
 
+  // v2 隐藏根模型：全新数据目录里只有 root，不会有 inbox / notes。这里显式补两个普通目录，
+  // 复现「旧数据迁移后」的顶层结构，后续大量用例都以它们为固定夹具。
+  await page.evaluate(async () => {
+    for (const p of ['root/inbox', 'root/notes']) {
+      await fetch('/api/dirs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: p }) });
+    }
+  });
+  await page.reload({ waitUntil: 'networkidle' });
+  await page.waitForTimeout(300);
+
   console.log('\n[1] 启动');
   check('Vditor IR 已挂载', await page.evaluate(() => !!document.querySelector('#edVditor.vditor .vditor-ir pre.vditor-reset')));
   check(
@@ -339,7 +349,7 @@ async function main() {
           await fetch('/api/notes', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ dir: 'inbox', content: md, tags: [] }),
+            body: JSON.stringify({ dir: 'root/inbox', content: md, tags: [] }),
           })
         ).json()
       ).id,
@@ -988,7 +998,7 @@ async function main() {
       await fetch('/api/notes', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ dir: 'inbox', content: '待彻底删除\n', tags: [] }),
+        body: JSON.stringify({ dir: 'root/inbox', content: '待彻底删除\n', tags: [] }),
       })
     ).json();
     await fetch('/api/notes/' + n.id, { method: 'DELETE' });
@@ -1017,7 +1027,7 @@ async function main() {
   await page.waitForTimeout(300);
 
   console.log('\n[8b] 删除当前笔记后自动打开同目录相邻笔记');
-  const delDir = 'inbox';
+  const delDir = 'root/inbox';
   const delNotes = await page.evaluate(async (dir) => {
     const out = [];
     for (const t of ['邻居A', '邻居B', '邻居C']) {
@@ -1031,7 +1041,7 @@ async function main() {
     return out;
   }, delDir);
   const neighbor = await page.evaluate(async (dir) => {
-    const roots = (await (await fetch('/api/tree')).json()).roots;
+    const roots = (await (await fetch('/api/tree')).json()).root.dirs;
     const find = (list) => {
       for (const n of list) {
         if (n.path === dir) return n;
@@ -1160,12 +1170,12 @@ async function main() {
   check('展开全部：所有目录展开', unfolded.open > 0 && unfolded.closed === 0, unfolded);
 
   // 目录行 + 号 → 在该目录下就地新建子目录：Esc 取消不建目录
-  await page.hover('.tree-dir[data-dir="notes"]');
-  await page.click('.tree-dir[data-dir="notes"] .row-add');
+  await page.hover('.tree-dir[data-dir="root/notes"]');
+  await page.click('.tree-dir[data-dir="root/notes"] .row-add');
   await page.waitForTimeout(300);
   const rowAdd = await page.evaluate(() => {
     const i = document.querySelector('.newdir-input');
-    const add = document.querySelector('.tree-dir[data-dir="notes"] .row-add');
+    const add = document.querySelector('.tree-dir[data-dir="root/notes"] .row-add');
     return {
       exists: !!i,
       focused: document.activeElement === i,
@@ -1179,25 +1189,25 @@ async function main() {
     '目录行 + 号：title「新建子目录」并就地出现子目录输入行（自动聚焦）',
     rowAdd.exists &&
       rowAdd.focused &&
-      rowAdd.parent === 'notes' &&
+      rowAdd.parent === 'root/notes' &&
       rowAdd.placeholder === '子目录名，可用 / 分层' &&
       rowAdd.title === '新建子目录' &&
-      rowAdd.aria === '在 notes 下新建子目录',
+      rowAdd.aria === '在 root/notes 下新建子目录',
     rowAdd
   );
   await page.keyboard.type('不该建');
   await page.keyboard.press('Escape');
   await page.waitForTimeout(400);
   const escCancel = await page.evaluate(async () => {
-    const roots = (await (await fetch('/api/tree')).json()).roots;
-    const notes = roots.find((r) => r.path === 'notes');
+    const roots = (await (await fetch('/api/tree')).json()).root.dirs;
+    const notes = roots.find((r) => r.path === 'root/notes');
     return { input: !!document.querySelector('.newdir-input'), dirs: notes.dirs.map((d) => d.path) };
   });
-  check('子目录输入行 Esc 取消，不创建目录', !escCancel.input && !escCancel.dirs.includes('notes/不该建'), escCancel);
+  check('子目录输入行 Esc 取消，不创建目录', !escCancel.input && !escCancel.dirs.includes('root/notes/不该建'), escCancel);
 
   // Enter 确认：支持 a/b 嵌套（点 inbox 的 + 输入 测试目录/子 → inbox/测试目录/子）
-  await page.hover('.tree-dir[data-dir="inbox"]');
-  await page.click('.tree-dir[data-dir="inbox"] .row-add');
+  await page.hover('.tree-dir[data-dir="root/inbox"]');
+  await page.click('.tree-dir[data-dir="root/inbox"] .row-add');
   await page.waitForTimeout(300);
   await page.keyboard.type('测试目录/子');
   await page.keyboard.press('Enter');
@@ -1208,12 +1218,12 @@ async function main() {
       (await page.evaluate(() => (document.querySelector('#tree')?.innerText || '').includes('测试目录')))
   );
   const createdDir = await page.evaluate(async () => {
-    const roots = (await (await fetch('/api/tree')).json()).roots;
-    const inbox = roots.find((r) => r.path === 'inbox');
-    const a = inbox.dirs.find((d) => d.path === 'inbox/测试目录');
+    const roots = (await (await fetch('/api/tree')).json()).root.dirs;
+    const inbox = roots.find((r) => r.path === 'root/inbox');
+    const a = inbox.dirs.find((d) => d.path === 'root/inbox/测试目录');
     return {
       hasParent: !!a,
-      hasChild: !!a && a.dirs.some((d) => d.path === 'inbox/测试目录/子'),
+      hasChild: !!a && a.dirs.some((d) => d.path === 'root/inbox/测试目录/子'),
       inputClosed: !document.querySelector('.newdir-input'),
       treeText: document.querySelector('#tree').innerText,
     };
@@ -1242,7 +1252,7 @@ async function main() {
   await page.keyboard.press('Enter');
   await page.waitForTimeout(800);
   const cmdDirs = await page.evaluate(async () => {
-    const roots = (await (await fetch('/api/tree')).json()).roots;
+    const roots = (await (await fetch('/api/tree')).json()).root.dirs;
     const out = [];
     const walk = (list) => list.forEach((n) => { out.push(n.path); walk(n.dirs); });
     walk(roots);
@@ -1250,20 +1260,20 @@ async function main() {
   });
   check(
     '顶部输入框在当前目录（prefs.dir）下建出目录',
-    cmdDirs.includes('inbox/测试目录/子/命令建'),
+    cmdDirs.includes('root/inbox/测试目录/子/命令建'),
     cmdDirs
   );
 
   await resetAndOpen(page, noteId, '移动测试\n');
   await page.click('#dirPick');
   await page.waitForTimeout(300);
-  await page.click('#dirPop .pop-item[data-dir="inbox/测试目录/子"]');
+  await page.click('#dirPop .pop-item[data-dir="root/inbox/测试目录/子"]');
   await page.waitForTimeout(800);
   const stSame = await page.evaluate(async (id) => (await fetch('/api/notes/' + id)).status, noteId);
   const movedNote = await page.evaluate(async (id) => (await fetch('/api/notes/' + id)).json(), noteId);
   check(
     '移动笔记后 id 不变、dir 跟随目录',
-    stSame === 200 && movedNote.dir === 'inbox/测试目录/子',
+    stSame === 200 && movedNote.dir === 'root/inbox/测试目录/子',
     { stSame, dir: movedNote.dir }
   );
   await page.evaluate(
@@ -1271,7 +1281,7 @@ async function main() {
       fetch('/api/notes/move', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id, dir: 'inbox', index: 0 }),
+        body: JSON.stringify({ id, dir: 'root/inbox', index: 0 }),
       }),
     noteId
   );
@@ -1283,7 +1293,7 @@ async function main() {
       const r = await fetch('/api/notes', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ dir: 'inbox', content, tags: [] }),
+        body: JSON.stringify({ dir: 'root/inbox', content, tags: [] }),
       });
       return (await r.json()).id;
     };
@@ -1294,8 +1304,8 @@ async function main() {
   await page.waitForTimeout(600);
   const inboxIds = () =>
     page.evaluate(async () => {
-      const roots = (await (await fetch('/api/tree')).json()).roots;
-      return roots.find((r) => r.path === 'inbox').notes.map((n) => n.id);
+      const roots = (await (await fetch('/api/tree')).json()).root.dirs;
+      return roots.find((r) => r.path === 'root/inbox').notes.map((n) => n.id);
     });
   let order = await inboxIds();
   check('新笔记落在目录顶部', order[0] === dragIds.b && order[1] === dragIds.a, order);
@@ -1304,17 +1314,17 @@ async function main() {
   order = await inboxIds();
   check('拖拽笔记同目录重排', order[0] === dragIds.a && order[1] === dragIds.b, order);
   // 把「甲」拖进 测试目录/子（拖到目录行中部）
-  await synthDrag(page, `.tree-note[data-id="${dragIds.a}"]`, `.tree-dir[data-dir="inbox/测试目录/子"]`, 'into');
+  await synthDrag(page, `.tree-note[data-id="${dragIds.a}"]`, `.tree-dir[data-dir="root/inbox/测试目录/子"]`, 'into');
   const afterDrop = await page.evaluate(async (id) => (await fetch('/api/notes/' + id)).json(), dragIds.a);
-  check('拖拽笔记跨目录移动', afterDrop.dir === 'inbox/测试目录/子', afterDrop.dir);
+  check('拖拽笔记跨目录移动', afterDrop.dir === 'root/inbox/测试目录/子', afterDrop.dir);
   // 把子目录拖到 notes 顶层（跨父移动）
-  await synthDrag(page, `.tree-dir[data-dir="inbox/测试目录/子"]`, `.tree-dir[data-dir="notes"]`, 'into');
+  await synthDrag(page, `.tree-dir[data-dir="root/inbox/测试目录/子"]`, `.tree-dir[data-dir="root/notes"]`, 'into');
   const dirMoved = await page.evaluate(async () => {
-    const roots = (await (await fetch('/api/tree')).json()).roots;
-    const notesRoot = roots.find((r) => r.path === 'notes');
+    const roots = (await (await fetch('/api/tree')).json()).root.dirs;
+    const notesRoot = roots.find((r) => r.path === 'root/notes');
     return notesRoot.dirs.map((d) => d.path);
   });
-  check('拖拽目录跨父移动', dirMoved.includes('notes/子'), dirMoved);
+  check('拖拽目录跨父移动', dirMoved.includes('root/notes/子'), dirMoved);
   // 清理拖拽测试数据，不影响后续用例
   await page.evaluate(
     async ({ a, b }) => {
@@ -1327,7 +1337,7 @@ async function main() {
   await page.waitForTimeout(500);
 
   console.log('\n[10c] 空目录：不显示占位文字，但仍可把笔记拖进去');
-  const emptyDir = 'inbox/空拖目录';
+  const emptyDir = 'root/inbox/空拖目录';
   await page.evaluate(
     async (d) =>
       fetch('/api/dirs', {
@@ -1341,14 +1351,14 @@ async function main() {
     const r = await fetch('/api/notes', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ dir: 'notes', content: '拖入测试笔记\n', tags: [] }),
+      body: JSON.stringify({ dir: 'root/notes', content: '拖入测试笔记\n', tags: [] }),
     });
     return (await r.json()).id;
   });
   await page.reload({ waitUntil: 'networkidle' });
   await page.waitForTimeout(600);
   const emptySlot = await page.evaluate(() => {
-    const slot = document.querySelector('.tree-empty-slot[data-empty-dir="inbox/空拖目录"]');
+    const slot = document.querySelector('.tree-empty-slot[data-empty-dir="root/inbox/空拖目录"]');
     const r = slot ? slot.getBoundingClientRect() : null;
     return {
       exists: !!slot,
@@ -1362,17 +1372,17 @@ async function main() {
     emptySlot.exists && emptySlot.h > 0 && emptySlot.h <= 20 && emptySlot.text === '' && !emptySlot.treeText.includes('空目录'),
     { ...emptySlot, treeText: emptySlot.treeText.slice(0, 160) }
   );
-  await synthDrag(page, `.tree-note[data-id="${emptyNoteId}"]`, '.tree-empty-slot[data-empty-dir="inbox/空拖目录"]', 'into');
+  await synthDrag(page, `.tree-note[data-id="${emptyNoteId}"]`, '.tree-empty-slot[data-empty-dir="root/inbox/空拖目录"]', 'into');
   const droppedDir = await page.evaluate(
     async (id) => (await (await fetch('/api/notes/' + id)).json()).dir,
     emptyNoteId
   );
-  check('笔记拖进空目录仍然生效', droppedDir === 'inbox/空拖目录', droppedDir);
+  check('笔记拖进空目录仍然生效', droppedDir === 'root/inbox/空拖目录', droppedDir);
 
   console.log('\n[10d] 目录多色（右键菜单内嵌色点 + 自定义 hex + 应用到子目录 + 清除）');
   {
-    const colorBase = 'inbox/颜色测试';
-    const colorChild = 'inbox/颜色测试/子目录';
+    const colorBase = 'root/inbox/颜色测试';
+    const colorChild = 'root/inbox/颜色测试/子目录';
     await page.evaluate(async (child) => {
       await fetch('/api/dirs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: child }) });
     }, colorChild);
@@ -1405,7 +1415,7 @@ async function main() {
         }
         return null;
       };
-      const node = find(tree.roots);
+      const node = find(tree.root.dirs);
       const row = document.querySelector(`.tree-dir[data-dir="${p}"]`);
       const cs = row ? getComputedStyle(row, '::before') : null;
       return {
@@ -1460,8 +1470,8 @@ async function main() {
         return cs.content === 'none' ? 'none' : cs.width;
       };
       return {
-        base: find(tree.roots, base)?.color || '',
-        child: find(tree.roots, child)?.color || '',
+        base: find(tree.root.dirs, base)?.color || '',
+        child: find(tree.root.dirs, child)?.color || '',
         childRow: document.querySelector(`.tree-dir[data-dir="${child}"]`)?.dataset.color || '',
         baseBar: bar(`.tree-dir[data-dir="${base}"]`),
         childBar: bar(`.tree-dir[data-dir="${child}"]`),
@@ -1481,7 +1491,7 @@ async function main() {
     await page.waitForTimeout(250);
     const badHex = await page.evaluate(() => ({
       err: document.querySelector('#noteCtx .ctx-hex-err')?.textContent || '',
-      color: document.querySelector('.tree-dir[data-dir="inbox/颜色测试"]')?.dataset.color || '',
+      color: document.querySelector('.tree-dir[data-dir="root/inbox/颜色测试"]')?.dataset.color || '',
     }));
     check('自定义 hex 非法时给出行内提示且不生效', badHex.err.includes('#RGB') && badHex.color === '#6fa9a4', badHex);
     // 合法 #RGB 归一为小写 #rrggbb（复选仍勾选 → 也应用到子目录）
@@ -1499,8 +1509,8 @@ async function main() {
         return null;
       };
       return {
-        base: find(tree.roots, base)?.color || '',
-        child: find(tree.roots, child)?.color || '',
+        base: find(tree.root.dirs, base)?.color || '',
+        child: find(tree.root.dirs, child)?.color || '',
         row: document.querySelector(`.tree-dir[data-dir="${base}"]`)?.dataset.color || '',
       };
     }, { base: colorBase, child: colorChild });
@@ -1524,8 +1534,8 @@ async function main() {
         return null;
       };
       return {
-        base: find(tree.roots, base)?.color || '',
-        child: find(tree.roots, child)?.color || '',
+        base: find(tree.root.dirs, base)?.color || '',
+        child: find(tree.root.dirs, child)?.color || '',
         hasColor: !!document.querySelector(`.tree-dir[data-dir="${base}"]`)?.classList.contains('has-color'),
       };
     }, { base: colorBase, child: colorChild });
@@ -1552,24 +1562,24 @@ async function main() {
       };
       const childRow = document.querySelector(`.tree-dir[data-dir="${child}"]`);
       return {
-        base: find(tree.roots, base)?.color || '',
-        child: find(tree.roots, child)?.color || '',
+        base: find(tree.root.dirs, base)?.color || '',
+        child: find(tree.root.dirs, child)?.color || '',
         childHas: !!childRow && childRow.classList.contains('has-color'),
       };
     }, { base: colorBase, child: colorChild });
     check('子目录不继承父色显示（父设色后子目录仍无颜色）', noInherit.base === '#c98a76' && noInherit.child === '' && !noInherit.childHas, noInherit);
 
-    // 根目录可设色：只染图标不画左侧色条
+    // 普通目录可设色：染图标且画左侧色条（旧模型的「根目录」特例已随 hidden root 移除）
     await page.keyboard.press('Escape');
     await page.waitForTimeout(150);
-    await page.click('.tree-dir[data-dir="inbox"]', { button: 'right' });
+    await page.click('.tree-dir[data-dir="root/inbox"]', { button: 'right' });
     await page.waitForTimeout(150);
     await page.click('#noteCtx [data-act="color"] [data-color="#7C8FC4"]');
     await page.waitForTimeout(500);
     const rootCol = await page.evaluate(async () => {
       const tree = await (await fetch('/api/tree')).json();
-      const inbox = tree.roots.find((r) => r.path === 'inbox');
-      const row = document.querySelector('.tree-dir[data-dir="inbox"]');
+      const inbox = tree.root.dirs.find((r) => r.path === 'root/inbox');
+      const row = document.querySelector('.tree-dir[data-dir="root/inbox"]');
       const cs = getComputedStyle(row, '::before');
       return {
         api: inbox?.color || '',
@@ -1580,8 +1590,8 @@ async function main() {
       };
     });
     check(
-      '根目录可设色：只染图标不画左侧色条',
-      rootCol.api === '#7c8fc4' && rootCol.row === '#7c8fc4' && rootCol.root && rootCol.hasColor && rootCol.bar === 'none',
+      '普通目录设色：染图标并画左侧色条，无 is-root 标记',
+      rootCol.api === '#7c8fc4' && rootCol.row === '#7c8fc4' && !rootCol.root && rootCol.hasColor && rootCol.bar === '3px',
       rootCol
     );
 
@@ -1594,25 +1604,25 @@ async function main() {
     await page.waitForTimeout(200);
     await page.fill('[data-rename]', '颜色改名');
     await page.locator('[data-rename]').press('Enter');
-    await waitUntil(async () => (await page.locator('.tree-dir[data-dir="inbox/颜色改名"]').count()) === 1);
-    const renamedColor = await page.evaluate(() => document.querySelector('.tree-dir[data-dir="inbox/颜色改名"]')?.dataset.color || '');
+    await waitUntil(async () => (await page.locator('.tree-dir[data-dir="root/inbox/颜色改名"]').count()) === 1);
+    const renamedColor = await page.evaluate(() => document.querySelector('.tree-dir[data-dir="root/inbox/颜色改名"]')?.dataset.color || '');
     check('目录重命名后颜色保留', renamedColor === '#c98a76', renamedColor);
 
     // 移动后颜色跟随新路径
     await page.evaluate(async () => {
-      await fetch('/api/dirs/move', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: 'inbox/颜色改名', parent: 'notes', index: 0 }) });
+      await fetch('/api/dirs/move', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: 'root/inbox/颜色改名', parent: 'root/notes', index: 0 }) });
     });
     await page.reload({ waitUntil: 'networkidle' });
     await page.waitForTimeout(600);
-    const movedColor = await page.evaluate(() => document.querySelector('.tree-dir[data-dir="notes/颜色改名"]')?.dataset.color || '');
+    const movedColor = await page.evaluate(() => document.querySelector('.tree-dir[data-dir="root/notes/颜色改名"]')?.dataset.color || '');
     check('目录移动后颜色保留', movedColor === '#c98a76', movedColor);
 
     // 清理颜色测试数据
     await page.evaluate(async () => {
-      await fetch('/api/dirs/inbox', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ color: '' }) });
+      await fetch('/api/dirs/root/inbox', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ color: '' }) });
       const enc = (p) => p.split('/').map(encodeURIComponent).join('/');
-      await fetch('/api/dirs/' + enc('notes/颜色改名/子目录'), { method: 'DELETE' });
-      await fetch('/api/dirs/' + enc('notes/颜色改名'), { method: 'DELETE' });
+      await fetch('/api/dirs/' + enc('root/notes/颜色改名/子目录'), { method: 'DELETE' });
+      await fetch('/api/dirs/' + enc('root/notes/颜色改名'), { method: 'DELETE' });
     });
     await page.reload({ waitUntil: 'networkidle' });
     await page.waitForTimeout(500);
@@ -1621,13 +1631,13 @@ async function main() {
   console.log('\n[10e] 目录行点击=选中+开合 + caret 只开合 + 拖动阈值 / 抑制误触 / drop 后展开');
   {
     await resetAndOpen(page, noteId, '目录选中测试\n');
-    const notesRow = '.tree-dir[data-dir="notes"]';
+    const notesRow = '.tree-dir[data-dir="root/notes"]';
     const caretSel = `${notesRow} .caret`;
     const readDir = () =>
       page.evaluate(
         ({ caretSel }) => ({
           expanded: document.querySelector(caretSel)?.getAttribute('aria-expanded'),
-          selected: document.querySelector('.tree-dir[data-dir="notes"]')?.getAttribute('aria-selected'),
+          selected: document.querySelector('.tree-dir[data-dir="root/notes"]')?.getAttribute('aria-selected'),
         }),
         { caretSel }
       );
@@ -1654,7 +1664,7 @@ async function main() {
       afterClick2
     );
     // caret 只开合，不改选中
-    const otherRow = '.tree-dir[data-dir="inbox"]';
+    const otherRow = '.tree-dir[data-dir="root/inbox"]';
     await page.click(`${otherRow} .tname`);
     await page.waitForTimeout(250);
     const beforeCaret = await readDir();
@@ -1664,7 +1674,7 @@ async function main() {
     check(
       'caret 只展开/折叠，不改变已选中的目录（选中仍在 inbox）',
       beforeCaret.selected === 'false' && afterCaret.expanded === 'false' && afterCaret.selected === 'false' &&
-        (await page.evaluate(() => document.querySelector('.tree-dir[data-dir="inbox"]')?.getAttribute('aria-selected'))) === 'true',
+        (await page.evaluate(() => document.querySelector('.tree-dir[data-dir="root/inbox"]')?.getAttribute('aria-selected'))) === 'true',
       { beforeCaret, afterCaret }
     );
     await page.click(caretSel);
@@ -1680,9 +1690,9 @@ async function main() {
     }
 
     // 真实鼠标 1px 微动点击目录行：仍按「点行」处理（选中 + 开合），不进入拖拽
-    const inboxBox = await page.locator('.tree-dir[data-dir="inbox"]').boundingBox();
+    const inboxBox = await page.locator('.tree-dir[data-dir="root/inbox"]').boundingBox();
     const inboxExpandedBefore = await page.evaluate(
-      () => document.querySelector('.tree-dir[data-dir="inbox"] .caret')?.getAttribute('aria-expanded')
+      () => document.querySelector('.tree-dir[data-dir="root/inbox"] .caret')?.getAttribute('aria-expanded')
     );
     await page.mouse.move(inboxBox.x + 60, inboxBox.y + inboxBox.height / 2);
     await page.mouse.down();
@@ -1690,7 +1700,7 @@ async function main() {
     await page.mouse.up();
     await page.waitForTimeout(250);
     const micro = await page.evaluate(() => {
-      const row = document.querySelector('.tree-dir[data-dir="inbox"]');
+      const row = document.querySelector('.tree-dir[data-dir="root/inbox"]');
       return {
         expanded: row.querySelector('.caret')?.getAttribute('aria-expanded'),
         selected: row.getAttribute('aria-selected'),
@@ -1704,14 +1714,14 @@ async function main() {
     );
     // 复原 inbox 展开态，避免影响后续断言
     await page.evaluate(() => {
-      const row = document.querySelector('.tree-dir[data-dir="inbox"]');
+      const row = document.querySelector('.tree-dir[data-dir="root/inbox"]');
       if (row.querySelector('.caret')?.getAttribute('aria-expanded') === 'false') row.querySelector('.caret').click();
     });
     await page.waitForTimeout(250);
 
     // 位移阈值：mousedown 后位移不足 2px 的程序化 dragstart 被取消（真正防误触靠 300ms 抑制）
     const thresh = await page.evaluate(() => {
-      const row = document.querySelector('.tree-dir[data-dir="inbox/测试目录"]');
+      const row = document.querySelector('.tree-dir[data-dir="root/inbox/测试目录"]');
       const r = row.getBoundingClientRect();
       const x = r.left + 24;
       const y = r.top + r.height / 2;
@@ -1726,7 +1736,7 @@ async function main() {
 
     // dragstart → dragend 后 300ms 内的行 click / caret click 被抑制
     const suppress = await page.evaluate(() => {
-      const row = document.querySelector('.tree-dir[data-dir="inbox/测试目录"]');
+      const row = document.querySelector('.tree-dir[data-dir="root/inbox/测试目录"]');
       const caret = row.querySelector('.caret');
       const beforeExpanded = caret.getAttribute('aria-expanded');
       const dt = new DataTransfer();
@@ -1739,10 +1749,10 @@ async function main() {
     check('拖拽结束后 300ms 内的行 click / caret click 被抑制（展开状态不变）', suppress.beforeExpanded === suppress.afterExpanded, suppress);
 
     // drop 进折叠目录后自动展开，内容立即可见
-    const dropDir = 'inbox/折叠目标';
+    const dropDir = 'root/inbox/折叠目标';
     const dropNote = await page.evaluate(async (d) => {
       await fetch('/api/dirs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: d }) });
-      const r = await fetch('/api/notes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dir: 'inbox', content: '折叠目标笔记\n', tags: [] }) });
+      const r = await fetch('/api/notes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dir: 'root/inbox', content: '折叠目标笔记\n', tags: [] }) });
       return (await r.json()).id;
     }, dropDir);
     await page.reload({ waitUntil: 'networkidle' });
@@ -1764,7 +1774,7 @@ async function main() {
       const mk = async (c) =>
         (
           await (
-            await fetch('/api/notes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dir: 'inbox', content: c, tags: [] }) })
+            await fetch('/api/notes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dir: 'root/inbox', content: c, tags: [] }) })
           ).json()
         ).id;
       return { a: await mk('真实拖甲\n'), b: await mk('真实拖乙\n') };
@@ -1782,8 +1792,8 @@ async function main() {
     await page.mouse.up();
     await page.waitForTimeout(800);
     const realOrder = await page.evaluate(async () => {
-      const roots = (await (await fetch('/api/tree')).json()).roots;
-      return roots.find((r) => r.path === 'inbox').notes.map((n) => n.id);
+      const roots = (await (await fetch('/api/tree')).json()).root.dirs;
+      return roots.find((r) => r.path === 'root/inbox').notes.map((n) => n.id);
     });
     check(
       '真实鼠标拖拽（位移超过阈值）仍可同目录重排',
@@ -1889,7 +1899,7 @@ async function main() {
     await page.waitForTimeout(150);
 
     // 老的 .ui.json 里残留的 tag 字段：读进来就丢，persistPrefs 不会再把它写回去
-    await uiPut(page, { theme: 'dark', autosaveMin: 5, collapsed: {}, selected: noteId, dir: 'inbox', tag: '旧标签' });
+    await uiPut(page, { theme: 'dark', autosaveMin: 5, collapsed: {}, selected: noteId, dir: 'root/inbox', tag: '旧标签' });
     await page.reload({ waitUntil: 'networkidle' });
     await page.waitForTimeout(500);
     await page.click('#foldAllBtn'); // 触发一次 persistPrefs（折叠状态变化）
@@ -1951,7 +1961,7 @@ async function main() {
     const r = await fetch('/api/notes', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ dir: 'inbox', content: '右键原笔记\n\n正文\n', tags: [] }),
+      body: JSON.stringify({ dir: 'root/inbox', content: '右键原笔记\n\n正文\n', tags: [] }),
     });
     return r.json();
   });
@@ -1967,8 +1977,8 @@ async function main() {
   await page.click('#noteCtx [data-act="copy"]');
   await page.waitForTimeout(700);
   const copied = await page.evaluate(async (srcId) => {
-    const roots = (await (await fetch('/api/tree')).json()).roots;
-    const inbox = roots.find((r) => r.path === 'inbox');
+    const roots = (await (await fetch('/api/tree')).json()).root.dirs;
+    const inbox = roots.find((r) => r.path === 'root/inbox');
     const hit = inbox.notes.find((n) => n.id !== srcId && n.title.startsWith('右键原笔记') && n.title.endsWith('- 复制'));
     if (!hit) return null;
     const body = await (await fetch('/api/notes/' + hit.id)).json();
@@ -1976,7 +1986,7 @@ async function main() {
   }, ctxNote.id);
   check(
     '复制：同目录生成标题带“- 复制”后缀的笔记',
-    !!copied && copied.dir === 'inbox' && copied.title === '右键原笔记 - 复制' && copied.content.startsWith('右键原笔记 - 复制\n\n正文'),
+    !!copied && copied.dir === 'root/inbox' && copied.title === '右键原笔记 - 复制' && copied.content.startsWith('右键原笔记 - 复制\n\n正文'),
     copied
   );
   if (copied) {
@@ -2003,7 +2013,7 @@ async function main() {
       const mk = async (content, title) =>
         (
           await (
-            await fetch('/api/notes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dir: 'notes', content, tags: [], title }) })
+            await fetch('/api/notes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dir: 'root/notes', content, tags: [], title }) })
           ).json()
         ).id;
       const a = await mk('部署流程梳理\n\n上线前确认部署清单，部署完成后观察日志。\n', '部署流程梳理');
@@ -2276,7 +2286,7 @@ async function main() {
   console.log('\n[12c] 草稿：输入后不等防抖直接刷新，只落盘 1 篇（不重复建档）');
   const draftsWithMark = async (mark) =>
     page.evaluate(async (mk) => {
-      const roots = (await (await fetch('/api/tree')).json()).roots;
+      const roots = (await (await fetch('/api/tree')).json()).root.dirs;
       const metas = [];
       const walk = (ns) =>
         ns.forEach((n) => {
@@ -2312,7 +2322,7 @@ async function main() {
   );
   // 清理：把这次产生的草稿笔记删掉，免得影响后面的用例
   await page.evaluate(async () => {
-    const roots = (await (await fetch('/api/tree')).json()).roots;
+    const roots = (await (await fetch('/api/tree')).json()).root.dirs;
     const ids = [];
     const walk = (ns) =>
       ns.forEach((n) => {
@@ -2480,7 +2490,7 @@ async function main() {
     const r = await fetch('/api/notes', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ dir: 'inbox', content: '# 非法: 标题/测试? 计划\n\n正文\n', tags: [] }),
+      body: JSON.stringify({ dir: 'root/inbox', content: '# 非法: 标题/测试? 计划\n\n正文\n', tags: [] }),
     });
     return (await r.json()).id;
   });
@@ -2515,7 +2525,7 @@ async function main() {
   );
   await page.evaluate(async (id) => fetch('/api/notes/' + id, { method: 'DELETE' }), badNoteId);
   // 把会话偏好指回原来那篇：否则启动时会去打开已删的笔记，报 404
-  await uiPut(page, { theme: 'dark', autosaveMin: 5, collapsed: {}, selected: noteId, dir: 'inbox', tag: null });
+  await uiPut(page, { theme: 'dark', autosaveMin: 5, collapsed: {}, selected: noteId, dir: 'root/inbox', tag: null });
   await page.reload({ waitUntil: 'networkidle' });
   await page.waitForTimeout(400);
 
@@ -2588,7 +2598,7 @@ async function main() {
   check('任务列表：编辑器渲染 checkbox 且 Markdown 落盘为 - [ ]', taskRendered && taskSaved === '- [ ]  第一段文字\n\n第二段文字\n', { taskRendered, taskSaved });
 
   // 目录右键菜单：重命名（就地输入）/ 根目录置灰 / 空目录删除二次确认
-  const e2eDir = 'inbox/e2e重命名目录';
+  const e2eDir = 'root/inbox/e2e重命名目录';
   await page.evaluate(async (p) => {
     await fetch('/api/dirs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: p }) });
   }, e2eDir);
@@ -2613,30 +2623,34 @@ async function main() {
   // 重命名后要等目录树重新渲染（renameDir 里还有一次 commit + refreshTree），固定 sleep 会假失败
   await waitUntil(
     async () =>
-      (await page.locator('.tree-dir[data-dir="inbox/e2e改名目录"]').count()) === 1 &&
+      (await page.locator('.tree-dir[data-dir="root/inbox/e2e改名目录"]').count()) === 1 &&
       (await page.locator(dirRowSel).count()) === 0
   );
   check(
     '目录重命名：目录树路径同步更新',
-    (await page.locator('.tree-dir[data-dir="inbox/e2e改名目录"]').count()) === 1 && (await page.locator(dirRowSel).count()) === 0
+    (await page.locator('.tree-dir[data-dir="root/inbox/e2e改名目录"]').count()) === 1 && (await page.locator(dirRowSel).count()) === 0
   );
-  await page.click('.tree-dir[data-dir="inbox"]', { button: 'right' });
+  await page.click('.tree-dir[data-dir="root/inbox"]', { button: 'right' });
   await page.waitForTimeout(200);
   const rootMenu = await page.evaluate(() =>
     [...document.querySelectorAll('#noteCtx .ctx-item')].map((b) => [b.dataset.act, !!b.disabled])
   );
-  check('根目录右键：重命名 / 删除置灰不可用', JSON.stringify(rootMenu) === JSON.stringify([['new-subdir', false], ['rename', true], ['import', false], ['delete', true]]), rootMenu);
+  check(
+    '普通目录右键：重命名 / 删除均可用（inbox 已去特殊化，隐藏 root 不渲染）',
+    JSON.stringify(rootMenu) === JSON.stringify([['new-subdir', false], ['rename', false], ['import', false], ['delete', false]]),
+    rootMenu
+  );
   await page.keyboard.press('Escape');
   await page.waitForTimeout(150);
-  await page.click('.tree-dir[data-dir="inbox/e2e改名目录"]', { button: 'right' });
+  await page.click('.tree-dir[data-dir="root/inbox/e2e改名目录"]', { button: 'right' });
   await page.waitForTimeout(150);
   await page.click('#noteCtx [data-act="delete"]');
   await page.waitForTimeout(250);
   const confirmTxt = await page.evaluate(() => document.querySelector('#confirmText')?.textContent || '');
   check('删除空目录：二次确认文案含目录名', confirmTxt.includes('e2e改名目录'), confirmTxt);
   await page.click('#confirmYes');
-  await waitUntil(async () => (await page.locator('.tree-dir[data-dir="inbox/e2e改名目录"]').count()) === 0);
-  check('删除空目录：确认后目录从树中移除', (await page.locator('.tree-dir[data-dir="inbox/e2e改名目录"]').count()) === 0);
+  await waitUntil(async () => (await page.locator('.tree-dir[data-dir="root/inbox/e2e改名目录"]').count()) === 0);
+  check('删除空目录：确认后目录从树中移除', (await page.locator('.tree-dir[data-dir="root/inbox/e2e改名目录"]').count()) === 0);
 
   console.log('\n[14] 选区失焦清除');
   await resetAndOpen(page, noteId, '第一段文字\n\n第二段文字\n');
@@ -3061,7 +3075,7 @@ async function main() {
     );
 
     // 空视图（无打开笔记）按 n 仍可新建草稿
-    await uiPut(page, { theme: 'dark', autosaveMin: 5, collapsed: {}, selected: null, dir: 'inbox', tag: null });
+    await uiPut(page, { theme: 'dark', autosaveMin: 5, collapsed: {}, selected: null, dir: 'root/inbox', tag: null });
     await page.reload({ waitUntil: 'networkidle' });
     await page.waitForTimeout(500);
     const emptyBefore = await page.evaluate(
@@ -3305,7 +3319,7 @@ async function main() {
     fs.writeFileSync(path.join(impDir, 't.txt'), txt);
 
     // 先把左侧选中目录切到别处，验证左上方入口仍默认导到根目录（与 inbox、notes 平级）
-    const selDir = 'inbox/导入时选中的目录';
+    const selDir = 'root/inbox/导入时选中的目录';
     await page.evaluate(async (p) => {
       await fetch('/api/dirs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: p }) });
     }, selDir);
@@ -3318,7 +3332,7 @@ async function main() {
     const dirBefore = await page.evaluate(async () => (await (await fetch('/api/ui')).json()).dir);
     const inboxBefore = await page.evaluate(async () => {
       const tree = await fetch('/api/tree').then((r) => r.json());
-      const inbox = (tree.roots || []).find((r) => r.path === 'inbox');
+      const inbox = (tree.root.dirs || []).find((r) => r.path === 'root/inbox');
       return { notes: (inbox?.notes || []).length, dirs: (inbox?.dirs || []).length };
     });
 
@@ -3338,10 +3352,10 @@ async function main() {
     check(
       '左上方入口默认根目录（与 inbox、notes 平级，不跟随左侧选中目录）',
       dirBefore === selDir &&
-        targetInfo.value === '' &&
+        targetInfo.value === 'root' &&
         targetInfo.label.includes('根目录') &&
         targetInfo.note.includes('根目录') &&
-        targetInfo.note.includes('平级'),
+        targetInfo.note.includes('默认导入到根目录'),
       { dirBefore, targetInfo }
     );
     check('主按钮文案为「上传」', (await page.locator('#impNext').innerText()).trim() === '上传');
@@ -3396,7 +3410,7 @@ async function main() {
       async () =>
         await page.evaluate(() => {
           const t = document.querySelector('#tree').innerText;
-          const rootDir = document.querySelector('.tree-dir[data-dir="导入"]');
+          const rootDir = document.querySelector('.tree-dir[data-dir="root/导入"]');
           const open = rootDir?.querySelector('.caret')?.getAttribute('aria-expanded');
           return t.includes('导入测试A') && t.includes('导入测试B') && t.includes('导入测试TXT') && open === 'true';
         }),
@@ -3405,15 +3419,15 @@ async function main() {
     check('根目录导入：散文件进顶层「导入」目录并自动展开显示新笔记（无需确认）', treeAuto, await page.evaluate(() => document.querySelector('#tree').innerText.slice(0, 300)));
     const afterTree = await page.evaluate(async () => {
       const tree = await fetch('/api/tree').then((r) => r.json());
-      const roots = (tree.roots || []).map((r) => r.path);
-      const inbox = (tree.roots || []).find((r) => r.path === 'inbox');
-      const imp = (tree.roots || []).find((r) => r.path === '导入');
+      const roots = (tree.root.dirs || []).map((r) => r.path);
+      const inbox = (tree.root.dirs || []).find((r) => r.path === 'root/inbox');
+      const imp = (tree.root.dirs || []).find((r) => r.path === 'root/导入');
       return { roots, inboxNotes: (inbox?.notes || []).length, inboxDirs: (inbox?.dirs || []).length, impNotes: (imp?.notes || []).length };
     });
     check(
       '根目录导入落顶层「导入」目录（与 inbox、notes 平级），inbox 不被写入',
-      afterTree.roots.slice(0, 2).join(',') === 'inbox,notes' &&
-        afterTree.roots.includes('导入') &&
+      afterTree.roots.slice(0, 2).join(',') === 'root/inbox,root/notes' &&
+        afterTree.roots.includes('root/导入') &&
         afterTree.impNotes === 3 &&
         afterTree.inboxNotes === inboxBefore.notes &&
         afterTree.inboxDirs === inboxBefore.dirs,
@@ -3441,7 +3455,7 @@ async function main() {
     );
     const noteA = await page.evaluate(async () => {
       const tree = await fetch('/api/tree').then((r) => r.json());
-      const imp = (tree.roots || []).find((r) => r.path === '导入');
+      const imp = (tree.root.dirs || []).find((r) => r.path === 'root/导入');
       const hit = (imp?.notes || []).find((n) => n.title === '导入测试A');
       return hit ? (await fetch('/api/notes/' + hit.id)).json() : null;
     });
@@ -3491,7 +3505,7 @@ async function main() {
     // 断线恢复：先把目录全部折叠，后台任务完成后顶层目标目录应自动展开让新笔记可见
     await page.click('#foldAllBtn');
     await page.waitForTimeout(250);
-    const foldedBeforeImport = await page.evaluate(() => document.querySelector('.tree-dir[data-dir="导入"] .caret')?.getAttribute('aria-expanded'));
+    const foldedBeforeImport = await page.evaluate(() => document.querySelector('.tree-dir[data-dir="root/导入"] .caret')?.getAttribute('aria-expanded'));
     check('导入前目录处于折叠态', foldedBeforeImport === 'false', foldedBeforeImport);
     await page.click('#importBtn');
     await page.waitForTimeout(180);
@@ -3504,7 +3518,7 @@ async function main() {
       async () =>
         await page.evaluate(() => {
           const t = document.querySelector('#tree').innerText;
-          const open = document.querySelector('.tree-dir[data-dir="导入"] .caret')?.getAttribute('aria-expanded');
+          const open = document.querySelector('.tree-dir[data-dir="root/导入"] .caret')?.getAttribute('aria-expanded');
           return t.includes('导入测试A (2)') && open === 'true';
         }),
       8000
@@ -3512,12 +3526,12 @@ async function main() {
     check('后台任务结束后新笔记进目录树（弹窗全程关闭）', importTree);
     check(
       '导入完成后顶层目录折叠态被自动展开（新笔记可见）',
-      (await page.evaluate(() => document.querySelector('.tree-dir[data-dir="导入"] .caret')?.getAttribute('aria-expanded'))) === 'true'
+      (await page.evaluate(() => document.querySelector('.tree-dir[data-dir="root/导入"] .caret')?.getAttribute('aria-expanded'))) === 'true'
     );
     await waitUntil(async () => (await btnPhase()).phase === 'idle', 4000);
 
     // 目录右键「导入到此处…」入口：默认带入该目录并取消
-    await page.click('.tree-dir[data-dir="inbox"]', { button: 'right' });
+    await page.click('.tree-dir[data-dir="root/inbox"]', { button: 'right' });
     await page.waitForTimeout(150);
     await page.click('#noteCtx [data-act="import"]');
     await page.waitForTimeout(250);
@@ -3526,7 +3540,7 @@ async function main() {
     const ctxDirVal = await page.locator('#impTarget').inputValue();
     check(
       '右键入口默认导入到该文件夹（弹窗标注「来自目录右键」）',
-      ctxDirVal === 'inbox' && ctxNote.includes('导入到此处') && ctxNote.includes('带入该目录 inbox'),
+      ctxDirVal === 'root/inbox' && ctxNote.includes('导入到此处') && ctxNote.includes('带入该目录 inbox'),
       { ctxDirVal, ctxNote }
     );
     await page.click('#importDlg .imp-foot .plain-btn:not(.primary)');
@@ -3638,7 +3652,7 @@ async function main() {
       const r = await fetch('/api/notes', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ dir: 'inbox', content: '# 刷新后出现\n\n正文\n', tags: [] }),
+        body: JSON.stringify({ dir: 'root/inbox', content: '# 刷新后出现\n\n正文\n', tags: [] }),
       });
       return (await r.json()).id;
     });
@@ -3762,7 +3776,7 @@ async function main() {
 
     // 互斥（前端）：后台任务期间目录右键「导入到此处…」被挡下，不会开启新导入、不替换当前任务
     const jobBefore = await page.evaluate(() => localStorage.getItem('zfook.import.job') || '');
-    await page.click('.tree-dir[data-dir="inbox"]', { button: 'right' });
+    await page.click('.tree-dir[data-dir="root/inbox"]', { button: 'right' });
     await page.waitForTimeout(180);
     await page.click('#noteCtx [data-act="import"]');
     await page.waitForTimeout(260);
@@ -3788,7 +3802,7 @@ async function main() {
     const conflictFd = new FormData();
     conflictFd.append('paths', 'x.md');
     conflictFd.append('files', new Blob(['# 第二个任务\n\n正文\n'], { type: 'text/markdown' }), 'x.md');
-    conflictFd.append('targetDir', 'inbox');
+    conflictFd.append('targetDir', 'root/inbox');
     conflictFd.append('conflict', 'rename');
     const conflictRes = await fetch(BASE + '/api/import/jobs', { method: 'POST', body: conflictFd });
     let conflictBody = null;
@@ -3819,7 +3833,7 @@ async function main() {
       async () =>
         await page.evaluate(() => {
           const t = document.querySelector('#tree').innerText;
-          const open = document.querySelector('.tree-dir[data-dir="导入"] .caret')?.getAttribute('aria-expanded');
+          const open = document.querySelector('.tree-dir[data-dir="root/导入"] .caret')?.getAttribute('aria-expanded');
           return t.includes('后台0') && t.includes('后台319') && open === 'true';
         }),
       15000
@@ -3856,7 +3870,7 @@ async function main() {
       async () =>
         await page.evaluate(() => {
           const t = document.querySelector('#tree').innerText;
-          const open = document.querySelector('.tree-dir[data-dir="导入"] .caret')?.getAttribute('aria-expanded');
+          const open = document.querySelector('.tree-dir[data-dir="root/导入"] .caret')?.getAttribute('aria-expanded');
           return t.includes('恢复0') && t.includes('恢复419') && open === 'true';
         }),
       20000

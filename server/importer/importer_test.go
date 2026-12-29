@@ -260,10 +260,10 @@ func TestHTMLToMarkdown(t *testing.T) {
 func TestCommitConflictRenameSkipAndKeepTimes(t *testing.T) {
 	st := openStore(t)
 	// 预置一篇同名笔记（在「inbox/周报」下）
-	if _, err := st.CreateDir("inbox/周报"); err != nil {
+	if _, err := st.CreateDir("root/inbox/周报"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.CreateNote("inbox/周报", "已存在", nil, "周会"); err != nil {
+	if _, err := st.CreateNote("root/inbox/周报", "已存在", nil, "周会"); err != nil {
 		t.Fatal(err)
 	}
 	png := mustPNG(t)
@@ -274,7 +274,7 @@ func TestCommitConflictRenameSkipAndKeepTimes(t *testing.T) {
 		"周报/a.png":  png,
 		"周报/第二篇.md": []byte("# 第二篇\n\n正文"),
 	}, "")
-	results, err := commitAll(t, st, parsedDir, items, CommitOptions{TargetDir: "inbox", Conflict: "rename", KeepDirs: true, KeepMtime: true})
+	results, err := commitAll(t, st, parsedDir, items, CommitOptions{TargetDir: "root/inbox", Conflict: "rename", KeepDirs: true, KeepMtime: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -283,14 +283,14 @@ func TestCommitConflictRenameSkipAndKeepTimes(t *testing.T) {
 	}
 	// 第一轮：周会 → 周会 (2)
 	r := resultByTitle(results, "周会 (2)")
-	if r == nil || r.Status != "created" || r.Dir != "inbox/周报" || r.Images != 1 {
+	if r == nil || r.Status != "created" || r.Dir != "root/inbox/周报" || r.Images != 1 {
 		t.Fatalf("renamed result = %+v (all=%+v)", r, results)
 	}
 	n0, err := st.ReadNote(r.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n0.Title != "周会 (2)" || n0.Dir != "inbox/周报" {
+	if n0.Title != "周会 (2)" || n0.Dir != "root/inbox/周报" {
 		t.Fatalf("note0 title=%q dir=%q", n0.Title, n0.Dir)
 	}
 	if !strings.Contains(n0.Content, "/attachments/") || strings.Contains(n0.Content, assetScheme) {
@@ -307,7 +307,7 @@ func TestCommitConflictRenameSkipAndKeepTimes(t *testing.T) {
 	parsed2, items2 := parseFiles(t, map[string][]byte{
 		"周报/周会.md": []byte("---\ntitle: 周会\n---\n重复"),
 	}, "")
-	results2, err := commitAll(t, st, parsed2, items2, CommitOptions{TargetDir: "inbox", Conflict: "skip", KeepDirs: true})
+	results2, err := commitAll(t, st, parsed2, items2, CommitOptions{TargetDir: "root/inbox", Conflict: "skip", KeepDirs: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,11 +319,11 @@ func TestCommitConflictRenameSkipAndKeepTimes(t *testing.T) {
 	parsed3, items3 := parseFiles(t, map[string][]byte{
 		"周报/周会.md": []byte("---\ntitle: 周会\n---\n第四"),
 	}, "")
-	results3, err := commitAll(t, st, parsed3, items3, CommitOptions{TargetDir: "inbox", Conflict: "rename", KeepDirs: true})
+	results3, err := commitAll(t, st, parsed3, items3, CommitOptions{TargetDir: "root/inbox", Conflict: "rename", KeepDirs: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r := resultByTitle(results3, "周会 (3)"); r == nil || r.Dir != "inbox/周报" {
+	if r := resultByTitle(results3, "周会 (3)"); r == nil || r.Dir != "root/inbox/周报" {
 		t.Fatalf("results3 = %+v, want 周会 (3) in inbox/周报", results3)
 	}
 
@@ -331,11 +331,11 @@ func TestCommitConflictRenameSkipAndKeepTimes(t *testing.T) {
 	parsed4, items4 := parseFiles(t, map[string][]byte{
 		"周报/周会.md": []byte("---\ntitle: 周会\n---\n第五"),
 	}, "")
-	results4, err := commitAll(t, st, parsed4, items4, CommitOptions{TargetDir: "inbox", Conflict: "rename"})
+	results4, err := commitAll(t, st, parsed4, items4, CommitOptions{TargetDir: "root/inbox", Conflict: "rename"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r := resultByTitle(results4, "周会"); r == nil || r.Dir != "inbox" {
+	if r := resultByTitle(results4, "周会"); r == nil || r.Dir != "root/inbox" {
 		t.Fatalf("results4 = %+v, want 周会 in inbox", results4)
 	}
 }
@@ -348,7 +348,7 @@ func TestCommitResumeSkipsExisting(t *testing.T) {
 	}, "")
 	// 先只写第一篇（模拟服务重启前已完成的部分结果）
 	var first []CommitResult
-	err := Commit(st, parsedDir, items, CommitOptions{TargetDir: "inbox", Conflict: "rename"}, CommitHooks{
+	err := Commit(st, parsedDir, items, CommitOptions{TargetDir: "root/inbox", Conflict: "rename"}, CommitHooks{
 		BatchSize: 1,
 		OnResults: func(rows []CommitResult) {
 			if len(first) == 0 {
@@ -370,7 +370,7 @@ func TestCommitResumeSkipsExisting(t *testing.T) {
 	// 续跑：index 0 已有结果，只需补 index 1（这里已全部写完，续跑应不产生新笔记）
 	before := len(st.AllNoteMeta())
 	var again []CommitResult
-	err = Commit(st, parsedDir, items, CommitOptions{TargetDir: "inbox", Conflict: "rename"}, CommitHooks{
+	err = Commit(st, parsedDir, items, CommitOptions{TargetDir: "root/inbox", Conflict: "rename"}, CommitHooks{
 		Existing:  map[int]bool{0: true, 1: true},
 		OnResults: func(rows []CommitResult) { again = append(again, rows...) },
 	})
@@ -398,7 +398,7 @@ func TestCommitReportsProgressBeforeResults(t *testing.T) {
 	lastDone := 0
 	var doneAtResults []int
 	processed := 0
-	err := Commit(st, parsedDir, items, CommitOptions{TargetDir: "inbox", Conflict: "rename"}, CommitHooks{
+	err := Commit(st, parsedDir, items, CommitOptions{TargetDir: "root/inbox", Conflict: "rename"}, CommitHooks{
 		BatchSize:  2,
 		OnProgress: func(done, total int, current string) { lastDone = done },
 		OnResults: func(rows []CommitResult) {
@@ -453,7 +453,7 @@ func TestOneNoteSample(t *testing.T) {
 		t.Fatalf("no ok items (errors=%d): %+v", errN, items)
 	}
 	st := openStore(t)
-	results, err := commitAll(t, st, parsedDir, items, CommitOptions{TargetDir: "inbox", Conflict: "rename", KeepDirs: true})
+	results, err := commitAll(t, st, parsedDir, items, CommitOptions{TargetDir: "root/inbox", Conflict: "rename", KeepDirs: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -644,12 +644,13 @@ func TestCommitMultiBatchKeepsOrder(t *testing.T) {
 		"d.md": []byte("# 四\n\n丁正文"),
 		"e.md": []byte("# 五\n\n戊正文"),
 	}, "")
-	if err := Commit(st, parsedDir, items, CommitOptions{TargetDir: "inbox", Conflict: "rename"}, CommitHooks{BatchSize: 2}); err != nil {
+	if err := Commit(st, parsedDir, items, CommitOptions{TargetDir: "root/inbox", Conflict: "rename"}, CommitHooks{BatchSize: 2}); err != nil {
 		t.Fatal(err)
 	}
 	var inbox *store.TreeNode
-	for _, n := range st.BuildTree("", "") {
-		if n.Path == "inbox" {
+	rootNode := st.BuildTree("", "")
+	for _, n := range rootNode.Dirs {
+		if n.Path == "root/inbox" {
 			inbox = n
 			break
 		}
@@ -700,8 +701,8 @@ func openStore(t *testing.T) *store.Store {
 	return st
 }
 
-// 根目录导入：targetDir 为空时，带文件夹结构的按相对路径建顶层目录，
-// 散文件归入顶层「导入」目录（与 inbox / notes 平级）。
+// 根目录导入：targetDir 为空时，带文件夹结构的按相对路径在 root 下建目录，
+// 散文件归入 root/导入。
 func TestCommitRootTargetKeepsFolderStructure(t *testing.T) {
 	st := openStore(t)
 	parsedDir, items := parseFiles(t, map[string][]byte{
@@ -724,24 +725,23 @@ func TestCommitRootTargetKeepsFolderStructure(t *testing.T) {
 		}
 		byTitle[r.Title] = r.Dir
 	}
-	if byTitle["项目周会"] != "导入资料/例会" || byTitle["需求评审"] != "导入资料" {
+	if byTitle["项目周会"] != "root/导入资料/例会" || byTitle["需求评审"] != "root/导入资料" {
 		t.Fatalf("dirs = %+v, want 导入资料/例会 & 导入资料", byTitle)
 	}
-	if byTitle["灵感碎片"] != "导入" {
+	if byTitle["灵感碎片"] != "root/导入" {
 		t.Fatalf("loose file dir = %q, want 导入", byTitle["灵感碎片"])
 	}
-	roots := st.BuildTree("", "")
+	rootNode := st.BuildTree("", "")
 	var top []string
-	for _, r := range roots {
+	for _, r := range rootNode.Dirs {
 		top = append(top, r.Path)
 	}
-	if strings.Join(top, ",") != "inbox,notes,导入资料,导入" {
-		t.Fatalf("tree roots = %v, want inbox,notes,导入资料,导入", top)
+	if strings.Join(top, ",") != "root/导入资料,root/导入" {
+		t.Fatalf("tree root dirs = %v, want root/导入资料,root/导入", top)
 	}
-	// inbox 不应被写入任何导入笔记
-	inbox := roots[0]
-	if len(inbox.Notes) != 0 || len(inbox.Dirs) != 0 {
-		t.Fatalf("inbox polluted: %+v", inbox)
+	// 根级笔记为空（散文件不直接挂在 root）
+	if len(rootNode.Notes) != 0 {
+		t.Fatalf("root notes polluted: %+v", rootNode.Notes)
 	}
 }
 
@@ -757,8 +757,8 @@ func TestCommitRootTargetFlatGoesToImportDir(t *testing.T) {
 		t.Fatalf("Commit root flat: %v", err)
 	}
 	for _, r := range results {
-		if r.Status != "created" || r.Dir != "导入" {
-			t.Fatalf("flat result = %+v, want dir 导入", r)
+		if r.Status != "created" || r.Dir != "root/导入" {
+			t.Fatalf("flat result = %+v, want dir root/导入", r)
 		}
 	}
 }
@@ -766,14 +766,14 @@ func TestCommitRootTargetFlatGoesToImportDir(t *testing.T) {
 // 指定目录导入：相对路径仍建在该目录下，散文件直接进该目录（保持旧行为）。
 func TestCommitTargetDirStillNestsRelativePath(t *testing.T) {
 	st := openStore(t)
-	if _, err := st.CreateDir("inbox/工作"); err != nil {
+	if _, err := st.CreateDir("root/inbox/工作"); err != nil {
 		t.Fatal(err)
 	}
 	parsedDir, items := parseFiles(t, map[string][]byte{
 		"导入资料/例会/项目周会.md": []byte("# 项目周会\n\n周会正文\n"),
 		"灵感碎片.txt":        []byte("灵感碎片\n\n散文件正文\n"),
 	}, "")
-	results, err := commitAll(t, st, parsedDir, items, CommitOptions{TargetDir: "inbox/工作", Conflict: "rename", KeepDirs: true})
+	results, err := commitAll(t, st, parsedDir, items, CommitOptions{TargetDir: "root/inbox/工作", Conflict: "rename", KeepDirs: true})
 	if err != nil {
 		t.Fatalf("Commit ctx: %v", err)
 	}
@@ -781,7 +781,7 @@ func TestCommitTargetDirStillNestsRelativePath(t *testing.T) {
 	for _, r := range results {
 		byTitle[r.Title] = r.Dir
 	}
-	if byTitle["项目周会"] != "inbox/工作/导入资料/例会" || byTitle["灵感碎片"] != "inbox/工作" {
+	if byTitle["项目周会"] != "root/inbox/工作/导入资料/例会" || byTitle["灵感碎片"] != "root/inbox/工作" {
 		t.Fatalf("dirs = %+v", byTitle)
 	}
 }

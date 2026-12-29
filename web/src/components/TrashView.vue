@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { destroyTrash, restoreTrash, state } from '../state'
+import { destroyTrash, displayDir, restoreTrash, state } from '../state'
 import { fullTime } from '../lib/utils'
 
 const items = computed(() =>
@@ -35,7 +35,7 @@ function restore(id: string) {
           <div class="info">
             <div class="t">{{ t.title || '无标题' }}</div>
             <div class="m">
-              <span>{{ t.dir || 'inbox' }}</span>
+              <span>{{ displayDir(t.dir) }}</span>
               <span>删除于 {{ fullTime(t.deletedAt || '') }}</span>
               <span>{{ t.words }} 字</span>
             </div>

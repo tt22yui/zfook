@@ -4,9 +4,11 @@ import Vditor from 'vditor'
 import {
   bindEditor,
   commit,
+  displayDir,
   hasPendingEdit,
   onEditorInput,
   resolvedTheme,
+  ROOT_DIR,
   state,
   toast,
   toggleSource,
@@ -58,7 +60,7 @@ const showEditor = computed(() => state.view === 'editor' && !!state.note)
 const currentDir = computed(() => {
   const n = state.note
   if (!n) return ''
-  return n.dir || state.prefs.dir || 'inbox'
+  return displayDir(n.dir || state.prefs.dir || ROOT_DIR)
 })
 const metaCreated = computed(() => (state.note ? fullTime(state.note.created) : '—'))
 const metaWords = computed(() => (state.note ? words(state.note.content) : 0))

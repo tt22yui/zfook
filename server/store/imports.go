@@ -48,11 +48,7 @@ func (s *Store) ImportNotes(list []ImportNote) ([]*Note, []error) {
 
 	for i := range list {
 		it := list[i]
-		dir := strings.Trim(strings.ReplaceAll(strings.TrimSpace(it.Dir), "\\", "/"), "/")
-		if dir == "" {
-			dir = "inbox"
-		}
-		dirC, err := CleanDir(dir)
+		dirC, err := NormDir(it.Dir)
 		if err != nil {
 			errs[i] = err
 			continue

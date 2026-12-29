@@ -71,7 +71,7 @@ func seedImportJob(t *testing.T, m *importManager, id, status string) string {
 		UpdatedAt: now,
 		Status:    status,
 		Phase:     status,
-		Options:   importOptions{TargetDir: "inbox", Conflict: "rename", KeepDirs: true},
+		Options:   importOptions{TargetDir: "root/inbox", Conflict: "rename", KeepDirs: true},
 		Results:   []importer.CommitResult{},
 	}
 	if err := saveImportJob(dir, job); err != nil {
@@ -146,7 +146,7 @@ func TestImportCreateJobRejectsWhenBusy(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.importCreateJob(rec, newImportUploadReq(t,
 		[]importUpload{{rel: "a.md", data: []byte("# 标题\n\n正文\n")}},
-		map[string]string{"targetDir": "inbox"}))
+		map[string]string{"targetDir": "root/inbox"}))
 
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("status = %d, want 409; body=%s", rec.Code, rec.Body.String())
@@ -178,7 +178,7 @@ func TestImportCreateJobRejectsWhenBusy(t *testing.T) {
 	rec2 := httptest.NewRecorder()
 	h.importCreateJob(rec2, newImportUploadReq(t,
 		[]importUpload{{rel: "b.md", data: []byte("# 标题二\n\n正文\n")}},
-		map[string]string{"targetDir": "inbox"}))
+		map[string]string{"targetDir": "root/inbox"}))
 	if rec2.Code != http.StatusCreated {
 		t.Fatalf("status after cancel = %d, want 201; body=%s", rec2.Code, rec2.Body.String())
 	}
@@ -212,7 +212,7 @@ func TestImportCreateJobConcurrentOnlyOneWins(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			rec := httptest.NewRecorder()
-			req := newImportUploadReq(t, []importUpload{{rel: "c.md", data: []byte("# 并发\n\n正文\n")}}, map[string]string{"targetDir": "inbox"})
+			req := newImportUploadReq(t, []importUpload{{rel: "c.md", data: []byte("# 并发\n\n正文\n")}}, map[string]string{"targetDir": "root/inbox"})
 			<-start
 			h.importCreateJob(rec, req)
 			codes[i] = rec.Code

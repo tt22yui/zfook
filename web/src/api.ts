@@ -1,4 +1,4 @@
-import type { Note, NoteMeta, Prefs, SearchResponse, TrashItem, TreeNode } from './types'
+import type { Note, NoteMeta, Prefs, SearchResponse, TrashItem, TreeNode, TreeResponse } from './types'
 
 export function encId(id: string): string {
   return id.split('/').map(encodeURIComponent).join('/')
@@ -175,12 +175,16 @@ export const api = {
   async health() {
     return req<{ ok: boolean; version: string }>('GET', '/api/health')
   },
-  async tree(q = '') {
+  /**
+   * 目录树：服务端返回单根形态 {"root": TreeNode}，这里直接返回 root 节点（拿不到时 null）。
+   * 调用方（state.ts）再拆成 roots = root.dirs 与 rootNotes = root.notes。
+   */
+  async tree(q = ''): Promise<TreeNode | null> {
     const qs = new URLSearchParams()
     if (q) qs.set('q', q)
     const suffix = qs.toString() ? `?${qs}` : ''
-    const data = await req<{ roots: TreeNode[] }>('GET', `/api/tree${suffix}`)
-    return data.roots || []
+    const data = await req<TreeResponse>('GET', `/api/tree${suffix}`)
+    return data?.root || null
   },
   async getNote(id: string) {
     return req<Note>('GET', `/api/notes/${encId(id)}`)

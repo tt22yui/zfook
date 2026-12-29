@@ -191,12 +191,12 @@ type SearchHit struct {
 	Snippet string    `json:"snippet"`
 }
 
-// folderOf 返回笔记所在目录（带读锁，找不到兜底 inbox）。
+// folderOf 返回笔记所在目录（带读锁，找不到兜底 root）。
 func (s *Store) folderOf(id string) string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.mf == nil {
-		return "inbox"
+		return RootDir
 	}
 	return s.mf.folderFor(id)
 }
@@ -416,9 +416,11 @@ type TreeNode struct {
 	Notes []NoteMeta  `json:"notes"`
 }
 
-// BuildTree 按 manifest 的目录树与自定义顺序构建左侧目录树（顶层固定为 inbox、notes）。
+// BuildTree 按 manifest 的目录树与自定义顺序构建左侧目录树，返回**单个 root 节点**：
+// root 是唯一的顶层容器（Path="root"、Name="根目录"），它的 Dirs 就是原本的顶层目录，
+// Notes 是根级笔记，Count 是整棵树的笔记数。
 // tag / q 为空时不过滤；过滤后仍保留目录结构，计数为命中的笔记数。
-func (s *Store) BuildTree(tag, q string) []*TreeNode {
+func (s *Store) BuildTree(tag, q string) *TreeNode {
 	metas := s.AllNoteMeta()
 	tag = strings.TrimSpace(strings.TrimPrefix(tag, "#"))
 	q = strings.ToLower(strings.TrimSpace(q))
@@ -480,16 +482,6 @@ func (s *Store) BuildTree(tag, q string) []*TreeNode {
 		}
 		return node
 	}
-	roots := append([]string{}, s.mf.Roots...)
-	if len(roots) == 0 {
-		roots = []string{"inbox", "notes"}
-	}
-	top := make([]*TreeNode, 0, len(roots))
-	for _, r := range roots {
-		if n := build(r); n != nil {
-			top = append(top, n)
-		}
-	}
 	var count func(n *TreeNode) int
 	count = func(n *TreeNode) int {
 		total := len(n.Notes)
@@ -499,10 +491,13 @@ func (s *Store) BuildTree(tag, q string) []*TreeNode {
 		n.Count = total
 		return total
 	}
-	for _, r := range top {
-		count(r)
+	root := build(RootDir)
+	if root == nil {
+		root = &TreeNode{Path: RootDir, Name: RootDirName, Dirs: []*TreeNode{}, Notes: []NoteMeta{}}
 	}
-	return top
+	root.Name = RootDirName
+	count(root)
+	return root
 }
 
 // TagCount 是标签计数。

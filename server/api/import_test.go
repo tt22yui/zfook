@@ -190,7 +190,7 @@ func TestImportJobFullFlow(t *testing.T) {
 		{rel: "ignored.pdf", data: []byte("%PDF")},
 		{rel: ".obsidian/app.json", data: []byte("{}")},
 	}, map[string]string{
-		"targetDir": "inbox", "conflict": "rename", "keepDirs": "1", "keepMtime": "1",
+		"targetDir": "root/inbox", "conflict": "rename", "keepDirs": "1", "keepMtime": "1",
 	})
 	if jv.Status != "done" {
 		t.Fatalf("job = %+v", jv)
@@ -211,7 +211,7 @@ func TestImportJobFullFlow(t *testing.T) {
 	}
 
 	_, id, dir, images := findResult(jv, "周会")
-	if id == "" || dir != "inbox/周报" || images != 1 {
+	if id == "" || dir != "root/inbox/周报" || images != 1 {
 		t.Fatalf("result = id=%q dir=%q images=%d (all=%+v)", id, dir, images, jv.Results)
 	}
 	code, noteObj := doJSON(t, "GET", srv.URL+"/api/notes/"+id, nil)
@@ -227,7 +227,7 @@ func TestImportJobFullFlow(t *testing.T) {
 	}
 
 	// txt 也进了 inbox
-	if _, tid, tdir, _ := findResult(jv, "备忘标题"); tid == "" || tdir != "inbox" {
+	if _, tid, tdir, _ := findResult(jv, "备忘标题"); tid == "" || tdir != "root/inbox" {
 		t.Fatalf("txt result missing: %+v", jv.Results)
 	}
 
@@ -246,14 +246,14 @@ func TestImportJobConflictRenameSkip(t *testing.T) {
 	srv, _ := newTestServer(t)
 	txt := []byte("导入测试TXT\n\n第一段")
 	jv1 := startJob(t, srv.URL, []importUpload{{rel: "t.txt", data: txt}}, map[string]string{
-		"targetDir": "inbox", "conflict": "rename",
+		"targetDir": "root/inbox", "conflict": "rename",
 	})
 	if jv1.Summary.Imported != 1 {
 		t.Fatalf("first import = %+v", jv1)
 	}
 	// skip：同名跳过
 	jv2 := startJob(t, srv.URL, []importUpload{{rel: "t.txt", data: txt}}, map[string]string{
-		"targetDir": "inbox", "conflict": "skip",
+		"targetDir": "root/inbox", "conflict": "skip",
 	})
 	if jv2.Summary.Skipped != 1 || jv2.Summary.Imported != 0 {
 		t.Fatalf("skip import = %+v", jv2)
@@ -263,7 +263,7 @@ func TestImportJobConflictRenameSkip(t *testing.T) {
 	}
 	// rename：自动加序号
 	jv3 := startJob(t, srv.URL, []importUpload{{rel: "t.txt", data: txt}}, map[string]string{
-		"targetDir": "inbox", "conflict": "rename",
+		"targetDir": "root/inbox", "conflict": "rename",
 	})
 	if _, id, _, _ := findResult(jv3, "导入测试TXT (2)"); id == "" {
 		t.Fatalf("rename results = %+v", jv3.Results)
@@ -275,7 +275,7 @@ func TestImportJobUndo(t *testing.T) {
 	jv := startJob(t, srv.URL, []importUpload{
 		{rel: "a.md", data: []byte("# 甲\n\n正文")},
 		{rel: "b.md", data: []byte("# 乙\n\n正文")},
-	}, map[string]string{"targetDir": "inbox", "conflict": "rename"})
+	}, map[string]string{"targetDir": "root/inbox", "conflict": "rename"})
 	if jv.Summary.Imported != 2 {
 		t.Fatalf("import = %+v", jv)
 	}
@@ -318,18 +318,18 @@ func TestImportJobKeepDirsChinesePath(t *testing.T) {
 	srv, _ := newTestServer(t)
 	jv := startJob(t, srv.URL, []importUpload{
 		{rel: "工作笔记/会议/周会.md", data: []byte("# 周会记录\n\n正文")},
-	}, map[string]string{"targetDir": "notes", "conflict": "rename", "keepDirs": "1"})
+	}, map[string]string{"targetDir": "root/notes", "conflict": "rename", "keepDirs": "1"})
 	if jv.Summary.Imported != 1 {
 		t.Fatalf("import = %+v", jv)
 	}
-	if _, _, dir, _ := findResult(jv, "周会记录"); dir != "notes/工作笔记/会议" {
+	if _, _, dir, _ := findResult(jv, "周会记录"); dir != "root/notes/工作笔记/会议" {
 		t.Fatalf("dir = %q, want notes/工作笔记/会议", dir)
 	}
 	// 不保留目录结构：直接落在目标目录
 	jv2 := startJob(t, srv.URL, []importUpload{
 		{rel: "工作笔记/会议/周会2.md", data: []byte("# 周会记录2\n\n正文")},
-	}, map[string]string{"targetDir": "notes", "conflict": "rename", "keepDirs": "0"})
-	if _, _, dir, _ := findResult(jv2, "周会记录2"); dir != "notes" {
+	}, map[string]string{"targetDir": "root/notes", "conflict": "rename", "keepDirs": "0"})
+	if _, _, dir, _ := findResult(jv2, "周会记录2"); dir != "root/notes" {
 		t.Fatalf("dir = %q, want notes", dir)
 	}
 }
@@ -339,7 +339,7 @@ func TestImportJobNoUsableItems(t *testing.T) {
 	srv, st := newTestServer(t)
 	jv := startJob(t, srv.URL, []importUpload{
 		{rel: "empty.md", data: []byte("   \n\n  ")},
-	}, map[string]string{"targetDir": "inbox", "conflict": "rename"})
+	}, map[string]string{"targetDir": "root/inbox", "conflict": "rename"})
 	if jv.Status != "failed" {
 		t.Fatalf("status = %s, want failed (summary=%+v results=%+v)", jv.Status, jv.Summary, jv.Results)
 	}
@@ -371,7 +371,7 @@ func TestImportJobIllegalPathsIgnored(t *testing.T) {
 		{rel: "weird:name.md", data: []byte("# 非法冒号\n\n正文")},
 		{rel: "C:/Users/x/note.md", data: []byte("# 非法盘符\n\n正文")},
 		{rel: "ok.md", data: []byte("# 合法\n\n正文")},
-	}, map[string]string{"targetDir": "inbox", "conflict": "rename"})
+	}, map[string]string{"targetDir": "root/inbox", "conflict": "rename"})
 	if jv.Status != "done" || jv.Summary.Imported != 1 {
 		t.Fatalf("job = %+v", jv)
 	}
@@ -465,7 +465,7 @@ func TestImportJobConcurrentReadsDuringImport(t *testing.T) {
 	}
 
 	code, out := postImportJob(t, srv.URL, files, map[string]string{
-		"targetDir": "inbox", "conflict": "rename",
+		"targetDir": "root/inbox", "conflict": "rename",
 	})
 	if code != http.StatusCreated {
 		t.Fatalf("upload = %d %v", code, out)
@@ -490,7 +490,7 @@ func TestImportJobUploadLimitsAndCleanup(t *testing.T) {
 	srv, st := newTestServer(t)
 
 	// 只有不支持的文件 → 400，且不留任务目录
-	code, out := postImportJob(t, srv.URL, []importUpload{{rel: "a.pdf", data: []byte("%PDF")}}, map[string]string{"targetDir": "inbox"})
+	code, out := postImportJob(t, srv.URL, []importUpload{{rel: "a.pdf", data: []byte("%PDF")}}, map[string]string{"targetDir": "root/inbox"})
 	if code != http.StatusBadRequest {
 		t.Fatalf("no valid file status = %d body=%v", code, out)
 	}
@@ -513,7 +513,7 @@ func TestImportJobUploadLimitsAndCleanup(t *testing.T) {
 	oldSingle, oldBody := maxImportSingleFile, maxImportBody
 	maxImportSingleFile = 512
 	maxImportBody = 1 << 20
-	code, out = postImportJob(t, srv.URL, []importUpload{{rel: "big.md", data: bytes.Repeat([]byte("a"), 4096)}}, map[string]string{"targetDir": "inbox"})
+	code, out = postImportJob(t, srv.URL, []importUpload{{rel: "big.md", data: bytes.Repeat([]byte("a"), 4096)}}, map[string]string{"targetDir": "root/inbox"})
 	maxImportSingleFile, maxImportBody = oldSingle, oldBody
 	if code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("single file too large status = %d body=%v", code, out)
@@ -526,7 +526,7 @@ func TestImportJobUploadLimitsAndCleanup(t *testing.T) {
 	maxImportBody = 512
 	code, out = postImportJob(t, srv.URL, []importUpload{
 		{rel: "a.md", data: bytes.Repeat([]byte("a"), 4096)},
-	}, map[string]string{"targetDir": "inbox"})
+	}, map[string]string{"targetDir": "root/inbox"})
 	maxImportBody = oldBody
 	if code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("body too large status = %d body=%v", code, out)
@@ -578,7 +578,7 @@ func TestImportCancelAndUndoStateMachine(t *testing.T) {
 	job := &importJob{
 		ID: id, CreatedAt: now, UpdatedAt: now,
 		Status: importStatusQueued, Phase: importStatusQueued,
-		Options: importOptions{TargetDir: "inbox", Conflict: "rename", KeepDirs: true},
+		Options: importOptions{TargetDir: "root/inbox", Conflict: "rename", KeepDirs: true},
 		Results: []importer.CommitResult{},
 	}
 	if err := saveImportJob(dir, job); err != nil {
@@ -653,9 +653,9 @@ func TestImportResumeAfterRestart(t *testing.T) {
 	job := &importJob{
 		ID: id, CreatedAt: now, UpdatedAt: now,
 		Status: importStatusCommitting, Phase: importStatusCommitting,
-		Options: importOptions{TargetDir: "inbox", Conflict: "rename", KeepDirs: true},
+		Options: importOptions{TargetDir: "root/inbox", Conflict: "rename", KeepDirs: true},
 		Results: []importer.CommitResult{
-			{Index: 0, ID: "already0", Status: "created", Title: "甲", Dir: "inbox"},
+			{Index: 0, ID: "already0", Status: "created", Title: "甲", Dir: "root/inbox"},
 		},
 	}
 	if err := saveImportJob(dir, job); err != nil {
@@ -703,7 +703,7 @@ func TestImportInterruptedWithoutInputs(t *testing.T) {
 	job := &importJob{
 		ID: id, CreatedAt: now, UpdatedAt: now,
 		Status: importStatusParsing, Phase: importStatusParsing,
-		Options: importOptions{TargetDir: "inbox", Conflict: "rename"},
+		Options: importOptions{TargetDir: "root/inbox", Conflict: "rename"},
 		Results: []importer.CommitResult{},
 	}
 	if err := saveImportJob(dir, job); err != nil {
@@ -726,8 +726,8 @@ func TestImportInterruptedWithoutInputs(t *testing.T) {
 	}
 }
 
-// TestImportJobRootTarget 根目录导入（targetDir 为空）：与 inbox / notes 平级的顶层目录；
-// 带文件夹按相对路径建顶层目录，散文件进顶层「导入」；取消保留目录结构全部进「导入」。
+// TestImportJobRootTarget 根目录导入（targetDir 为空或 "root"）：
+// 带文件夹按相对路径在 root 下建目录，散文件进 root/导入；取消保留目录结构全部进 root/导入。
 func TestImportJobRootTarget(t *testing.T) {
 	srv, _ := newTestServer(t)
 	jv := startJob(t, srv.URL, []importUpload{
@@ -737,34 +737,30 @@ func TestImportJobRootTarget(t *testing.T) {
 	if jv.Status != "done" || jv.Summary.Imported != 2 {
 		t.Fatalf("job = %+v", jv)
 	}
-	if _, _, dir, _ := findResult(jv, "周会记录"); dir != "导入资料/例会" {
-		t.Fatalf("周会记录 dir = %q, want 导入资料/例会", dir)
+	if _, _, dir, _ := findResult(jv, "周会记录"); dir != "root/导入资料/例会" {
+		t.Fatalf("周会记录 dir = %q, want root/导入资料/例会", dir)
 	}
-	if _, _, dir, _ := findResult(jv, "灵感碎片"); dir != "导入" {
-		t.Fatalf("灵感碎片 dir = %q, want 导入", dir)
+	if _, _, dir, _ := findResult(jv, "灵感碎片"); dir != "root/导入" {
+		t.Fatalf("灵感碎片 dir = %q, want root/导入", dir)
 	}
 	_, tree := doJSON(t, "GET", srv.URL+"/api/tree", nil)
-	roots, _ := tree["roots"].([]any)
+	rootNode, _ := tree["root"].(map[string]any)
+	if rootNode == nil || rootNode["path"] != "root" || tree["roots"] != nil {
+		t.Fatalf("tree = %v, want single root node", tree)
+	}
+	dirs, _ := rootNode["dirs"].([]any)
 	var names []string
-	for _, r := range roots {
+	for _, r := range dirs {
 		m, _ := r.(map[string]any)
 		p, _ := m["path"].(string)
 		names = append(names, p)
 	}
-	if strings.Join(names, ",") != "inbox,notes,导入资料,导入" {
-		t.Fatalf("tree roots = %v, want inbox,notes,导入资料,导入", names)
+	if strings.Join(names, ",") != "root/导入资料,root/导入" {
+		t.Fatalf("tree root dirs = %v, want root/导入资料,root/导入", names)
 	}
-	// inbox 不被写入
-	for _, r := range roots {
-		m := r.(map[string]any)
-		if m["path"] == "inbox" {
-			if notes, _ := m["notes"].([]any); len(notes) != 0 {
-				t.Fatalf("inbox notes = %v, want empty", notes)
-			}
-			if dirs, _ := m["dirs"].([]any); len(dirs) != 0 {
-				t.Fatalf("inbox dirs = %v, want empty", dirs)
-			}
-		}
+	// 根级笔记为空（散文件不直接挂 root）
+	if notes, _ := rootNode["notes"].([]any); len(notes) != 0 {
+		t.Fatalf("root notes = %v, want empty", notes)
 	}
 
 	// 平铺：全部进顶层「导入」
@@ -774,7 +770,7 @@ func TestImportJobRootTarget(t *testing.T) {
 	if jv2.Status != "done" || jv2.Summary.Imported != 1 {
 		t.Fatalf("flat job = %+v", jv2)
 	}
-	if _, _, dir, _ := findResult(jv2, "周会记录2"); dir != "导入" {
-		t.Fatalf("flat dir = %q, want 导入", dir)
+	if _, _, dir, _ := findResult(jv2, "周会记录2"); dir != "root/导入" {
+		t.Fatalf("flat dir = %q, want root/导入", dir)
 	}
 }

@@ -55,7 +55,7 @@ export interface ImportBgState {
   uploadPct: number
   /** 后台进度 0..100（按钮进度环 / 小面板进度条用） */
   pct: number
-  /** 目标位置：'' = 根目录（与 inbox、notes 平级的顶层），非空 = 指定文件夹路径 */
+  /** 目标位置：'' 或 'root' = 根目录，非空 = 指定文件夹路径（'root/xxx'） */
   targetDir: string
   /** 本次导入的文件数 */
   fileCount: number

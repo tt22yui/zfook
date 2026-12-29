@@ -179,6 +179,8 @@ html[data-theme="light"] .tree-dir.has-color .ficon{color:color-mix(in srgb, var
   transition:background var(--dur);
 }
 .tree-empty-slot.drop-into{background:var(--accent-soft);box-shadow:inset 0 0 0 1px var(--accent-line)}
+/* 顶层尾部放置区（depth 0）：拖到目录树末尾空白处 = 落到根级 */
+.tree-empty-slot.root-tail{height:18px;margin-top:4px}
 /* 就地新建子目录的输入行（缩进到子级，视觉沿用 .dir-input） */
 .newdir-row{
   display:flex;align-items:center;gap:6px;height:30px;

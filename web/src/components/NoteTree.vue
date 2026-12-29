@@ -13,6 +13,7 @@ import {
   openNoteCtx,
   persistPrefs,
   renameDir,
+  ROOT_DIR,
   selectDir,
   startNewDir,
   state,
@@ -31,7 +32,10 @@ import {
   suppressRowClick,
 } from '../lib/drag'
 
-const props = withDefaults(defineProps<{ nodes: TreeNode[]; depth?: number }>(), { depth: 0 })
+const props = withDefaults(
+  defineProps<{ nodes: TreeNode[]; depth?: number; rootNotes?: NoteMeta[] }>(),
+  { depth: 0, rootNotes: () => [] }
+)
 
 const reorderable = computed(() => !state.railSearch.trim())
 
@@ -125,10 +129,6 @@ function finishNewDir(ok: boolean) {
   cancelNewDir()
   if (!ok || !v || !parent) return
   void createDir(v, parent)
-}
-
-function isRootPath(p: string): boolean {
-  return p === 'inbox' || p === 'notes'
 }
 
 /* ---------------- 目录就地重命名 ---------------- */
@@ -248,7 +248,7 @@ function onNoteDragStart(e: DragEvent, n: NoteMeta, dir: string, i: number) {
 }
 
 function onDirDragStart(e: DragEvent, node: TreeNode, i: number) {
-  if (!reorderable.value || isRootPath(node.path)) {
+  if (!reorderable.value) {
     e.preventDefault()
     return
   }
@@ -294,8 +294,7 @@ function onDirDragOver(e: DragEvent, node: TreeNode, i: number) {
   e.stopPropagation()
   const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
   const rel = (e.clientY - r.top) / r.height
-  const root = isRootPath(node.path)
-  if (drag.kind === 'note' || root || (rel >= 0.3 && rel <= 0.7)) {
+  if (drag.kind === 'note' || (rel >= 0.3 && rel <= 0.7)) {
     // 放进该目录顶部
     drag.overKey = 'd:' + node.path
     drag.overPos = 'into'
@@ -320,6 +319,24 @@ function onEmptyDragOver(e: DragEvent, node: TreeNode) {
   drag.overKey = 'e:' + node.path
   drag.overPos = 'into'
   drag.target = { dir: node.path, index: 0 }
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'move'
+}
+
+/**
+ * 顶层尾部放置区（depth 0）：拖到这里 = 落到根级（root）。
+ * - 笔记：插到根级笔记末尾（index = rootNotes.length）
+ * - 目录：成为顶层目录的最后一个（index = 顶层目录数）
+ */
+function onRootTailDragOver(e: DragEvent) {
+  if (!drag.kind || !reorderable.value) return
+  e.preventDefault()
+  e.stopPropagation()
+  drag.overKey = 'e:' + ROOT_DIR
+  drag.overPos = 'into'
+  drag.target = {
+    dir: ROOT_DIR,
+    index: drag.kind === 'note' ? props.rootNotes?.length ?? 0 : props.nodes.length,
+  }
   if (e.dataTransfer) e.dataTransfer.dropEffect = 'move'
 }
 
@@ -353,6 +370,35 @@ function onDrop(e: DragEvent) {
 </script>
 
 <template>
+  <!-- 根级笔记（只有 depth 0 渲染）：root 这一行不渲染，根级笔记直接平铺在最外层 -->
+  <template v-if="props.depth === 0">
+    <button
+      v-for="(n, ni) in props.rootNotes"
+      :key="'root-' + n.id"
+      class="tree-row tree-note"
+      :class="{
+        'is-dragging': drag.active && drag.kind === 'note' && drag.id === n.id,
+        'drop-before': drag.overKey === 'n:' + n.id && drag.overPos === 'before',
+        'drop-after': drag.overKey === 'n:' + n.id && drag.overPos === 'after',
+      }"
+      :data-id="n.id"
+      :draggable="reorderable ? 'true' : undefined"
+      style="--d: 0"
+      :aria-current="state.selected === n.id ? 'true' : undefined"
+      @mousedown="onRowPointerDown"
+      @click="openRow(n.id)"
+      @contextmenu.prevent.stop="openNoteCtx($event, n, ROOT_DIR)"
+      @dragstart="onNoteDragStart($event, n, ROOT_DIR, ni)"
+      @dragover="onNoteDragOver($event, n, ROOT_DIR, ni)"
+      @drop="onDrop"
+      @dragend="onDragEnd"
+    >
+      <svg class="nicon"><use href="#i-file"></use></svg>
+      <span class="tname" :class="{ empty: !n.title || n.title === '无标题' }">{{ n.title || '无标题' }}</span>
+      <span class="ttime">{{ when(n.updated) }}</span>
+    </button>
+  </template>
+
   <template v-for="(node, di) in props.nodes" :key="node.path">
     <!-- 就地重命名目录：输入行替换原目录行，Enter / 失焦提交，Esc 取消 -->
     <div v-if="state.renamingDir === node.path" class="newdir-row rename-row" :style="'--d:' + props.depth">
@@ -377,7 +423,6 @@ function onDrop(e: DragEvent) {
       class="tree-row tree-dir"
       :class="{
         'is-open': isOpen(node),
-        'is-root': isRootPath(node.path),
         'has-color': !!node.color,
         'is-dragging': drag.active && drag.kind === 'dir' && drag.id === node.path,
         'drop-before': drag.overKey === 'd:' + node.path && drag.overPos === 'before',
@@ -386,12 +431,12 @@ function onDrop(e: DragEvent) {
       }"
       :data-dir="node.path"
       :data-color="node.color || ''"
-      :draggable="reorderable && !isRootPath(node.path) ? 'true' : undefined"
+      :draggable="reorderable ? 'true' : undefined"
       :style="rowStyle(node)"
       :aria-selected="dirSelected(node.path) ? 'true' : 'false'"
       @mousedown="onRowPointerDown"
       @click="onDirClick(node.path)"
-      @contextmenu.prevent.stop="openDirCtx($event, node, isRootPath(node.path))"
+      @contextmenu.prevent.stop="openDirCtx($event, node, false)"
       @dragstart="onDirDragStart($event, node, di)"
       @dragover="onDirDragOver($event, node, di)"
       @drop="onDrop"
@@ -478,4 +523,14 @@ function onDrop(e: DragEvent) {
       ></div>
     </template>
   </template>
+
+  <!-- 顶层尾部放置区（depth 0）：把笔记 / 目录拖到目录树末尾空白处 = 落到根级 -->
+  <div
+    v-if="props.depth === 0"
+    class="tree-empty-slot root-tail"
+    :class="{ 'drop-into': drag.overKey === 'e:' + ROOT_DIR }"
+    data-empty-dir="root"
+    @dragover="onRootTailDragOver"
+    @drop="onDrop"
+  ></div>
 </template>

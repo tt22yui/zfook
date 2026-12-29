@@ -61,9 +61,9 @@ func SummaryOf(results []CommitResult) CommitSummary {
 
 // CommitHooks 让调用方（后台任务）在每批落盘后拿到结果、进度，并可中途取消 / 续跑。
 type CommitHooks struct {
-	BatchSize  int             // 每批篇数（<=0 用 DefaultCommitBatch）
-	Ctx        context.Context // 取消信号：在批次间与被取消时尽快返回
-	Existing   map[int]bool    // 已有结果的条目 index（服务重启后从结果续跑）
+	BatchSize int             // 每批篇数（<=0 用 DefaultCommitBatch）
+	Ctx       context.Context // 取消信号：在批次间与被取消时尽快返回
+	Existing  map[int]bool    // 已有结果的条目 index（服务重启后从结果续跑）
 	// PriorResults 是续跑前已经写入的结果：收口目录内笔记顺序时要把它们排在本次新写入的前面。
 	PriorResults []CommitResult
 	OnResults    func([]CommitResult)
@@ -91,26 +91,21 @@ func Commit(st *store.Store, parsedDir string, items []ParsedItem, opt CommitOpt
 	if conflict != "skip" {
 		conflict = "rename"
 	}
-	// 目标位置：TargetDir 为空表示根目录（与 inbox / notes 平级的顶层）。
-	// 保留目录结构时按条目相对路径建顶层 / 子目录；没有文件夹段的散文件（以及取消保留目录结构时）
-	// 归入顶层「导入」目录，不直接挂在树根上（笔记必须属于某个目录）。
-	target, err := store.CleanDir(opt.TargetDir)
-	rootTarget := false
-	if err != nil || target == "" {
-		if strings.TrimSpace(opt.TargetDir) != "" {
-			return store.ErrInvalidDir
-		}
-		rootTarget = true
-		target = ""
+	// 目标位置：TargetDir 缺省 / 空串表示根目录 root（api 层已经兜底成 root，这里再防御一次）。
+	// 保留目录结构时按条目相对路径在目标目录下建子目录（rootTarget 时即 root/<原相对路径>）；
+	// 没有文件夹段的散文件（以及取消保留目录结构时）在根目录目标下归入 root/导入，
+	// 不直接挂在树根上（笔记必须属于某个目录）。
+	target, err := store.NormDir(opt.TargetDir)
+	if err != nil {
+		return store.ErrInvalidDir
 	}
-	if !rootTarget {
-		if _, err := st.CreateDir(target); err != nil {
-			return err
-		}
+	rootTarget := target == store.RootDir
+	if _, err := st.CreateDir(target); err != nil {
+		return err
 	}
 	fallbackDir := func() string {
 		if rootTarget {
-			return "导入"
+			return store.RootDir + "/" + store.DefaultImportFolderName
 		}
 		return target
 	}
@@ -120,7 +115,7 @@ func Commit(st *store.Store, parsedDir string, items []ParsedItem, opt CommitOpt
 	for _, m := range st.AllNoteMeta() {
 		d := m.Dir
 		if d == "" {
-			d = "inbox"
+			d = store.RootDir
 		}
 		if taken[d] == nil {
 			taken[d] = map[string]bool{}
@@ -140,7 +135,7 @@ func Commit(st *store.Store, parsedDir string, items []ParsedItem, opt CommitOpt
 		}
 		d := r.Dir
 		if d == "" {
-			d = "inbox"
+			d = store.RootDir
 		}
 		if dc, derr := store.CleanDir(d); derr == nil {
 			d = dc
@@ -211,10 +206,7 @@ func Commit(st *store.Store, parsedDir string, items []ParsedItem, opt CommitOpt
 			if opt.KeepDirs && strings.TrimSpace(it.Dir) != "" {
 				rel := strings.Trim(strings.ReplaceAll(it.Dir, "\\", "/"), "/")
 				if rel != "" {
-					cand := rel
-					if !rootTarget {
-						cand = target + "/" + rel
-					}
+					cand := target + "/" + rel
 					// 目录非法（空段 / 隐藏目录等）时回退到默认落点
 					if d, derr := store.CleanDir(cand); derr == nil {
 						dir = d

@@ -176,6 +176,9 @@ func storeErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, store.ErrInvalidID):
 		writeErr(w, http.StatusBadRequest, "invalid_id", "笔记 id 不合法")
+	case errors.Is(err, store.ErrRootProtected):
+		// 放在 ErrInvalidDir 之前：root 受保护要能和"路径写错"区分开
+		writeErr(w, http.StatusBadRequest, "root_protected", "根目录不可重命名、移动或删除")
 	case errors.Is(err, store.ErrInvalidDir):
 		writeErr(w, http.StatusBadRequest, "invalid_dir", "目录不合法")
 	case errors.Is(err, store.ErrNotFound):
@@ -250,10 +253,12 @@ func (h *handler) health(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "service": "zfook", "version": Version})
 }
 
+// tree 返回整棵目录树：从 v2（隐藏根目录 root）起固定是 {"root": TreeNode} 单根形态，
+// 前端把 root.dirs 当成可见顶层目录、root.notes 当成根级笔记。
 func (h *handler) tree(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	roots := h.s.BuildTree(q.Get("tag"), q.Get("q"))
-	writeJSON(w, http.StatusOK, map[string]any{"roots": roots})
+	root := h.s.BuildTree(q.Get("tag"), q.Get("q"))
+	writeJSON(w, http.StatusOK, map[string]any{"root": root})
 }
 
 func (h *handler) listNotes(w http.ResponseWriter, r *http.Request) {

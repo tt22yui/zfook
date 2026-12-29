@@ -23,6 +23,26 @@ func newTestStore(t *testing.T) *Store {
 	return s
 }
 
+// treeRoots 辅助：v2 的 BuildTree 返回单根 *TreeNode，测试里常用 root.Dirs 作为可见顶层目录列表。
+func treeNodeByPath(t *testing.T, list []*TreeNode, path string) *TreeNode {
+	t.Helper()
+	for _, n := range list {
+		if n.Path == path {
+			return n
+		}
+	}
+	t.Fatalf("tree node %q not found", path)
+	return nil
+}
+
+func treeRoots(s *Store, tag, q string) []*TreeNode {
+	root := s.BuildTree(tag, q)
+	if root == nil {
+		return nil
+	}
+	return root.Dirs
+}
+
 func TestFrontMatterRoundTrip(t *testing.T) {
 	fm := frontMatter{
 		Tags:    []string{"idea", "docker"},
@@ -114,11 +134,14 @@ func TestSnowID(t *testing.T) {
 
 func TestNoteCRUDAndIndex(t *testing.T) {
 	s := newTestStore(t)
-	n, err := s.CreateNote("notes/技术", "中文搜索测试\n\n正文含关键词：降维打击。 #测试", []string{"demo"})
+	if _, err := s.CreateDir("root/notes/技术"); err != nil {
+		t.Fatal(err)
+	}
+	n, err := s.CreateNote("root/notes/技术", "中文搜索测试\n\n正文含关键词：降维打击。 #测试", []string{"demo"})
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if !isSnowID(n.ID) || n.Dir != "notes/技术" {
+	if !isSnowID(n.ID) || n.Dir != "root/notes/技术" {
 		t.Fatalf("id=%q dir=%q", n.ID, n.Dir)
 	}
 	// 磁盘上只有扁平文件：/data/notes/<id>.md，front matter 含 title 但不含 folder
@@ -135,16 +158,19 @@ func TestNoteCRUDAndIndex(t *testing.T) {
 	}
 	// 不应存在真实的目录层级
 	if _, err := os.Stat(filepath.Join(s.Root, "notes", "技术")); !os.IsNotExist(err) {
-		t.Fatalf("notes/技术 must not be a real dir")
+		t.Fatalf("root/notes/技术 must not be a real dir")
 	}
 
 	got, err := s.ReadNote(n.ID)
-	if err != nil || got.Content != n.Content || got.Dir != "notes/技术" {
+	if err != nil || got.Content != n.Content || got.Dir != "root/notes/技术" {
 		t.Fatalf("read back: %v %+v", err, got)
 	}
 
 	// 空笔记拒绝落盘
-	if _, err := s.CreateNote("inbox", "   \n ", nil); err != ErrEmptyNote {
+	if _, err := s.CreateDir("root/inbox"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateNote("root/inbox", "   \n ", nil); err != ErrEmptyNote {
 		t.Fatalf("empty note err = %v", err)
 	}
 
@@ -154,7 +180,7 @@ func TestNoteCRUDAndIndex(t *testing.T) {
 	if err != nil {
 		t.Fatalf("update: %v", err)
 	}
-	if !upd.Created.Equal(created) || upd.Dir != "notes/技术" {
+	if !upd.Created.Equal(created) || upd.Dir != "root/notes/技术" {
 		t.Fatalf("created/dir changed: %+v", upd)
 	}
 	if upd.Updated.Before(created) {
@@ -166,7 +192,7 @@ func TestNoteCRUDAndIndex(t *testing.T) {
 
 	// FTS 中文检索
 	hits, err := s.Search("降维打击", 10)
-	if err != nil || len(hits) != 1 || hits[0].ID != n.ID || hits[0].Dir != "notes/技术" {
+	if err != nil || len(hits) != 1 || hits[0].ID != n.ID || hits[0].Dir != "root/notes/技术" {
 		t.Fatalf("search hits = %+v, err=%v", hits, err)
 	}
 	// 短查询走 LIKE 兜底
@@ -185,12 +211,13 @@ func TestNoteCRUDAndIndex(t *testing.T) {
 	}
 
 	// 树与标签
-	roots := s.BuildTree("", "")
-	if len(roots) != 2 || roots[0].Path != "inbox" || roots[1].Path != "notes" {
+	roots := treeRoots(s, "", "")
+	rootNotes := treeNodeByPath(t, roots, "root/notes")
+	if len(roots) != 2 || treeNodeByPath(t, roots, "root/inbox") == nil {
 		t.Fatalf("roots = %+v", roots)
 	}
-	if roots[1].Count != 1 || len(roots[1].Dirs) != 1 || roots[1].Dirs[0].Path != "notes/技术" {
-		t.Fatalf("notes tree = %+v", roots[1])
+	if rootNotes.Count != 1 || len(rootNotes.Dirs) != 1 || rootNotes.Dirs[0].Path != "root/notes/技术" {
+		t.Fatalf("notes tree = %+v", rootNotes)
 	}
 	// 旧正文里的 #测试 在新正文里被删掉了：标签同步移除；手动传的 demo 保留
 	if len(upd.Tags) != 1 || upd.Tags[0] != "demo" {
@@ -206,7 +233,10 @@ func TestInlineTagRemovalSyncs(t *testing.T) {
 	s := newTestStore(t)
 
 	// 正文里的 #gone #keep + 手动标签 manual
-	n, err := s.CreateNote("inbox", "标题 #gone #keep\n正文", []string{"manual"})
+	if _, err := s.CreateDir("root/inbox"); err != nil {
+		t.Fatal(err)
+	}
+	n, err := s.CreateNote("root/inbox", "标题 #gone #keep\n正文", []string{"manual"})
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -252,10 +282,13 @@ func TestInlineTagRemovalSyncs(t *testing.T) {
 
 func TestTrashLifecycle(t *testing.T) {
 	s := newTestStore(t)
-	if _, err := s.CreateDir("notes/架构"); err != nil {
+	if _, err := s.CreateDir("root/notes/架构"); err != nil {
 		t.Fatal(err)
 	}
-	n, _ := s.CreateNote("notes/架构", "待删除笔记\n正文", nil)
+	if _, err := s.CreateDir("root/notes/架构"); err != nil {
+		t.Fatal(err)
+	}
+	n, _ := s.CreateNote("root/notes/架构", "待删除笔记\n正文", nil)
 
 	if _, err := s.DeleteNote(n.ID); err != nil {
 		t.Fatalf("delete: %v", err)
@@ -275,7 +308,7 @@ func TestTrashLifecycle(t *testing.T) {
 	}
 
 	list, err := s.ListTrash()
-	if err != nil || len(list) != 1 || list[0].ID != n.ID || list[0].Dir != "notes/架构" {
+	if err != nil || len(list) != 1 || list[0].ID != n.ID || list[0].Dir != "root/notes/架构" {
 		t.Fatalf("trash list = %+v, err=%v", list, err)
 	}
 	if DaysLeft(list[0].DeletedAt) != 30 {
@@ -284,7 +317,7 @@ func TestTrashLifecycle(t *testing.T) {
 
 	// 恢复：回到原目录
 	restored, err := s.RestoreTrash(n.ID)
-	if err != nil || restored.DeletedAt != nil || restored.Dir != "notes/架构" {
+	if err != nil || restored.DeletedAt != nil || restored.Dir != "root/notes/架构" {
 		t.Fatalf("restore: %v %+v", err, restored)
 	}
 	if _, err := s.ReadNote(n.ID); err != nil {
@@ -304,8 +337,14 @@ func TestTrashLifecycle(t *testing.T) {
 
 func TestRestoreToOriginalPosition(t *testing.T) {
 	s := newTestStore(t)
-	a, _ := s.CreateNote("inbox", "A", nil)
-	b, _ := s.CreateNote("inbox", "B", nil)
+	if _, err := s.CreateDir("root/inbox"); err != nil {
+		t.Fatal(err)
+	}
+	a, _ := s.CreateNote("root/inbox", "A", nil)
+	if _, err := s.CreateDir("root/inbox"); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := s.CreateNote("root/inbox", "B", nil)
 	// 新笔记在顶部：顺序 [b, a]
 	if _, err := s.DeleteNote(a.ID); err != nil {
 		t.Fatal(err)
@@ -313,7 +352,7 @@ func TestRestoreToOriginalPosition(t *testing.T) {
 	if _, err := s.RestoreTrash(a.ID); err != nil {
 		t.Fatal(err)
 	}
-	tree := s.BuildTree("", "")
+	tree := treeRoots(s, "", "")
 	ids := make([]string, 0)
 	for _, m := range tree[0].Notes {
 		ids = append(ids, m.ID)
@@ -361,22 +400,25 @@ func TestPurgeExpiredTrash(t *testing.T) {
 
 func TestMoveNoteAndDirs(t *testing.T) {
 	s := newTestStore(t)
-	if _, err := s.CreateDir("notes/产品/规划"); err != nil {
+	if _, err := s.CreateDir("root/notes/产品/规划"); err != nil {
 		t.Fatalf("create dir: %v", err)
 	}
-	n, _ := s.CreateNote("inbox", "要移动的笔记\n正文", nil)
-	moved, err := s.MoveNote(n.ID, "notes/产品/规划", 0)
+	if _, err := s.CreateDir("root/inbox"); err != nil {
+		t.Fatal(err)
+	}
+	n, _ := s.CreateNote("root/inbox", "要移动的笔记\n正文", nil)
+	moved, err := s.MoveNote(n.ID, "root/notes/产品/规划", 0)
 	if err != nil {
 		t.Fatalf("move: %v", err)
 	}
-	if moved.ID != n.ID || moved.Dir != "notes/产品/规划" {
+	if moved.ID != n.ID || moved.Dir != "root/notes/产品/规划" {
 		t.Fatalf("moved = %+v", moved)
 	}
 	// 文件仍在扁平目录，移动不改磁盘文件
 	if _, err := os.Stat(filepath.Join(s.Root, NotesDirName, n.ID+".md")); err != nil {
 		t.Fatalf("flat file should stay in place: %v", err)
 	}
-	if hits, _ := s.Search("要移动的笔记", 10); len(hits) != 1 || hits[0].Dir != "notes/产品/规划" {
+	if hits, _ := s.Search("要移动的笔记", 10); len(hits) != 1 || hits[0].Dir != "root/notes/产品/规划" {
 		t.Fatalf("index dir not updated after move: %+v", hits)
 	}
 	// 非法路径拒绝
@@ -393,15 +435,24 @@ func TestMoveNoteAndDirs(t *testing.T) {
 
 func TestNoteOrderingAndCustomSort(t *testing.T) {
 	s := newTestStore(t)
-	if _, err := s.CreateDir("notes/d1"); err != nil {
+	if _, err := s.CreateDir("root/notes/d1"); err != nil {
 		t.Fatal(err)
 	}
-	a, _ := s.CreateNote("inbox", "A", nil)
-	b, _ := s.CreateNote("inbox", "B", nil)
-	c, _ := s.CreateNote("inbox", "C", nil)
+	if _, err := s.CreateDir("root/inbox"); err != nil {
+		t.Fatal(err)
+	}
+	a, _ := s.CreateNote("root/inbox", "A", nil)
+	if _, err := s.CreateDir("root/inbox"); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := s.CreateNote("root/inbox", "B", nil)
+	if _, err := s.CreateDir("root/inbox"); err != nil {
+		t.Fatal(err)
+	}
+	c, _ := s.CreateNote("root/inbox", "C", nil)
 	// 新笔记落顶部：[c, b, a]
 	idsOf := func(dir string) []string {
-		roots := s.BuildTree("", "")
+		roots := treeRoots(s, "", "")
 		for _, r := range roots {
 			if r.Path == dir {
 				out := make([]string, 0, len(r.Notes))
@@ -413,21 +464,21 @@ func TestNoteOrderingAndCustomSort(t *testing.T) {
 		}
 		return nil
 	}
-	if got := idsOf("inbox"); strings.Join(got, ",") != strings.Join([]string{c.ID, b.ID, a.ID}, ",") {
+	if got := idsOf("root/inbox"); strings.Join(got, ",") != strings.Join([]string{c.ID, b.ID, a.ID}, ",") {
 		t.Fatalf("inbox order = %v", got)
 	}
 	// 同目录重排：把 a 拖到顶部
-	if _, err := s.MoveNote(a.ID, "inbox", 0); err != nil {
+	if _, err := s.MoveNote(a.ID, "root/inbox", 0); err != nil {
 		t.Fatal(err)
 	}
-	if got := idsOf("inbox"); strings.Join(got, ",") != strings.Join([]string{a.ID, c.ID, b.ID}, ",") {
+	if got := idsOf("root/inbox"); strings.Join(got, ",") != strings.Join([]string{a.ID, c.ID, b.ID}, ",") {
 		t.Fatalf("after reorder inbox = %v", got)
 	}
 	// 跨目录移动：b 移到 notes/d1 顶部
-	if _, err := s.MoveNote(b.ID, "notes/d1", 0); err != nil {
+	if _, err := s.MoveNote(b.ID, "root/notes/d1", 0); err != nil {
 		t.Fatal(err)
 	}
-	if got := idsOf("inbox"); strings.Join(got, ",") != strings.Join([]string{a.ID, c.ID}, ",") {
+	if got := idsOf("root/inbox"); strings.Join(got, ",") != strings.Join([]string{a.ID, c.ID}, ",") {
 		t.Fatalf("after cross move inbox = %v", got)
 	}
 	// 重建（重启）后顺序保持
@@ -439,9 +490,9 @@ func TestNoteOrderingAndCustomSort(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s2.Close()
-	roots := s2.BuildTree("", "")
+	roots := treeRoots(s2, "", "")
 	var order []string
-	for _, m := range roots[0].Notes {
+	for _, m := range treeNodeByPath(t, roots, "root/inbox").Notes {
 		order = append(order, m.ID)
 	}
 	if strings.Join(order, ",") != strings.Join([]string{a.ID, c.ID}, ",") {
@@ -451,55 +502,61 @@ func TestNoteOrderingAndCustomSort(t *testing.T) {
 
 func TestDirMoveRenameOrder(t *testing.T) {
 	s := newTestStore(t)
-	for _, d := range []string{"notes/a", "notes/b", "notes/c"} {
+	for _, d := range []string{"root/notes/a", "root/notes/b", "root/notes/c"} {
 		if _, err := s.CreateDir(d); err != nil {
 			t.Fatal(err)
 		}
 	}
-	n, _ := s.CreateNote("notes/c", "C 目录里的笔记", nil)
-
-	// 同父重排：把 c 移到 notes 顶部
-	if _, err := s.MoveDir("notes/c", "notes", 0); err != nil {
+	if _, err := s.CreateDir("root/notes/c"); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.AllDirs(); len(got) < 4 || got[2] != "notes/c" {
+	n, _ := s.CreateNote("root/notes/c", "C 目录里的笔记", nil)
+
+	// 同父重排：把 c 移到 notes 顶部
+	if _, err := s.MoveDir("root/notes/c", "root/notes", 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.AllDirs(); len(got) < 4 || got[2] != "root/notes/c" {
 		t.Fatalf("dir order = %v", got)
 	}
 	// 跨父移动：notes/c → notes/a/c，笔记 id 不变、Dir 变为 notes/a/c
-	newPath, err := s.MoveDir("notes/c", "notes/a", 0)
+	newPath, err := s.MoveDir("root/notes/c", "root/notes/a", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if newPath != "notes/a/c" {
+	if newPath != "root/notes/a/c" {
 		t.Fatalf("newPath = %q", newPath)
 	}
 	got, err := s.ReadNote(n.ID)
-	if err != nil || got.Dir != "notes/a/c" {
+	if err != nil || got.Dir != "root/notes/a/c" {
 		t.Fatalf("note dir after dir move = %+v err=%v", got, err)
 	}
 	// 重命名目录
-	renamed, err := s.RenameDir("notes/a", "notes/x")
-	if err != nil || renamed != "notes/x" {
+	renamed, err := s.RenameDir("root/notes/a", "root/notes/x")
+	if err != nil || renamed != "root/notes/x" {
 		t.Fatalf("rename = %q err=%v", renamed, err)
 	}
 	got, _ = s.ReadNote(n.ID)
-	if got.Dir != "notes/x/c" {
+	if got.Dir != "root/notes/x/c" {
 		t.Fatalf("dir after rename = %q", got.Dir)
 	}
 	// 不能移动到自己的子树
-	if _, err := s.MoveDir("notes/x", "notes/x/c", 0); err == nil {
+	if _, err := s.MoveDir("root/notes/x", "root/notes/x/c", 0); err == nil {
 		t.Fatalf("move into own subtree must fail")
 	}
 	// 清理空目录不误删笔记
-	if roots := s.BuildTree("", ""); roots[1].Count != 1 {
-		t.Fatalf("tree count = %d", roots[1].Count)
+	if roots := treeRoots(s, "", ""); treeNodeByPath(t, roots, "root/notes").Count != 1 {
+		t.Fatalf("notes tree count = %d", treeNodeByPath(t, roots, "root/notes").Count)
 	}
 }
 
 func TestTitleBarRules(t *testing.T) {
 	s := newTestStore(t)
 	long := strings.Repeat("一二三四五六七八九十", 4) // 40 个字符
-	n, err := s.CreateNote("inbox", "# "+long+"\n\n正文", nil)
+	if _, err := s.CreateDir("root/inbox"); err != nil {
+		t.Fatal(err)
+	}
+	n, err := s.CreateNote("root/inbox", "# "+long+"\n\n正文", nil)
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -512,13 +569,16 @@ func TestTitleBarRules(t *testing.T) {
 		t.Fatalf("read title = %q err=%v", got.Title, err)
 	}
 	// 列表 / 搜索用同一标题
-	roots := s.BuildTree("", "")
+	roots := treeRoots(s, "", "")
 	if roots[0].Notes[0].Title != want30 {
 		t.Fatalf("meta title = %q", roots[0].Notes[0].Title)
 	}
 
 	// 手填标题优先，不被正文覆盖
-	custom, err := s.CreateNote("inbox", "正文首行\n", nil, "手写标题")
+	if _, err := s.CreateDir("root/inbox"); err != nil {
+		t.Fatal(err)
+	}
+	custom, err := s.CreateNote("root/inbox", "正文首行\n", nil, "手写标题")
 	if err != nil || custom.Title != "手写标题" {
 		t.Fatalf("custom title = %+v err=%v", custom, err)
 	}
@@ -540,7 +600,10 @@ func TestTitleBarRules(t *testing.T) {
 	}
 
 	// 旧笔记（磁盘上没有 title 行）：读取时派生，首次保存写回 front matter
-	old, err := s.CreateNote("inbox", "旧笔记首行标题\n\n旧正文\n", nil)
+	if _, err := s.CreateDir("root/inbox"); err != nil {
+		t.Fatal(err)
+	}
+	old, err := s.CreateNote("root/inbox", "旧笔记首行标题\n\n旧正文\n", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -564,38 +627,47 @@ func TestTitleBarRules(t *testing.T) {
 
 func TestDeleteDirTreeToTrash(t *testing.T) {
 	s := newTestStore(t)
-	if _, err := s.CreateDir("notes/empty"); err != nil {
+	if _, err := s.CreateDir("root/notes/empty"); err != nil {
 		t.Fatal(err)
 	}
-	if cnt, err := s.DeleteDir("notes/empty"); err != nil || cnt != 0 {
+	if cnt, err := s.DeleteDir("root/notes/empty"); err != nil || cnt != 0 {
 		t.Fatalf("delete empty dir = (%d, %v)", cnt, err)
 	}
-	if _, err := s.DeleteDir("notes/empty"); err != ErrNotFound {
+	if _, err := s.DeleteDir("root/notes/empty"); err != ErrNotFound {
 		t.Fatalf("delete again err = %v，期望 ErrNotFound", err)
 	}
 
 	// 目录树：notes/项目 有直属笔记，子目录 notes/项目/子 有笔记；notes/其它 不受影响
-	if _, err := s.CreateDir("notes/项目/子"); err != nil {
+	if _, err := s.CreateDir("root/notes/项目/子"); err != nil {
 		t.Fatal(err)
 	}
-	n1, err := s.CreateNote("notes/项目", "直属笔记正文", nil, "直属")
+	if _, err := s.CreateDir("root/notes/项目"); err != nil {
+		t.Fatal(err)
+	}
+	n1, err := s.CreateNote("root/notes/项目", "直属笔记正文", nil, "直属")
 	if err != nil {
 		t.Fatal(err)
 	}
-	n2, err := s.CreateNote("notes/项目/子", "子目录笔记正文", nil, "子")
+	if _, err := s.CreateDir("root/notes/项目/子"); err != nil {
+		t.Fatal(err)
+	}
+	n2, err := s.CreateNote("root/notes/项目/子", "子目录笔记正文", nil, "子")
 	if err != nil {
 		t.Fatal(err)
 	}
-	n3, err := s.CreateNote("notes/其它", "别的目录正文", nil, "其它")
+	if _, err := s.CreateDir("root/notes/其它"); err != nil {
+		t.Fatal(err)
+	}
+	n3, err := s.CreateNote("root/notes/其它", "别的目录正文", nil, "其它")
 	if err != nil {
 		t.Fatal(err)
 	}
 	// 删除整棵子树：两篇笔记都进回收站
-	cnt, err := s.DeleteDir("notes/项目")
+	cnt, err := s.DeleteDir("root/notes/项目")
 	if err != nil || cnt != 2 {
 		t.Fatalf("DeleteDir = (%d, %v), want 2", cnt, err)
 	}
-	for _, p := range []string{"notes/项目", "notes/项目/子"} {
+	for _, p := range []string{"root/notes/项目", "root/notes/项目/子"} {
 		if _, ok := s.mf.Folders[p]; ok {
 			t.Fatalf("folder %q still exists after delete", p)
 		}
@@ -626,16 +698,16 @@ func TestDeleteDirTreeToTrash(t *testing.T) {
 	for _, m := range trash {
 		dirs[m.ID] = m.Dir
 	}
-	if dirs[n1.ID] != "notes/项目" || dirs[n2.ID] != "notes/项目/子" {
+	if dirs[n1.ID] != "root/notes/项目" || dirs[n2.ID] != "root/notes/项目/子" {
 		t.Fatalf("trash dirs = %+v", dirs)
 	}
 	// 搜索索引同步移除
 	if hits, _ := s.Search("直属笔记正文", 5); len(hits) != 0 {
 		t.Fatalf("deleted note still searchable: %+v", hits)
 	}
-	// 恢复：原目录已不存在 → 回到 inbox，索引恢复
+	// 恢复：原目录已不存在 → 回到 root 顶部，索引恢复
 	r, err := s.RestoreTrash(n2.ID)
-	if err != nil || r.Dir != "inbox" {
+	if err != nil || r.Dir != RootDir {
 		t.Fatalf("restore = %+v, err = %v", r, err)
 	}
 	if _, err := s.ReadNote(n2.ID); err != nil {
@@ -646,9 +718,12 @@ func TestDeleteDirTreeToTrash(t *testing.T) {
 	}
 	// 根目录与非法路径拒绝
 	for _, p := range []string{"inbox", "notes", "../evil", ""} {
-		if _, err := s.DeleteDir(p); err != ErrInvalidDir {
+		if _, err := s.DeleteDir(p); !errors.Is(err, ErrInvalidDir) {
 			t.Fatalf("DeleteDir(%q) err = %v，期望 ErrInvalidDir", p, err)
 		}
+	}
+	if _, err := s.DeleteDir(RootDir); !errors.Is(err, ErrRootProtected) {
+		t.Fatalf("DeleteDir(root) err = %v，期望 ErrRootProtected", err)
 	}
 }
 
@@ -709,23 +784,24 @@ func TestMigrationFromLegacyLayout(t *testing.T) {
 			t.Fatalf("flat file missing for %s: %v", m.ID, err)
 		}
 	}
-	if byTitle["收件箱里的笔记"].Dir != "inbox" {
+	if byTitle["收件箱里的笔记"].Dir != "root/inbox" {
 		t.Fatalf("inbox note dir = %q", byTitle["收件箱里的笔记"].Dir)
 	}
-	if byTitle["架构笔记"].Dir != "notes/技术/架构" {
+	if byTitle["架构笔记"].Dir != "root/notes/技术/架构" {
 		t.Fatalf("nested note dir = %q", byTitle["架构笔记"].Dir)
 	}
-	if byTitle["notes 根下的笔记"].Dir != "notes" {
+	if byTitle["notes 根下的笔记"].Dir != "root/notes" {
 		t.Fatalf("root note dir = %q", byTitle["notes 根下的笔记"].Dir)
 	}
-	// 树结构
-	roots := s.BuildTree("", "")
-	if roots[1].Count != 2 || len(roots[1].Dirs) == 0 {
-		t.Fatalf("tree after migration = %+v", roots[1])
+	// 树结构：root 节点包住所有顶层目录
+	rootNode := s.BuildTree("", "")
+	notesDir := treeNodeByPath(t, rootNode.Dirs, "root/notes")
+	if rootNode.Count != 3 || notesDir.Count != 2 || len(notesDir.Dirs) == 0 {
+		t.Fatalf("tree after migration = %+v", rootNode)
 	}
 	// 旧回收站笔记迁移并保留原目录
 	trash, err := s.ListTrash()
-	if err != nil || len(trash) != 1 || trash[0].Dir != "notes/技术" {
+	if err != nil || len(trash) != 1 || trash[0].Dir != "root/notes/技术" {
 		t.Fatalf("trash after migration = %+v err=%v", trash, err)
 	}
 	// 搜索可命中迁移后的笔记
@@ -740,8 +816,14 @@ func TestManifestReconcileSelfHeal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n1, _ := s.CreateNote("notes/工作", "要留在工作目录的", nil)
-	n2, _ := s.CreateNote("notes/工作", "清单里被弄丢的", nil)
+	if _, err := s.CreateDir("root/notes/工作"); err != nil {
+		t.Fatal(err)
+	}
+	n1, _ := s.CreateNote("root/notes/工作", "要留在工作目录的", nil)
+	if _, err := s.CreateDir("root/notes/工作"); err != nil {
+		t.Fatal(err)
+	}
+	n2, _ := s.CreateNote("root/notes/工作", "清单里被弄丢的", nil)
 	s.Close()
 
 	// 模拟 dirs.json 错位：把 n2 从目录清单里删掉，同时保留目录本身
@@ -754,13 +836,13 @@ func TestManifestReconcileSelfHeal(t *testing.T) {
 	if err := json.Unmarshal(raw, &m); err != nil {
 		t.Fatal(err)
 	}
-	m.Folders["notes/工作"].Notes = []string{n1.ID}
+	m.Folders["root/notes/工作"].Notes = []string{n1.ID}
 	out, _ := json.MarshalIndent(&m, "", "  ")
 	if err := os.WriteFile(mfPath, out, 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	// 重新打开：孤儿笔记不应消失，回到 inbox 顶部
+	// 重新打开：孤儿笔记不应消失，回到 root 顶部
 	s2, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -769,9 +851,9 @@ func TestManifestReconcileSelfHeal(t *testing.T) {
 	if len(all) != 2 {
 		t.Fatalf("reconcile lost notes: %+v", all)
 	}
-	tree := s2.BuildTree("", "")
-	if len(tree[0].Notes) != 1 || tree[0].Notes[0].ID != n2.ID {
-		t.Fatalf("orphan should be in inbox, got %+v", tree[0].Notes)
+	rootNode := s2.BuildTree("", "")
+	if len(rootNode.Notes) != 1 || rootNode.Notes[0].ID != n2.ID {
+		t.Fatalf("orphan should be in root, got %+v", rootNode.Notes)
 	}
 	// dirs.json 已被回写修复
 	raw, _ = os.ReadFile(mfPath)
@@ -791,9 +873,9 @@ func TestManifestReconcileSelfHeal(t *testing.T) {
 	if all := s3.AllNoteMeta(); len(all) != 2 {
 		t.Fatalf("notes lost after corrupt manifest: %+v", all)
 	}
-	tree = s3.BuildTree("", "")
-	if tree[0].Count != 2 {
-		t.Fatalf("rebuilt tree inbox count = %d", tree[0].Count)
+	rootNode = s3.BuildTree("", "")
+	if rootNode.Count != 2 {
+		t.Fatalf("rebuilt tree root count = %d", rootNode.Count)
 	}
 
 	// 损坏的原文件必须留一份备份：目录层级 / 排序 / 回收站归属只在 dirs.json 里，
@@ -844,7 +926,10 @@ func TestIndexMtimeMatchesDisk(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n, err := s.CreateNote("inbox", "第一篇\n\n正文", nil)
+	if _, err := s.CreateDir("root/inbox"); err != nil {
+		t.Fatal(err)
+	}
+	n, err := s.CreateNote("root/inbox", "第一篇\n\n正文", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -902,7 +987,10 @@ func TestTrashJanitorPurgesExpired(t *testing.T) {
 	}
 	defer s.Close()
 
-	n, err := s.CreateNote("inbox", "到期该清理的笔记", nil)
+	if _, err := s.CreateDir("root/inbox"); err != nil {
+		t.Fatal(err)
+	}
+	n, err := s.CreateNote("root/inbox", "到期该清理的笔记", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -952,7 +1040,10 @@ func TestTrashJanitorPurgesExpired(t *testing.T) {
 func TestTagSanitizeKeepsFrontMatterIntact(t *testing.T) {
 	s := newTestStore(t)
 	body := "标题行\n\n正文 #正常标签 结尾"
-	n, err := s.CreateNote("inbox", body, nil)
+	if _, err := s.CreateDir("root/inbox"); err != nil {
+		t.Fatal(err)
+	}
+	n, err := s.CreateNote("root/inbox", body, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -988,10 +1079,10 @@ func TestTagSanitizeKeepsFrontMatterIntact(t *testing.T) {
 
 func TestDirColorNormalizeAndSet(t *testing.T) {
 	s := newTestStore(t)
-	if _, err := s.CreateDir("notes/工作/子"); err != nil {
+	if _, err := s.CreateDir("root/notes/工作/子"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CreateDir("notes/其他"); err != nil {
+	if _, err := s.CreateDir("root/notes/其他"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1012,25 +1103,25 @@ func TestDirColorNormalizeAndSet(t *testing.T) {
 	}
 
 	// 设置单目录颜色（大小写归一）
-	col, err := s.SetDirColor("notes/工作", "#C8A25A", false)
+	col, err := s.SetDirColor("root/notes/工作", "#C8A25A", false)
 	if err != nil || col != "#c8a25a" {
 		t.Fatalf("set color = %q, %v", col, err)
 	}
-	if _, err := s.SetDirColor("notes/工作", "not-a-color", false); !errors.Is(err, ErrInvalidColor) {
+	if _, err := s.SetDirColor("root/notes/工作", "not-a-color", false); !errors.Is(err, ErrInvalidColor) {
 		t.Fatalf("bad color err = %v", err)
 	}
 	// 递归应用到子树；不影响兄弟目录
-	if _, err := s.SetDirColor("notes/工作", "#6FA9A4", true); err != nil {
+	if _, err := s.SetDirColor("root/notes/工作", "#6FA9A4", true); err != nil {
 		t.Fatalf("recursive set: %v", err)
 	}
-	roots := s.BuildTree("", "")
-	notesRoot := roots[1]
+	roots := treeRoots(s, "", "")
+	notesRoot := treeNodeByPath(t, roots, "root/notes")
 	var work, sub, other *TreeNode
 	for _, d := range notesRoot.Dirs {
 		switch d.Path {
-		case "notes/工作":
+		case "root/notes/工作":
 			work = d
-		case "notes/其他":
+		case "root/notes/其他":
 			other = d
 		}
 	}
@@ -1044,22 +1135,25 @@ func TestDirColorNormalizeAndSet(t *testing.T) {
 		t.Fatalf("sibling color should stay empty: %+v", other)
 	}
 
-	// 根目录可设色
-	if col, err := s.SetDirColor("inbox", "#7c8fc4", false); err != nil || col != "#7c8fc4" {
+	// 子目录也可设色（root 之下无内置特例）
+	if _, err := s.CreateDir("root/inbox"); err != nil {
+		t.Fatal(err)
+	}
+	if col, err := s.SetDirColor("root/inbox", "#7c8fc4", false); err != nil || col != "#7c8fc4" {
 		t.Fatalf("root color = %q, %v", col, err)
 	}
-	if roots := s.BuildTree("", ""); roots[0].Color != "#7c8fc4" {
-		t.Fatalf("root tree color = %q", roots[0].Color)
+	if col := treeNodeByPath(t, treeRoots(s, "", ""), "root/inbox").Color; col != "#7c8fc4" {
+		t.Fatalf("inbox tree color = %q", col)
 	}
 
 	// 清除（递归清除子树全部颜色）
-	if _, err := s.SetDirColor("notes/工作", "", true); err != nil {
+	if _, err := s.SetDirColor("root/notes/工作", "", true); err != nil {
 		t.Fatalf("clear recursive: %v", err)
 	}
-	roots = s.BuildTree("", "")
+	roots = treeRoots(s, "", "")
 	work = nil
-	for _, d := range roots[1].Dirs {
-		if d.Path == "notes/工作" {
+	for _, d := range treeNodeByPath(t, roots, "root/notes").Dirs {
+		if d.Path == "root/notes/工作" {
 			work = d
 		}
 	}
@@ -1068,28 +1162,28 @@ func TestDirColorNormalizeAndSet(t *testing.T) {
 	}
 
 	// 不存在目录 404
-	if _, err := s.SetDirColor("notes/不存在", "#123456", false); !errors.Is(err, ErrNotFound) {
+	if _, err := s.SetDirColor("root/notes/不存在", "#123456", false); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing dir err = %v", err)
 	}
 }
 
 func TestDirColorFollowsRenameAndMove(t *testing.T) {
 	s := newTestStore(t)
-	if _, err := s.CreateDir("notes/原目录/子"); err != nil {
+	if _, err := s.CreateDir("root/notes/原目录/子"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CreateDir("inbox/目标"); err != nil {
+	if _, err := s.CreateDir("root/inbox/目标"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.SetDirColor("notes/原目录", "#c98a76", true); err != nil {
+	if _, err := s.SetDirColor("root/notes/原目录", "#c98a76", true); err != nil {
 		t.Fatal(err)
 	}
 
 	// 重命名：颜色跟随
-	if _, err := s.RenameDir("notes/原目录", "notes/新目录"); err != nil {
+	if _, err := s.RenameDir("root/notes/原目录", "root/notes/新目录"); err != nil {
 		t.Fatalf("rename: %v", err)
 	}
-	tree := s.BuildTree("", "")
+	tree := treeRoots(s, "", "")
 	findColor := func(roots []*TreeNode, path string) (string, bool) {
 		var walk func(list []*TreeNode) (string, bool)
 		walk = func(list []*TreeNode) (string, bool) {
@@ -1105,40 +1199,40 @@ func TestDirColorFollowsRenameAndMove(t *testing.T) {
 		}
 		return walk(roots)
 	}
-	if c, ok := findColor(tree, "notes/新目录"); !ok || c != "#c98a76" {
+	if c, ok := findColor(tree, "root/notes/新目录"); !ok || c != "#c98a76" {
 		t.Fatalf("rename lost color: %q %v", c, ok)
 	}
-	if c, ok := findColor(tree, "notes/新目录/子"); !ok || c != "#c98a76" {
+	if c, ok := findColor(tree, "root/notes/新目录/子"); !ok || c != "#c98a76" {
 		t.Fatalf("rename lost child color: %q %v", c, ok)
 	}
 
 	// 移动：颜色跟随
-	newPath, err := s.MoveDir("notes/新目录", "inbox/目标", 0)
-	if err != nil || newPath != "inbox/目标/新目录" {
+	newPath, err := s.MoveDir("root/notes/新目录", "root/inbox/目标", 0)
+	if err != nil || newPath != "root/inbox/目标/新目录" {
 		t.Fatalf("move: %q %v", newPath, err)
 	}
-	tree = s.BuildTree("", "")
-	if c, ok := findColor(tree, "inbox/目标/新目录"); !ok || c != "#c98a76" {
+	tree = treeRoots(s, "", "")
+	if c, ok := findColor(tree, "root/inbox/目标/新目录"); !ok || c != "#c98a76" {
 		t.Fatalf("move lost color: %q %v", c, ok)
 	}
-	if c, ok := findColor(tree, "inbox/目标/新目录/子"); !ok || c != "#c98a76" {
+	if c, ok := findColor(tree, "root/inbox/目标/新目录/子"); !ok || c != "#c98a76" {
 		t.Fatalf("move lost child color: %q %v", c, ok)
 	}
 
 	// 删除目录后颜色条目清理（重建同名目录应为空色）
-	if _, err := s.CreateDir("inbox/待删"); err != nil {
+	if _, err := s.CreateDir("root/inbox/待删"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.SetDirColor("inbox/待删", "#a3a46a", false); err != nil {
+	if _, err := s.SetDirColor("root/inbox/待删", "#a3a46a", false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.DeleteDir("inbox/待删"); err != nil {
+	if _, err := s.DeleteDir("root/inbox/待删"); err != nil {
 		t.Fatalf("delete dir: %v", err)
 	}
-	if _, err := s.CreateDir("inbox/待删"); err != nil {
+	if _, err := s.CreateDir("root/inbox/待删"); err != nil {
 		t.Fatal(err)
 	}
-	if c, _ := findColor(s.BuildTree("", ""), "inbox/待删"); c != "" {
+	if c, _ := findColor(treeRoots(s, "", ""), "root/inbox/待删"); c != "" {
 		t.Fatalf("recreated dir should have no color, got %q", c)
 	}
 }
@@ -1147,20 +1241,32 @@ func TestSearchSnippetsAndTotal(t *testing.T) {
 	s := newTestStore(t)
 	// 短查询（2 字，LIKE 路径）：前后各取上下文并多处标记
 	longBody := strings.Repeat("前文", 30) + "部署流程梳理" + strings.Repeat("中间", 10) + "再部署一次" + strings.Repeat("后文", 30)
-	if _, err := s.CreateNote("inbox", longBody+"\n", nil); err != nil {
+	if _, err := s.CreateDir("root/inbox"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateNote("root/inbox", longBody+"\n", nil); err != nil {
 		t.Fatal(err)
 	}
 	// 长查询（>=3 字，FTS 路径）：正文含 HTML 标签与 & 符号，必须被转义
-	if _, err := s.CreateNote("inbox", "a&b部署细节<img src=x onerror=alert(1)><b>粗体</b>\n", nil); err != nil {
+	if _, err := s.CreateDir("root/inbox"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateNote("root/inbox", "a&b部署细节<img src=x onerror=alert(1)><b>粗体</b>\n", nil); err != nil {
 		t.Fatal(err)
 	}
 	// 标题命中、正文无命中：snippet 为空
-	if _, err := s.CreateNote("inbox", "另一篇\n\n这里完全没有命中词。\n", nil, "部署标题"); err != nil {
+	if _, err := s.CreateDir("root/inbox"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateNote("root/inbox", "另一篇\n\n这里完全没有命中词。\n", nil, "部署标题"); err != nil {
 		t.Fatal(err)
 	}
 	// 多条用于测 total
 	for i := 0; i < 4; i++ {
-		if _, err := s.CreateNote("notes", fmt.Sprintf("额外部署笔记 %d\n\n正文 %d 部署\n", i, i), nil); err != nil {
+		if _, err := s.CreateDir("root/notes"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.CreateNote("root/notes", fmt.Sprintf("额外部署笔记 %d\n\n正文 %d 部署\n", i, i), nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1234,19 +1340,31 @@ func TestSearchSnippetsAndTotal(t *testing.T) {
 
 func TestSearchLikeWildcardsLiteral(t *testing.T) {
 	s := newTestStore(t)
-	pct, err := s.CreateNote("inbox", "完成度 100%达成\n", nil)
+	if _, err := s.CreateDir("root/inbox"); err != nil {
+		t.Fatal(err)
+	}
+	pct, err := s.CreateNote("root/inbox", "完成度 100%达成\n", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	under, err := s.CreateNote("inbox", "变量 user_id 说明\n", nil)
+	if _, err := s.CreateDir("root/inbox"); err != nil {
+		t.Fatal(err)
+	}
+	under, err := s.CreateNote("root/inbox", "变量 user_id 说明\n", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	slash, err := s.CreateNote("inbox", `路径 a\b 示例`, nil)
+	if _, err := s.CreateDir("root/inbox"); err != nil {
+		t.Fatal(err)
+	}
+	slash, err := s.CreateNote("root/inbox", `路径 a\b 示例`, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CreateNote("inbox", "普通笔记没有特殊符号\n", nil); err != nil {
+	if _, err := s.CreateDir("root/inbox"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateNote("root/inbox", "普通笔记没有特殊符号\n", nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1282,71 +1400,75 @@ func TestSearchLikeWildcardsLiteral(t *testing.T) {
 	}
 }
 
-func TestTopLevelDirsAlongsideInboxNotes(t *testing.T) {
+func TestTopLevelDirsUnderRoot(t *testing.T) {
 	s := newTestStore(t)
 
-	// 导入生成的顶层目录与 inbox / notes 平级，追加在 Roots 末尾
-	if _, err := s.CreateDir("导入资料/例会"); err != nil {
+	// 全新数据只有 root；顶层目录顺序完全由 Folders["root"].Dirs 决定
+	if paths := s.AllDirs(); !strSliceEqual(paths, []string{RootDir}) {
+		t.Fatalf("fresh AllDirs = %v, want [root]", paths)
+	}
+	if _, err := s.CreateDir("root/导入资料/例会"); err != nil {
 		t.Fatalf("CreateDir top-level nested: %v", err)
 	}
-	if _, err := s.CreateDir("导入"); err != nil {
+	if _, err := s.CreateDir("root/导入"); err != nil {
 		t.Fatalf("CreateDir 导入: %v", err)
 	}
 	paths := s.AllDirs()
-	wantOrder := []string{"inbox", "notes", "导入资料", "导入资料/例会", "导入"}
-	if strings.Join(paths, ",") != strings.Join(wantOrder, ",") {
+	wantOrder := []string{"root", "root/导入资料", "root/导入资料/例会", "root/导入"}
+	if !strSliceEqual(paths, wantOrder) {
 		t.Fatalf("AllDirs = %v, want %v", paths, wantOrder)
 	}
-	roots := s.BuildTree("", "")
-	gotRoots := make([]string, 0, len(roots))
-	for _, r := range roots {
+	rootNode := s.BuildTree("", "")
+	if rootNode.Path != RootDir || rootNode.Name != RootDirName {
+		t.Fatalf("BuildTree root = %+v", rootNode)
+	}
+	gotRoots := make([]string, 0, len(rootNode.Dirs))
+	for _, r := range rootNode.Dirs {
 		gotRoots = append(gotRoots, r.Path)
 	}
-	if strings.Join(gotRoots, ",") != "inbox,notes,导入资料,导入" {
-		t.Fatalf("BuildTree roots = %v", gotRoots)
+	if strings.Join(gotRoots, ",") != "root/导入资料,root/导入" {
+		t.Fatalf("BuildTree dirs = %v", gotRoots)
 	}
 
-	// 笔记可以落在任意顶层目录及其子目录下
-	n, err := s.CreateNote("导入资料/例会", "例会正文", nil, "项目周会")
-	if err != nil {
-		t.Fatalf("CreateNote top-level: %v", err)
+	// 笔记可以落在任意目录及根级
+	n, err := s.CreateNote("root/导入资料/例会", "例会正文", nil, "项目周会")
+	if err != nil || n.Dir != "root/导入资料/例会" {
+		t.Fatalf("CreateNote top-level: %+v, %v", n, err)
 	}
-	if n.Dir != "导入资料/例会" {
-		t.Fatalf("note dir = %q", n.Dir)
+	rootNote, err := s.CreateNote("", "根级笔记正文", nil, "根级周会")
+	if err != nil || rootNote.Dir != RootDir {
+		t.Fatalf("CreateNote root: %+v, %v", rootNote, err)
 	}
 	// 顶层目录可重命名（子树与笔记归属跟着搬）
-	if _, err := s.RenameDir("导入资料", "归档"); err != nil {
+	if _, err := s.RenameDir("root/导入资料", "root/归档"); err != nil {
 		t.Fatalf("RenameDir top-level: %v", err)
 	}
 	got, err := s.ReadNote(n.ID)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || got.Dir != "root/归档/例会" {
+		t.Fatalf("note dir after rename = %+v, %v", got, err)
 	}
-	if got.Dir != "归档/例会" {
-		t.Fatalf("note dir after rename = %q, want 归档/例会", got.Dir)
+	// 顶层目录可移动进另一个顶层目录
+	if np, err := s.MoveDir("root/归档", "root/导入", 0); err != nil || np != "root/导入/归档" {
+		t.Fatalf("MoveDir top-level -> 导入 = %q, %v", np, err)
 	}
-	// 顶层目录可移动进 inbox（重新挂到 inbox 的 Dirs 下、Roots 里移除）
-	if np, err := s.MoveDir("归档", "inbox", 0); err != nil || np != "inbox/归档" {
-		t.Fatalf("MoveDir top-level -> inbox = %q, %v", np, err)
-	}
-	roots = s.BuildTree("", "")
+	rootNode = s.BuildTree("", "")
 	gotRoots = gotRoots[:0]
-	for _, r := range roots {
+	for _, r := range rootNode.Dirs {
 		gotRoots = append(gotRoots, r.Path)
 	}
-	if strings.Join(gotRoots, ",") != "inbox,notes,导入" {
-		t.Fatalf("BuildTree roots after move = %v", gotRoots)
+	if strings.Join(gotRoots, ",") != "root/导入" || len(rootNode.Notes) != 1 {
+		t.Fatalf("BuildTree after move = dirs %v notes %+v", gotRoots, rootNode.Notes)
 	}
-	// 顶层目录可删除；内置根目录不可删
-	if _, err := s.DeleteDir("导入"); err != nil {
+	// 普通顶层目录可删除；容器 root 受保护
+	if _, err := s.DeleteDir("root/导入"); err != nil {
 		t.Fatalf("DeleteDir top-level empty: %v", err)
 	}
-	if _, err := s.DeleteDir("inbox"); err != ErrInvalidDir {
-		t.Fatalf("DeleteDir(inbox) = %v, want ErrInvalidDir", err)
+	if _, err := s.DeleteDir(RootDir); !errors.Is(err, ErrRootProtected) {
+		t.Fatalf("DeleteDir(root) = %v, want ErrRootProtected", err)
 	}
-	// 非法顶层名仍拒绝
-	for _, bad := range []string{"../evil", ".hidden", "a//b"} {
-		if _, err := CleanDir(bad); err != ErrInvalidDir {
+	// 非法路径仍拒绝
+	for _, bad := range []string{"../evil", "root/../evil", ".hidden", "root/a//b", "inbox", "notes"} {
+		if _, err := CleanDir(bad); !errors.Is(err, ErrInvalidDir) {
 			t.Fatalf("CleanDir(%q) = %v, want ErrInvalidDir", bad, err)
 		}
 	}
@@ -1355,7 +1477,7 @@ func TestTopLevelDirsAlongsideInboxNotes(t *testing.T) {
 func TestLegacyManifestWithoutRootsLoadsExtraTopDirs(t *testing.T) {
 	dir := t.TempDir()
 	legacy := `{"version":1,"folders":{"inbox":{"dirs":[],"notes":[]},"notes":{"dirs":[],"notes":[]},"项目":{"dirs":["项目/子"],"notes":[]},"项目/子":{"dirs":[],"notes":[]}},"trash":{}}`
-	if err := os.WriteFile(filepath.Join(dir, "dirs.json"), []byte(legacy), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, DirsFileName), []byte(legacy), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	s, err := Open(dir)
@@ -1364,11 +1486,20 @@ func TestLegacyManifestWithoutRootsLoadsExtraTopDirs(t *testing.T) {
 	}
 	t.Cleanup(func() { s.Close() })
 	paths := s.AllDirs()
-	joined := strings.Join(paths, ",")
-	if !strings.Contains(joined, "项目") || !strings.Contains(joined, "项目/子") {
-		t.Fatalf("AllDirs = %v, want 项目 preserved", paths)
+	want := []string{"root", "root/inbox", "root/notes", "root/项目", "root/项目/子"}
+	if !strSliceEqual(paths, want) {
+		t.Fatalf("AllDirs = %v, want %v", paths, want)
 	}
-	if paths[0] != "inbox" || paths[1] != "notes" || paths[2] != "项目" {
-		t.Fatalf("AllDirs order = %v, want inbox,notes then 项目", paths)
+	// 写回后必须是 v2、无 roots
+	raw, err := os.ReadFile(filepath.Join(dir, DirsFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var after manifest
+	if err := json.Unmarshal(raw, &after); err != nil {
+		t.Fatal(err)
+	}
+	if after.Version != manifestVersion || after.Roots != nil {
+		t.Fatalf("manifest version=%d roots=%v, want v2 without roots", after.Version, after.Roots)
 	}
 }

@@ -86,25 +86,42 @@ func TestHealthAndSPA(t *testing.T) {
 	}
 }
 
+// findAPITreeDir 在 /api/tree 的 root 节点树下按路径找目录节点。
+func findAPITreeDir(node map[string]any, path string) map[string]any {
+	if node["path"] == path {
+		return node
+	}
+	dirs, _ := node["dirs"].([]any)
+	for _, d := range dirs {
+		if m, ok := d.(map[string]any); ok {
+			if hit := findAPITreeDir(m, path); hit != nil {
+				return hit
+			}
+		}
+	}
+	return nil
+}
+
 func TestNotesAPI(t *testing.T) {
 	srv, _ := newTestServer(t)
 
 	// 空笔记 400
-	code, out := doJSON(t, "POST", srv.URL+"/api/notes", map[string]any{"dir": "inbox", "content": "   "})
+	code, out := doJSON(t, "POST", srv.URL+"/api/notes", map[string]any{"dir": "root/inbox", "content": "   "})
 	if code != 400 || errCode(out) != "empty_note" {
 		t.Fatalf("empty note = %d %v", code, out)
 	}
 
 	// 新建 201
+	doJSON(t, "POST", srv.URL+"/api/dirs", map[string]any{"path": "root/notes/技术"})
 	code, out = doJSON(t, "POST", srv.URL+"/api/notes", map[string]any{
-		"dir": "notes/技术", "content": "第一篇笔记\n\n正文 降维打击 #测试",
+		"dir": "root/notes/技术", "content": "第一篇笔记\n\n正文 降维打击 #测试",
 	})
 	if code != 201 {
 		t.Fatalf("create = %d %v", code, out)
 	}
 	id, _ := out["id"].(string)
 	dir, _ := out["dir"].(string)
-	if id == "" || strings.Contains(id, "/") || dir != "notes/技术" {
+	if id == "" || strings.Contains(id, "/") || dir != "root/notes/技术" {
 		t.Fatalf("id = %q dir = %q", id, dir)
 	}
 
@@ -132,7 +149,8 @@ func TestNotesAPI(t *testing.T) {
 
 	// 树
 	code, out = doJSON(t, "GET", srv.URL+"/api/tree", nil)
-	if code != 200 || out["roots"] == nil {
+	rootNode, _ := out["root"].(map[string]any)
+	if code != 200 || rootNode == nil || rootNode["path"] != "root" || out["roots"] != nil {
 		t.Fatalf("tree = %d %v", code, out)
 	}
 
@@ -179,10 +197,11 @@ func TestNotesAPI(t *testing.T) {
 
 func TestNoteTitleAPI(t *testing.T) {
 	srv, _ := newTestServer(t)
+	doJSON(t, "POST", srv.URL+"/api/dirs", map[string]any{"path": "root/inbox"})
 	long := strings.Repeat("甲", 40)
 	// 新建：标题为空 → 取正文首行前 30 字
 	code, out := doJSON(t, "POST", srv.URL+"/api/notes", map[string]any{
-		"dir": "inbox", "content": "# " + long + "\n\n正文\n",
+		"dir": "root/inbox", "content": "# " + long + "\n\n正文\n",
 	})
 	if code != 201 {
 		t.Fatalf("create = %d %v", code, out)
@@ -194,7 +213,7 @@ func TestNoteTitleAPI(t *testing.T) {
 	}
 	// 新建：显式标题优先
 	code, out = doJSON(t, "POST", srv.URL+"/api/notes", map[string]any{
-		"dir": "inbox", "title": "手写标题", "content": "正文第一行\n",
+		"dir": "root/inbox", "title": "手写标题", "content": "正文第一行\n",
 	})
 	if code != 201 || out["title"] != "手写标题" {
 		t.Fatalf("custom title = %d %v", code, out)
@@ -223,11 +242,11 @@ func TestNoteTitleAPI(t *testing.T) {
 	}
 	// 目录树也展示笔记标题
 	code, out = doJSON(t, "GET", srv.URL+"/api/tree", nil)
-	roots, _ := out["roots"].([]any)
-	if code != 200 || len(roots) == 0 {
+	rootNode, _ := out["root"].(map[string]any)
+	if code != 200 || rootNode == nil {
 		t.Fatalf("tree = %d %v", code, out)
 	}
-	inbox := roots[0].(map[string]any)
+	inbox := findAPITreeDir(rootNode, "root/inbox")
 	notes, _ := inbox["notes"].([]any)
 	found := false
 	for _, n := range notes {
@@ -244,8 +263,8 @@ func TestDirsMoveUIUpload(t *testing.T) {
 	srv, _ := newTestServer(t)
 
 	// 建目录
-	code, out := doJSON(t, "POST", srv.URL+"/api/dirs", map[string]any{"path": "notes/产品/规划"})
-	if code != 201 || out["path"] != "notes/产品/规划" {
+	code, out := doJSON(t, "POST", srv.URL+"/api/dirs", map[string]any{"path": "root/notes/产品/规划"})
+	if code != 201 || out["path"] != "root/notes/产品/规划" {
 		t.Fatalf("dir = %d %v", code, out)
 	}
 	// 非法目录
@@ -255,53 +274,53 @@ func TestDirsMoveUIUpload(t *testing.T) {
 	}
 
 	// 新建笔记并移动（id 不变，dir 改变，可指定 index）
-	_, out = doJSON(t, "POST", srv.URL+"/api/notes", map[string]any{"dir": "inbox", "content": "移动测试\n正文"})
+	_, out = doJSON(t, "POST", srv.URL+"/api/notes", map[string]any{"dir": "root/inbox", "content": "移动测试\n正文"})
 	id := out["id"].(string)
-	code, out = doJSON(t, "POST", srv.URL+"/api/notes/move", map[string]any{"id": id, "dir": "notes/产品/规划", "index": 0})
-	if code != 200 || out["id"].(string) != id || out["dir"].(string) != "notes/产品/规划" {
+	code, out = doJSON(t, "POST", srv.URL+"/api/notes/move", map[string]any{"id": id, "dir": "root/notes/产品/规划", "index": 0})
+	if code != 200 || out["id"].(string) != id || out["dir"].(string) != "root/notes/产品/规划" {
 		t.Fatalf("move = %d %v", code, out)
 	}
 	// 目录移动 / 重排
-	code, _ = doJSON(t, "POST", srv.URL+"/api/dirs", map[string]any{"path": "notes/产品/路线"})
+	code, _ = doJSON(t, "POST", srv.URL+"/api/dirs", map[string]any{"path": "root/notes/产品/路线"})
 	if code != 201 {
 		t.Fatalf("create second dir = %d", code)
 	}
 	// 把子目录提到 notes 顶层（跨父移动）
-	code, out = doJSON(t, "POST", srv.URL+"/api/dirs/move", map[string]any{"path": "notes/产品/路线", "parent": "notes", "index": 0})
-	if code != 200 || out["path"] != "notes/路线" {
+	code, out = doJSON(t, "POST", srv.URL+"/api/dirs/move", map[string]any{"path": "root/notes/产品/路线", "parent": "root/notes", "index": 0})
+	if code != 200 || out["path"] != "root/notes/路线" {
 		t.Fatalf("dir cross-parent move = %d %v", code, out)
 	}
 	// 再移动到 notes/产品/规划 下
-	code, out = doJSON(t, "POST", srv.URL+"/api/dirs/move", map[string]any{"path": "notes/路线", "parent": "notes/产品/规划", "index": 0})
-	if code != 200 || out["path"] != "notes/产品/规划/路线" {
+	code, out = doJSON(t, "POST", srv.URL+"/api/dirs/move", map[string]any{"path": "root/notes/路线", "parent": "root/notes/产品/规划", "index": 0})
+	if code != 200 || out["path"] != "root/notes/产品/规划/路线" {
 		t.Fatalf("dir move = %d %v", code, out)
 	}
 	// 目录重命名
-	code, out = doJSON(t, "PUT", srv.URL+"/api/dirs/notes/产品/规划", map[string]any{"to": "notes/产品/计划"})
-	if code != 200 || out["path"] != "notes/产品/计划" {
+	code, out = doJSON(t, "PUT", srv.URL+"/api/dirs/root/notes/产品/规划", map[string]any{"to": "root/notes/产品/计划"})
+	if code != 200 || out["path"] != "root/notes/产品/计划" {
 		t.Fatalf("dir rename = %d %v", code, out)
 	}
 	// 笔记跟随目录改名
 	code, out = doJSON(t, "GET", srv.URL+"/api/notes/"+id, nil)
-	if code != 200 || out["dir"] != "notes/产品/计划" {
+	if code != 200 || out["dir"] != "root/notes/产品/计划" {
 		t.Fatalf("note dir after rename = %d %v", code, out)
 	}
 
 	// 删除目录：空目录直接删；非空目录连同笔记一起进回收站；根目录 400
-	code, _ = doJSON(t, "POST", srv.URL+"/api/dirs", map[string]any{"path": "notes/临时空目录"})
+	code, _ = doJSON(t, "POST", srv.URL+"/api/dirs", map[string]any{"path": "root/notes/临时空目录"})
 	if code != 201 {
 		t.Fatalf("create empty dir = %d", code)
 	}
-	code, out = doJSON(t, "DELETE", srv.URL+"/api/dirs/notes/临时空目录", nil)
+	code, out = doJSON(t, "DELETE", srv.URL+"/api/dirs/root/notes/临时空目录", nil)
 	if code != 200 || out["ok"] != true || out["trashed"] != float64(0) {
 		t.Fatalf("delete empty dir = %d %v", code, out)
 	}
-	code, out = doJSON(t, "DELETE", srv.URL+"/api/dirs/notes/临时空目录", nil)
+	code, out = doJSON(t, "DELETE", srv.URL+"/api/dirs/root/notes/临时空目录", nil)
 	if code != 404 || errCode(out) != "not_found" {
 		t.Fatalf("delete missing dir = %d %v", code, out)
 	}
 	// 非空目录（含子目录与笔记）：整棵子树删除，笔记移入回收站
-	code, out = doJSON(t, "DELETE", srv.URL+"/api/dirs/notes/产品/计划", nil)
+	code, out = doJSON(t, "DELETE", srv.URL+"/api/dirs/root/notes/产品/计划", nil)
 	if code != 200 || out["ok"] != true || out["trashed"] != float64(1) {
 		t.Fatalf("delete non-empty dir = %d %v", code, out)
 	}
@@ -314,10 +333,18 @@ func TestDirsMoveUIUpload(t *testing.T) {
 	if code != 200 || len(items) != 1 || items[0].(map[string]any)["id"] != id {
 		t.Fatalf("trash after dir delete = %d %v", code, out)
 	}
-	// 根目录不可删
-	code, out = doJSON(t, "DELETE", srv.URL+"/api/dirs/inbox", nil)
-	if code != 400 || errCode(out) != "invalid_dir" {
+	// 容器 root 受保护，不可删 / 不可改名 / 不可移动
+	code, out = doJSON(t, "DELETE", srv.URL+"/api/dirs/root", nil)
+	if code != 400 || errCode(out) != "root_protected" {
 		t.Fatalf("delete root dir = %d %v", code, out)
+	}
+	code, out = doJSON(t, "PUT", srv.URL+"/api/dirs/root", map[string]any{"to": "root/改名"})
+	if code != 400 || errCode(out) != "root_protected" {
+		t.Fatalf("rename root dir = %d %v", code, out)
+	}
+	code, out = doJSON(t, "POST", srv.URL+"/api/dirs/move", map[string]any{"path": "root", "parent": "root/notes", "index": 0})
+	if code != 400 || errCode(out) != "root_protected" {
+		t.Fatalf("move root dir = %d %v", code, out)
 	}
 
 	// UI 偏好
@@ -590,7 +617,7 @@ func TestRequestBodyTooLarge(t *testing.T) {
 	srv, _ := newTestServer(t)
 
 	// 建一篇笔记拿到 id（PUT 需要）
-	_, out := doJSON(t, "POST", srv.URL+"/api/notes", map[string]any{"dir": "inbox", "content": "小笔记\n正文"})
+	_, out := doJSON(t, "POST", srv.URL+"/api/notes", map[string]any{"dir": "root/inbox", "content": "小笔记\n正文"})
 	id, _ := out["id"].(string)
 	if id == "" {
 		t.Fatalf("create note: %v", out)
@@ -664,17 +691,17 @@ func TestStoreErrHidesInternalDetail(t *testing.T) {
 func TestDirColorAPI(t *testing.T) {
 	srv, _ := newTestServer(t)
 	// 建目录
-	code, out := doJSON(t, "POST", srv.URL+"/api/dirs", map[string]any{"path": "notes/工作/子"})
+	code, out := doJSON(t, "POST", srv.URL+"/api/dirs", map[string]any{"path": "root/notes/工作/子"})
 	if code != 201 {
 		t.Fatalf("create dir = %d %v", code, out)
 	}
 	// PATCH 正常：格式归一
-	code, out = doJSON(t, "PATCH", srv.URL+"/api/dirs/notes/工作", map[string]any{"color": "#ABC"})
+	code, out = doJSON(t, "PATCH", srv.URL+"/api/dirs/root/notes/工作", map[string]any{"color": "#ABC"})
 	if code != 200 || out["ok"] != true || out["color"] != "#aabbcc" {
 		t.Fatalf("patch color = %d %v", code, out)
 	}
 	// 递归应用到子树
-	code, out = doJSON(t, "PATCH", srv.URL+"/api/dirs/notes/工作", map[string]any{"color": "#6FA9A4", "recursive": true})
+	code, out = doJSON(t, "PATCH", srv.URL+"/api/dirs/root/notes/工作", map[string]any{"color": "#6FA9A4", "recursive": true})
 	if code != 200 || out["color"] != "#6fa9a4" {
 		t.Fatalf("patch recursive = %d %v", code, out)
 	}
@@ -686,23 +713,24 @@ func TestDirColorAPI(t *testing.T) {
 	if !strings.Contains(string(raw), `"color":"#6fa9a4"`) {
 		t.Fatalf("tree missing color: %s", raw)
 	}
-	// 根目录可设色
-	code, out = doJSON(t, "PATCH", srv.URL+"/api/dirs/inbox", map[string]any{"color": "#c8a25a"})
+	// root 之下的普通目录也可设色
+	doJSON(t, "POST", srv.URL+"/api/dirs", map[string]any{"path": "root/inbox"})
+	code, out = doJSON(t, "PATCH", srv.URL+"/api/dirs/root/inbox", map[string]any{"color": "#c8a25a"})
 	if code != 200 || out["color"] != "#c8a25a" {
 		t.Fatalf("root color = %d %v", code, out)
 	}
 	// 非法颜色 400 invalid_color
-	code, out = doJSON(t, "PATCH", srv.URL+"/api/dirs/notes/工作", map[string]any{"color": "nope"})
+	code, out = doJSON(t, "PATCH", srv.URL+"/api/dirs/root/notes/工作", map[string]any{"color": "nope"})
 	if code != 400 || errCode(out) != "invalid_color" {
 		t.Fatalf("invalid color = %d %v", code, out)
 	}
 	// 清除
-	code, out = doJSON(t, "PATCH", srv.URL+"/api/dirs/notes/工作", map[string]any{"color": "", "recursive": true})
+	code, out = doJSON(t, "PATCH", srv.URL+"/api/dirs/root/notes/工作", map[string]any{"color": "", "recursive": true})
 	if code != 200 || out["color"] != "" {
 		t.Fatalf("clear color = %d %v", code, out)
 	}
 	// 不存在的目录 404
-	code, out = doJSON(t, "PATCH", srv.URL+"/api/dirs/notes/不存在", map[string]any{"color": "#123456"})
+	code, out = doJSON(t, "PATCH", srv.URL+"/api/dirs/root/notes/不存在", map[string]any{"color": "#123456"})
 	if code != 404 {
 		t.Fatalf("missing dir color = %d %v", code, out)
 	}
@@ -711,7 +739,7 @@ func TestDirColorAPI(t *testing.T) {
 func TestSearchAPITotalAndSnippet(t *testing.T) {
 	srv, _ := newTestServer(t)
 	if code, out := doJSON(t, "POST", srv.URL+"/api/notes", map[string]any{
-		"dir": "inbox", "content": "部署流程梳理\n\n部署之后观察日志，再部署一次。\n",
+		"dir": "root/inbox", "content": "部署流程梳理\n\n部署之后观察日志，再部署一次。\n",
 	}); code != 201 {
 		t.Fatalf("create = %d %v", code, out)
 	}

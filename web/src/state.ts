@@ -15,17 +15,31 @@ export interface EditorApi {
   setTheme(theme: 'dark' | 'light'): void
 }
 
+/**
+ * 顶层容器目录的路径。它是真实存在的目录（manifest 里的 Folders['root']），
+ * 但界面上不渲染成树行：所有顶层目录与根级笔记直接平铺展示。
+ * 根级笔记的 dir 就是 'root'；其它目录一律 'root/xxx'。
+ */
+export const ROOT_DIR = 'root'
+
+/** 根目录在界面上的统一叫法（displayDir 的唯一口径） */
+export const ROOT_LABEL = '根目录'
+
 const DEFAULT_PREFS: Prefs = {
   theme: 'dark',
   autosaveMin: 5,
   collapsed: {},
   selected: null,
-  dir: 'inbox',
+  dir: ROOT_DIR,
 }
 
 export const state = reactive({
   ready: false,
   roots: [] as TreeNode[],
+  /** 根级笔记（有序），= API 树里 root.notes */
+  rootNotes: [] as NoteMeta[],
+  /** 整棵树的笔记数（含所有子目录），= API 树里 root.total */
+  rootTotal: 0,
   trash: [] as TrashItem[],
   prefs: { ...DEFAULT_PREFS } as Prefs,
   view: 'editor' as 'editor' | 'trash',
@@ -53,7 +67,7 @@ export const state = reactive({
   importOpen: false,
   importDir: '',
   /**
-   * 导入入口来源：top = 顶部入口（侧栏导入按钮 / 命令面板），固定导到根目录 inbox；
+   * 导入入口来源：top = 顶部入口（侧栏导入按钮 / 命令面板），固定导到根目录 root；
    * context = 目录右键「导入到此处…」，带入该目录。弹窗据此给出不同的目标目录说明。
    */
   importSource: 'top' as 'top' | 'context',
@@ -153,7 +167,7 @@ function readPending(): PendingNote | null {
     return {
       id: typeof p.id === 'string' ? p.id : '',
       draft: !!p.draft,
-      dir: typeof p.dir === 'string' ? p.dir : 'inbox',
+      dir: typeof p.dir === 'string' ? p.dir : ROOT_DIR,
       content: p.content,
       title: typeof p.title === 'string' ? p.title : '',
       tags: Array.isArray(p.tags) ? p.tags.filter((t: unknown): t is string => typeof t === 'string') : [],
@@ -364,6 +378,8 @@ export async function boot() {
     }),
     refreshTrash().catch(() => {}),
   ])
+  // 树到手之后校正本地偏好：旧 prefs.dir='inbox' 之类已不存在的路径归一化到 root/inbox 或 root
+  applyPrefsToTree()
   if (state.prefs.selected) {
     try {
       await openNote(state.prefs.selected, true)
@@ -389,7 +405,7 @@ export async function recoverPendingLocal(): Promise<void> {
         clearPending()
         return
       }
-      const dir = pending.dir || 'inbox'
+      const dir = pending.dir || ROOT_DIR
       // 上一次卸载时草稿是 POST，结果可能"未知"：服务端其实已经建档，只是响应被浏览器掐断。
       // 这种情况下不能再建一篇 —— 先按内容在目标目录里找一遍，命中就只清日志。
       if (await draftAlreadySaved(pending, dir)) {
@@ -461,9 +477,12 @@ async function draftAlreadySaved(p: PendingNote, dir: string): Promise<boolean> 
 
 export async function refreshTree() {
   const seq = ++treeSeq
-  const roots = await api.tree(state.railSearch.trim())
+  const root = await api.tree(state.railSearch.trim())
   if (seq !== treeSeq) return
-  state.roots = roots
+  // 服务端树是单根形态：root 节点自身不渲染，它的 dirs 就是原本的顶层目录列表
+  state.roots = root?.dirs || []
+  state.rootNotes = root?.notes || []
+  state.rootTotal = root?.total || 0
 }
 
 export async function refreshTrash() {
@@ -471,6 +490,61 @@ export async function refreshTrash() {
 }
 
 /* ---------------- tree helpers ---------------- */
+
+/**
+ * 目录路径的唯一展示口径：'root' → 「根目录」，'root/x' → 'x'，其它（无法识别的旧值）原样返回。
+ * 界面文案里不要直接拼接 path，一律过这个函数。
+ */
+export function displayDir(p: string): string {
+  const v = (p || '').trim()
+  if (!v || v === ROOT_DIR) return ROOT_LABEL
+  if (v.startsWith(ROOT_DIR + '/')) return v.slice(ROOT_DIR.length + 1)
+  return v
+}
+
+/**
+ * 把（可能来自旧版本的）prefs.dir 归一成当前树里真实存在的目录路径。
+ * 旧值 'inbox' 若对应的 'root/inbox' 还在 → 采用（更贴近用户"我原来在 inbox"的心智），
+ * 否则一律回落到根目录。
+ */
+export function normPrefDir(p: string, dirs: string[] = allDirPaths()): string {
+  const v = (p || '').trim()
+  if (!v || v === ROOT_DIR) return ROOT_DIR
+  if (v.startsWith(ROOT_DIR + '/')) return dirs.includes(v) ? v : ROOT_DIR
+  const legacy = ROOT_DIR + '/' + v
+  return dirs.includes(legacy) ? legacy : ROOT_DIR
+}
+
+/** 把旧 prefs.collapsed 的无前缀键映射到 root/... 开头的现存目录（映射不到就丢弃） */
+function normCollapsedKeys(src: Record<string, boolean>, dirs: string[]): Record<string, boolean> {
+  const out: Record<string, boolean> = {}
+  Object.keys(src).forEach((k) => {
+    if (k === ROOT_DIR || k.startsWith(ROOT_DIR + '/')) {
+      if (dirs.includes(k)) out[k] = src[k]
+      return
+    }
+    const legacy = ROOT_DIR + '/' + k
+    if (dirs.includes(legacy)) out[legacy] = src[k]
+  })
+  return out
+}
+
+/**
+ * 树拉到之后校正本地偏好（boot 时序：refreshTree → applyPrefsToTree → ready）。
+ * 旧 localStorage 里的 prefs.dir='inbox' 在这里被映射成 root/inbox 或 root，
+ * 之后界面不会再请求一个不存在的目录。返回是否有改动（有才回写）。
+ */
+export function applyPrefsToTree(): boolean {
+  const dirs = allDirPaths()
+  const before = JSON.stringify({ dir: state.prefs.dir, collapsed: state.prefs.collapsed })
+  state.prefs.dir = normPrefDir(state.prefs.dir, dirs)
+  state.prefs.collapsed = normCollapsedKeys(state.prefs.collapsed || {}, dirs)
+  expandPath(state.prefs.dir)
+  const after = JSON.stringify({ dir: state.prefs.dir, collapsed: state.prefs.collapsed })
+  if (after === before) return false
+  persistPrefs()
+  return true
+}
 
 export function expandPath(dir: string) {
   const segs = dir.split('/').filter(Boolean)
@@ -603,7 +677,7 @@ export async function openNote(id: string, initial = false) {
   state.sourceMode = false
   state.newDirParent = null
   state.renamingDir = null
-  const dir = n.dir || 'inbox'
+  const dir = n.dir || ROOT_DIR
   state.prefs.dir = dir
   state.prefs.selected = id
   expandPath(dir)
@@ -671,7 +745,7 @@ function failCommit(n: Note, snapshot: CommitSnapshot, e: unknown) {
   writePending({
     id: expectedId,
     draft: !!n.draft,
-    dir: n.dir || state.prefs.dir || 'inbox',
+    dir: n.dir || state.prefs.dir || ROOT_DIR,
     content: snapshot.content,
     title: snapshot.title,
     tags: [...snapshot.tags],
@@ -696,7 +770,7 @@ async function doCommit(keepalive = false): Promise<boolean> {
       return true
     }
     state.saveState = 'saving'
-    const targetDir = n.dir || state.prefs.dir || 'inbox'
+    const targetDir = n.dir || state.prefs.dir || ROOT_DIR
     try {
       snapshot.startedAt = Date.now()
       const created = await api.createNote(targetDir, content, snapshot.tags, snapshot.title.trim(), keepalive)
@@ -793,7 +867,7 @@ export function flushOnLeave(keepalive: boolean) {
     writePending({
       id: n.draft ? '' : n.id,
       draft: !!n.draft,
-      dir: n.dir || state.prefs.dir || 'inbox',
+      dir: n.dir || state.prefs.dir || ROOT_DIR,
       content,
       title: n.title || '',
       tags: [...(n.tags || [])],
@@ -928,7 +1002,7 @@ export async function newDraft(dir?: string, initial?: string) {
     const ok = await commit()
     if (!ok) return
   }
-  const target = dir || state.prefs.dir || 'inbox'
+  const target = dir || state.prefs.dir || ROOT_DIR
   const now = new Date().toISOString()
   const text = initial || ''
   state.note = { id: '', draft: true, title: '', content: text, tags: [], created: now, updated: now, dir: target }
@@ -997,15 +1071,19 @@ function flattenNotes(roots: TreeNode[]): NoteMeta[] {
 
 /** 删除后要「就近」打开的笔记：同目录下一再上一篇；同目录没有其它笔记则按目录树顺序取相邻一篇 */
 export function neighborNoteAfterDelete(id: string, dir: string): string | null {
-  const node = findTreeNode(state.roots, dir)
-  if (node) {
-    const i = node.notes.findIndex((n) => n.id === id)
+  const d = dir || ROOT_DIR
+  // 根级笔记不是任何树节点（root 行不渲染），单独在 rootNotes 里找邻居
+  const siblings: NoteMeta[] | null =
+    d === ROOT_DIR ? state.rootNotes : findTreeNode(state.roots, d)?.notes || null
+  if (siblings) {
+    const i = siblings.findIndex((n) => n.id === id)
     if (i >= 0) {
-      if (node.notes[i + 1]) return node.notes[i + 1].id
-      if (i > 0) return node.notes[i - 1].id
+      if (siblings[i + 1]) return siblings[i + 1].id
+      if (i > 0) return siblings[i - 1].id
     }
   }
-  const flat = flattenNotes(state.roots)
+  // 兜底：按「根级笔记 + 整棵树」的展示顺序取相邻一篇
+  const flat = [...state.rootNotes, ...flattenNotes(state.roots)]
   const idx = flat.findIndex((n) => n.id === id)
   if (idx >= 0) {
     if (flat[idx + 1]) return flat[idx + 1].id
@@ -1024,7 +1102,7 @@ export async function deleteNoteById(id: string) {
     if (!ok) return
   }
   // 删除当前打开的笔记前先记下邻居：删除完成后自动打开它，避免编辑区空着
-  const nextId = isCurrent ? neighborNoteAfterDelete(id, state.note?.dir || state.prefs.dir || 'inbox') : null
+  const nextId = isCurrent ? neighborNoteAfterDelete(id, state.note?.dir || state.prefs.dir || ROOT_DIR) : null
   try {
     await api.deleteNote(id)
     if (isCurrent) {
@@ -1135,11 +1213,11 @@ export async function setDirColor(path: string, color: string, recursive = false
 
 /* ---------------- 导入笔记弹窗 ---------------- */
 
-/** 导入目标目录说明：'' 表示根目录（与 inbox、notes 平级的顶层）；非空是具体文件夹路径。 */
+/** 导入目标目录：'' 或 'root' 都表示根目录；非空是具体文件夹路径。 */
 /**
  * 打开导入弹窗。
- * - 不带目录（左上方导入按钮 / 命令面板「导入笔记…」）：默认导到**根目录**（与 inbox、notes 平级），
- *   带文件夹的按原文件夹名建顶层目录，散文件放进顶层「导入」目录；
+ * - 不带目录（左上方导入按钮 / 命令面板「导入笔记…」）：默认导到**根目录**，
+ *   带文件夹的按原文件夹名在根目录下建目录，散文件放进「导入」目录；
  * - 带目录（目录右键「导入到此处…」）：默认带入该文件夹。
  * 互斥：同一时间只支持一个后台导入任务（含飞入途中），占用期间任何入口都不得开启新导入。
  */
@@ -1177,9 +1255,9 @@ export function clearCurrentNote() {
   persistPrefs()
 }
 
-/** 目录就地重命名：展开目标目录的父级（保证输入行可见）并打开输入框 */
+/** 目录就地重命名：展开目标目录的父级（保证输入行可见）并打开输入框（root 受保护，不允许改） */
 export function startRenameDir(path: string) {
-  if (!path || path === 'inbox' || path === 'notes') return
+  if (!path || path === ROOT_DIR) return
   cancelNewDir()
   const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : ''
   if (parent) {
@@ -1207,20 +1285,20 @@ export function copyTitleContent(content: string): string {
 }
 
 /** 复制笔记：在当前目录创建一篇标题带“ - 复制”后缀的同内容笔记 */
-export async function duplicateNote(id: string, fallbackDir = 'inbox') {
+export async function duplicateNote(id: string, fallbackDir = ROOT_DIR) {
   try {
     if (state.note && state.note.id === id && (state.dirty || hasPendingEdit())) {
       const ok = await commit()
       if (!ok) return
     }
     const src = await api.getNote(id)
-    const dir = src.dir || fallbackDir || 'inbox'
+    const dir = src.dir || fallbackDir || ROOT_DIR
     const content = copyTitleContent(src.content)
     const dupTitle = src.title ? src.title + ' - 复制' : ''
     await api.createNote(dir, content, src.tags || [], dupTitle)
     expandPath(dir)
     await refreshTree()
-    toast('已复制笔记到 ' + dir)
+    toast('已复制笔记到 ' + displayDir(dir))
   } catch (e: any) {
     toast('复制失败：' + (e?.message || e))
   }
@@ -1256,7 +1334,7 @@ export async function restoreTrash(id: string) {
   try {
     const n = await api.restore(id)
     await Promise.all([refreshTree(), refreshTrash()])
-    toast('已恢复到 ' + (n.dir || 'inbox'))
+    toast('已恢复到 ' + displayDir(n.dir || ROOT_DIR))
   } catch (e: any) {
     toast('恢复失败：' + (e?.message || e))
   }
@@ -1278,7 +1356,7 @@ export function destroyTrash(item: TrashItem) {
 
 /**
  * 新建目录。
- * @param input 目录名，可用 `/` 分层；以 `inbox` / `notes` 开头时按绝对路径处理
+ * @param input 目录名，可用 `/` 分层；以 `root` 开头时按绝对路径（root/...）处理
  * @param parent 基准父目录（省略时用 prefs.dir，保持命令面板 / DirPop「新建目录…」的旧行为）
  * @returns 创建后的完整路径；失败或输入为空返回 null
  */
@@ -1288,10 +1366,13 @@ export async function createDir(input: string, parent?: string): Promise<string 
   const parts = raw.split('/').map((x) => x.trim()).filter(Boolean)
   if (!parts.length) return null
   let full: string
-  if (parts[0] === 'inbox' || parts[0] === 'notes') {
+  if (parts[0] === ROOT_DIR) {
+    // 唯一的绝对路径特例：用户直接写了 root/... 全路径
     full = parts.join('/')
   } else {
-    const base = ((parent ?? state.prefs.dir) || 'inbox').replace(/^\/+|\/+$/g, '')
+    const rawBase = ((parent ?? state.prefs.dir) || ROOT_DIR).replace(/^\/+|\/+$/g, '')
+    // 基准目录非法（既不是 root 也不是 root/...）时回落到根目录
+    const base = rawBase === ROOT_DIR || rawBase.startsWith(ROOT_DIR + '/') ? rawBase : ROOT_DIR
     full = base + '/' + parts.join('/')
   }
   try {
@@ -1300,7 +1381,7 @@ export async function createDir(input: string, parent?: string): Promise<string 
     expandPath(res.path)
     persistPrefs()
     await refreshTree()
-    toast('已创建 ' + res.path)
+    toast('已创建 ' + displayDir(res.path))
     return res.path
   } catch (e: any) {
     toast('创建目录失败：' + (e?.message || e))
@@ -1316,7 +1397,7 @@ export async function moveCurrentTo(dir: string) {
     n.dir = dir
     expandPath(dir)
     persistPrefs()
-    toast('已移到 ' + dir)
+    toast('已移到 ' + displayDir(dir))
     return
   }
   try {
@@ -1333,7 +1414,7 @@ export async function moveCurrentTo(dir: string) {
     expandPath(moved.dir || dir)
     persistPrefs()
     await refreshTree().catch(() => {})
-    toast('已移到 ' + (moved.dir || dir))
+    toast('已移到 ' + displayDir(moved.dir || dir))
   } catch (e: any) {
     toast('移动失败：' + (e?.message || e))
   }
@@ -1429,7 +1510,7 @@ export async function renameDir(path: string, toRaw: string): Promise<string | n
     }
     if (state.renamingDir) state.renamingDir = null
     await refreshTree()
-    toast('已重命名为「' + to + '」')
+    toast('已重命名为「' + displayDir(np) + '」')
     return np
   } catch (e: any) {
     toast('重命名失败：' + (e?.message || e))
@@ -1451,7 +1532,7 @@ function countDirTree(node: TreeNode): { notes: number; dirs: number } {
 
 /** 删除目录（含整棵子树）：里面的笔记移入回收站（30 天后自动清理），子目录一并删除；二次确认后执行 */
 export async function requestDeleteDir(path: string) {
-  if (path === 'inbox' || path === 'notes') {
+  if (path === ROOT_DIR) {
     toast('根目录不能删除')
     return
   }
@@ -1470,12 +1551,14 @@ export async function requestDeleteDir(path: string) {
   const cur = state.note
   const curInDeleted = !!cur && !cur.draft && inDeleted(cur.dir || '')
   const selInDeleted = !!state.selected && flattenNotes(state.roots).some((n) => n.id === state.selected && inDeleted(n.dir || ''))
-  // 删除的是当前打开的笔记：先记下删除后要打开的替代笔记（优先父目录，其次其它目录）
+  // 删除的是当前打开的笔记：先记下删除后要打开的替代笔记（优先父目录 / 根级，其次其它目录）
   let nextId: string | null = null
   if (curInDeleted) {
     const rest = flattenNotes(state.roots).filter((n) => !inDeleted(n.dir || ''))
-    const prefDir = parent || 'inbox'
-    nextId = (rest.find((n) => (n.dir || 'inbox') === prefDir) || rest[0] || null)?.id || null
+    const prefDir = parent || ROOT_DIR
+    const rootLevel = state.rootNotes.filter((n) => !inDeleted(n.dir || ''))
+    const candidates = prefDir === ROOT_DIR ? [...rootLevel, ...rest] : [...rest, ...rootLevel]
+    nextId = (candidates.find((n) => (n.dir || ROOT_DIR) === prefDir) || candidates[0] || null)?.id || null
   }
 
   askConfirm(msg, '删除目录', async () => {
@@ -1486,7 +1569,7 @@ export async function requestDeleteDir(path: string) {
       }
       const res = await api.deleteDir(path)
       if (state.prefs.dir === path || state.prefs.dir.startsWith(path + '/')) {
-        state.prefs.dir = parent || 'inbox'
+        state.prefs.dir = parent || ROOT_DIR
       }
       if (curInDeleted) {
         state.note = null

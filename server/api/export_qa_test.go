@@ -115,7 +115,7 @@ func TestQAExportPDFFileNameSanitize(t *testing.T) {
 func TestQAExportPDFDoesNotTouchStore(t *testing.T) {
 	srv, st := newTestServer(t)
 	code, out := doJSON(t, "POST", srv.URL+"/api/notes", map[string]any{
-		"dir": "inbox", "content": "# 会被删的笔记\n\n正文\n",
+		"dir": "root/inbox", "content": "# 会被删的笔记\n\n正文\n",
 	})
 	if code != 201 {
 		t.Fatalf("create = %d %v", code, out)

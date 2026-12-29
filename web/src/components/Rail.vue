@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import {
   clearCurrentNote,
   createDir,
+  displayDir,
   expandPath,
   foldAll,
   newDraft,
@@ -167,7 +168,7 @@ const btnTitle = computed(() => {
 })
 
 const panelMeta = computed(() => {
-  const dir = importBg.targetDir || '根目录'
+  const dir = displayDir(importBg.targetDir)
   if (importBg.phase === 'done') {
     return `${dir} · 已导入 ${importBg.job?.summary?.imported ?? 0} 篇 · 目录已刷新`
   }
@@ -625,8 +626,13 @@ onBeforeUnmount(() => {
       </div>
 
       <div id="tree" :class="{ 'tree-refreshing': treeRefreshing }">
-        <NoteTree v-if="state.roots.length" :nodes="state.roots" :depth="0" />
-        <div v-else class="tree-empty">还没有目录。在目录上点 + 新建子目录。</div>
+        <NoteTree
+          v-if="state.roots.length || state.rootNotes.length"
+          :nodes="state.roots"
+          :root-notes="state.rootNotes"
+          :depth="0"
+        />
+        <div v-else class="tree-empty">根目录下还没有内容，点上方「新建笔记」或「新建目录」开始。</div>
       </div>
     </div>
   </aside>

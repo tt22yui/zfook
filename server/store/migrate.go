@@ -62,6 +62,7 @@ func hasLegacyTree(dir string, topIsNotes bool) bool {
 }
 
 // migrateLegacy 把旧结构（inbox/notes 真实目录 + 路径型 ID）迁移到扁平雪花 ID 存储。
+// 产物路径直接是 root/...（与 migrateRootSchema 产出同一种结构，不需要二次前缀化）。
 // 调用方需已把 s.mf 初始化为 newManifest()；迁移结束后由 Open 统一 reconcile + 保存。
 func (s *Store) migrateLegacy() error {
 	// 先迁移 notes（新扁平文件也落在 notes 下），再迁移 inbox，
@@ -77,7 +78,7 @@ func (s *Store) migrateLegacy() error {
 		}
 		sort.Strings(dirs)
 		for _, rel := range dirs {
-			full := joinRel(top, rel)
+			full := RootDir + "/" + joinRel(top, rel)
 			if _, err := s.ensureFolderEntryLocked(full); err != nil {
 				return err
 			}
@@ -88,7 +89,7 @@ func (s *Store) migrateLegacy() error {
 		}
 		sort.Strings(dirKeys)
 		for _, rel := range dirKeys {
-			folder := joinRel(top, rel)
+			folder := RootDir + "/" + joinRel(top, rel)
 			if _, ok := s.mf.Folders[folder]; !ok {
 				if _, err := s.ensureFolderEntryLocked(folder); err != nil {
 					return err
@@ -205,10 +206,10 @@ func (s *Store) migrateLegacyTrash() error {
 			// 已是新格式（扁平的雪花 ID 文件），跳过
 			return nil
 		}
-		folder := "inbox"
+		folder := RootDir
 		if d0 := dirOf(oldID); d0 != "" {
-			if c, err := CleanDir(d0); err == nil {
-				folder = c
+			if c, err := cleanLegacyPath(d0); err == nil {
+				folder = RootDir + "/" + c
 			}
 		}
 		items = append(items, item{path: p, folder: folder})

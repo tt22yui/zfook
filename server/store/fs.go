@@ -20,9 +20,11 @@ var janitorInterval = 6 * time.Hour
 var (
 	ErrInvalidID  = errors.New("invalid note id")
 	ErrInvalidDir = errors.New("invalid directory")
-	ErrNotFound   = errors.New("not found")
-	ErrEmptyNote  = errors.New("empty note")
-	ErrConflict   = errors.New("already exists")
+	// ErrRootProtected 顶层容器 root 受保护：不可重命名、移动或删除。
+	ErrRootProtected = errors.New("root directory is protected")
+	ErrNotFound      = errors.New("not found")
+	ErrEmptyNote     = errors.New("empty note")
+	ErrConflict      = errors.New("already exists")
 	// ErrDirNotEmpty 删除目录要求目录完全为空（没有笔记也没有子目录）。
 	ErrDirNotEmpty = errors.New("directory not empty")
 	// ErrInvalidColor 目录颜色不合法（只接受 #RGB / #RRGGBB 或空字符串表示清除）。
@@ -78,8 +80,17 @@ func Open(root string) (*Store, error) {
 			return nil, err
 		}
 		s.mf = mf
+		migrated := false
+		// 旧 schema（无 root/ 前缀）迁移必须排在 reconcile **之前**：
+		// 否则收紧后的 validFolderPath 会把未前缀的旧键当非法目录直接删掉，老数据目录树会消失。
+		if s.mf.needsRootMigration() {
+			if err := s.migrateRootSchema(); err != nil {
+				return nil, err
+			}
+			migrated = true
+		}
 		changed := s.reconcileLocked()
-		if changed || missingOrCorrupt {
+		if changed || migrated || missingOrCorrupt {
 			if err := s.saveManifestLocked(); err != nil {
 				return nil, err
 			}
@@ -179,22 +190,40 @@ func CleanID(id string) (string, error) {
 	return id, nil
 }
 
-// CleanDir 校验并归一化目录路径。顶层目录不限 inbox / notes：
-// 导入生成的顶层目录（如「导入」「导入资料」）与它们平级；每段不允许空段 / . / .. / 隐藏名。
+// CleanDir 校验并归一化目录路径（严格入口）。
+// 合法 ⇔ 结果为 "root" 或 "root/..."，且每段非空、非 "." / ".."、非隐藏（不以 "." 开头）。
+// 首尾空白与首尾斜杠会被裁掉（"root/a/" → "root/a"）；其余一律 ErrInvalidDir。
 func CleanDir(dir string) (string, error) {
-	dir = strings.TrimSpace(strings.ReplaceAll(dir, "\\", "/"))
-	dir = strings.Trim(dir, "/")
-	if dir == "" || dir == "." {
+	clean, err := cleanLegacyPath(dir)
+	if err != nil {
+		return "", err
+	}
+	if clean != RootDir && !strings.HasPrefix(clean, RootDir+"/") {
 		return "", ErrInvalidDir
 	}
-	parts := strings.Split(dir, "/")
-	for _, p := range parts {
-		if p == "" || p == "." || p == ".." || strings.HasPrefix(p, ".") {
-			return "", ErrInvalidDir
-		}
-	}
-	return strings.Join(parts, "/"), nil
+	return clean, nil
 }
+
+// NormDir 是「空即根」入口：""（或纯空白）→ root，其它交给 CleanDir 严格校验。
+func NormDir(dir string) (string, error) {
+	if strings.TrimSpace(strings.ReplaceAll(dir, "\\", "/")) == "" {
+		return RootDir, nil
+	}
+	return CleanDir(dir)
+}
+
+// FallbackDir 是「非法回退 root」的兜底入口：空或非法路径一律返回 root。
+// 只用于导入 targetDir、folderFor 这类"陈旧客户端传了什么都不能失败"的场景。
+func FallbackDir(dir string) string {
+	clean, err := NormDir(dir)
+	if err != nil {
+		return RootDir
+	}
+	return clean
+}
+
+// IsRootDir 判断是否为顶层容器 root（受保护，不可重命名 / 移动 / 删除）。
+func IsRootDir(d string) bool { return d == RootDir }
 
 // notePath 返回扁平笔记文件的绝对路径（id 需已通过 CleanID）。
 func (s *Store) notePath(id string) string {
@@ -360,13 +389,10 @@ func (s *Store) ReadNote(id string) (*Note, error) {
 }
 
 // CreateNote 在指定目录下新建一篇落盘笔记（雪花 ID 文件名，落到目录顶部）。空内容拒绝落盘。
+// dir 为空 / 目标目录不存在时落到根级（root），**不**自动建目录（陈旧前端不会把已删目录复活）。
 // title 可选：给了非空标题就用它，为空 / 未给时按正文首行前 30 字符回填。
 func (s *Store) CreateNote(dir, content string, tags []string, titleOpt ...string) (*Note, error) {
-	dir = strings.Trim(strings.ReplaceAll(strings.TrimSpace(dir), "\\", "/"), "/")
-	if dir == "" {
-		dir = "inbox"
-	}
-	dirC, err := CleanDir(dir)
+	dirC, err := NormDir(dir)
 	if err != nil {
 		return nil, err
 	}
@@ -382,6 +408,10 @@ func (s *Store) CreateNote(dir, content string, tags []string, titleOpt ...strin
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// 目标目录不存在（例如陈旧前端仍在用已被删掉的目录）：落到根级，不自动建目录
+	if _, ok := s.mf.Folders[dirC]; !ok {
+		dirC = RootDir
+	}
 	if _, err := s.ensureFolderEntryLocked(dirC); err != nil {
 		return nil, err
 	}
@@ -561,7 +591,7 @@ func (s *Store) DeleteNote(id string) (*Note, error) {
 	return n, nil
 }
 
-// RestoreTrash 从回收站恢复到原目录原位置（目录已不存在则回到 inbox 顶部）。
+// RestoreTrash 从回收站恢复到原目录原位置（目录已不存在或记录失效则回到 root 顶部）。
 func (s *Store) RestoreTrash(id string) (*Note, error) {
 	clean, err := CleanID(id)
 	if err != nil {
@@ -595,7 +625,7 @@ func (s *Store) RestoreTrash(id string) (*Note, error) {
 	_ = os.Remove(src)
 	te := s.mf.Trash[clean]
 	delete(s.mf.Trash, clean)
-	dirC, index := "inbox", 0
+	dirC, index := RootDir, 0
 	if te != nil {
 		if validFolderPath(te.Folder) {
 			dirC = te.Folder
@@ -603,7 +633,7 @@ func (s *Store) RestoreTrash(id string) (*Note, error) {
 		index = te.Index
 	}
 	if _, ok := s.mf.Folders[dirC]; !ok {
-		dirC, index = "inbox", 0
+		dirC, index = RootDir, 0
 	}
 	if _, err := s.ensureFolderEntryLocked(dirC); err != nil {
 		return nil, err
@@ -676,7 +706,7 @@ func (s *Store) ListTrash() ([]NoteMeta, error) {
 			continue
 		}
 		n := parseFile(id, raw, info.ModTime())
-		n.Dir = "inbox"
+		n.Dir = RootDir
 		if te := s.mf.Trash[id]; te != nil && validFolderPath(te.Folder) {
 			n.Dir = te.Folder
 		}
@@ -747,7 +777,7 @@ func DaysLeft(deletedAt *time.Time) int {
 
 /* ---------------- walk ---------------- */
 
-// AllDirs 按 manifest 的先序（inbox 先，其次 notes）返回全部目录路径；同一层按自定义顺序。
+// AllDirs 按 manifest 的先序（从 root 开始，第 0 个就是 root）返回全部目录路径；同一层按自定义顺序。
 func (s *Store) AllDirs() []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -770,15 +800,8 @@ func (s *Store) AllDirs() []string {
 			}
 		}
 	}
-	for _, r := range s.mf.Roots {
-		walk(r)
-	}
-	// 兼容：若 Roots 尚未初始化（极旧 manifest），仍保证 inbox / notes 被遍历到
-	if len(s.mf.Roots) == 0 {
-		walk("inbox")
-		walk("notes")
-	}
-	// 保险：理论上所有目录都可达，不可达的也按名字列出
+	walk(RootDir)
+	// 保险：理论上所有目录都在 root 之下可达，不可达的也按名字列出
 	rest := make([]string, 0)
 	for f := range s.mf.Folders {
 		if !visited[f] {

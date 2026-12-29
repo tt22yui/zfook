@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { api } from '../api'
-import { allDirPaths, closeImport, state, toast } from '../state'
+import { allDirPaths, closeImport, displayDir, ROOT_DIR, ROOT_LABEL, state, toast } from '../state'
 import {
   abortUpload,
   beginUpload,
@@ -61,22 +61,28 @@ const uploadDoneCount = computed(() =>
 )
 
 const dirOptions = computed(() => {
-  const list = allDirPaths(state.roots)
-  if (targetDir.value && !list.includes(targetDir.value)) list.push(targetDir.value)
+  const list = [ROOT_DIR, ...allDirPaths(state.roots)]
+  const cur = targetDir.value || ROOT_DIR
+  if (!list.includes(cur)) list.push(cur)
   return list
 })
 
+/** 下拉项展示名：root → 「根目录」，其余是去掉 root/ 前缀的相对路径 */
+function optionLabel(d: string): string {
+  return d === ROOT_DIR ? ROOT_LABEL : displayDir(d)
+}
+
 /**
  * 目标位置说明：
- * - 左上方入口 / 命令面板：默认根目录（与 inbox、notes 平级的顶层），带文件夹的按原文件夹名建顶层目录，
- *   散文件放进顶层「导入」目录；
+ * - 左上方入口 / 命令面板：默认导入到根目录，带文件夹的按原文件夹名在根目录下建目录，
+ *   散文件放进「导入」目录；
  * - 目录右键「导入到此处…」：带入该文件夹。
  */
 const targetNote = computed(() => {
   if (state.importSource === 'context') {
-    return `来自目录右键「导入到此处…」：带入该目录 ${targetDir.value || '根目录'}。`
+    return `来自目录右键「导入到此处…」：带入该目录 ${displayDir(targetDir.value || ROOT_DIR)}。`
   }
-  return '默认导入到根目录（与 inbox、notes 平级）：带文件夹的按原文件夹名建顶层目录，散文件放进顶层「导入」目录。'
+  return '默认导入到根目录：带文件夹的按原文件夹名在根目录下建目录，散文件放进「导入」目录。'
 })
 
 /* ---------------- 选文件 ---------------- */
@@ -205,7 +211,8 @@ function resetAll() {
 function onOpen() {
   resetAll()
   setDialogOpen(true)
-  targetDir.value = state.importDir || ''
+  // 目标目录：'root' 或空都表示根目录
+  targetDir.value = state.importDir || ROOT_DIR
 }
 
 watch(
@@ -249,7 +256,7 @@ async function startImport() {
     return
   }
   errMsg.value = ''
-  const dir = targetDir.value || '' // '' = 根目录（顶层）
+  const dir = targetDir.value || ROOT_DIR // '' 与 'root' 都表示根目录
   const names = picked.value.map((p) => p.path)
   const payload = [...picked.value, ...assets.value].map((p) => ({ path: p.path, file: p.file }))
   beginUpload(picked.value.length, dir, names)
@@ -307,8 +314,7 @@ async function startImport() {
           <div class="imp-target-row">
             <span class="imp-target-lab">导入到</span>
             <select id="impTarget" v-model="targetDir" class="imp-select imp-target-select" aria-label="导入到目录">
-              <option value="">根目录（顶层）</option>
-              <option v-for="d in dirOptions" :key="d" :value="d">{{ d }}</option>
+              <option v-for="d in dirOptions" :key="d" :value="d">{{ optionLabel(d) }}</option>
             </select>
           </div>
           <span class="imp-target-note" id="impTargetNote">{{ targetNote }}</span>

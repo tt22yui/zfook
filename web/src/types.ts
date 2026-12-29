@@ -1,6 +1,6 @@
 export interface NoteMeta {
   id: string
-  /** manifest 里所属的目录路径，如 inbox / notes/技术 */
+  /** manifest 里所属的目录路径：'root'（根级）或 'root/xxx' / 'root/xxx/yyy' */
   dir: string
   title: string
   tags: string[]
@@ -26,6 +26,7 @@ export interface Note {
 }
 
 export interface TreeNode {
+  /** 完整路径：'root' 或 'root/xxx'；root 这一行不渲染 */
   path: string
   name: string
   total: number
@@ -33,6 +34,14 @@ export interface TreeNode {
   color?: string
   dirs: TreeNode[]
   notes: NoteMeta[]
+}
+
+/**
+ * GET /api/tree 响应：整棵树是单个 root 节点。
+ * 前端拆成 state.roots = root.dirs（可见顶层目录）与 state.rootNotes = root.notes（根级笔记）。
+ */
+export interface TreeResponse {
+  root: TreeNode
 }
 
 export interface TrashItem extends NoteMeta {
