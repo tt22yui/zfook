@@ -972,7 +972,9 @@ async function main() {
 
   console.log('\n[8] 回收站：删除 / 恢复 / 彻底删除');
   await resetAndOpen(page, noteId, '回收测试\n');
-  await page.click('#deleteBtn');
+  await page.click(`.tree-note[data-id="${noteId}"]`, { button: 'right' });
+  await page.waitForTimeout(150);
+  await page.click('#noteCtx [data-act="delete"]');
   await page.waitForTimeout(1400);
   let trash = (await apiGet(page, '/api/trash')).body.items;
   check('删除后进回收站', trash.some((t) => t.id === noteId), trash);
@@ -1058,7 +1060,9 @@ async function main() {
   await uiPut(page, { theme: 'dark', autosaveMin: 5, collapsed: {}, selected: neighbor.cur, dir: delDir, tag: null });
   await page.reload({ waitUntil: 'networkidle' });
   await page.waitForTimeout(700);
-  await page.click('#deleteBtn');
+  await page.click(`.tree-note[data-id="${neighbor.cur}"]`, { button: 'right' });
+  await page.waitForTimeout(150);
+  await page.click('#noteCtx [data-act="delete"]');
   // 删除当前笔记 → 树重绘 + 自动打开同目录相邻笔记（api.getNote）。
   // 注意：要等「相邻那篇」变成 aria-current，而不是等到「树里有一行 aria-current」——
   // 后者在删除完成前就成立（那时还是被删的那篇），等于没等。
@@ -1265,9 +1269,24 @@ async function main() {
   );
 
   await resetAndOpen(page, noteId, '移动测试\n');
+  const dirPickInfo = await page.evaluate(() => {
+    const el = document.querySelector('#dirPick');
+    return {
+      tag: el?.tagName || '',
+      hasChev: !!el?.querySelector('use[href="#i-chev"]'),
+      text: (el?.textContent || '').trim(),
+    };
+  });
   await page.click('#dirPick');
   await page.waitForTimeout(300);
-  await page.click('#dirPop .pop-item[data-dir="root/inbox/测试目录/子"]');
+  const dirPickNoPop = await page.evaluate(() => !document.querySelector('#dirPop'));
+  check(
+    '元信息行目录路径为纯展示（不可点击、不弹移动弹层）',
+    dirPickInfo.tag === 'SPAN' && !dirPickInfo.hasChev && dirPickNoPop && dirPickInfo.text.includes('inbox'),
+    { dirPickInfo, dirPickNoPop }
+  );
+  // 移动笔记改由目录树拖拽完成
+  await synthDrag(page, `.tree-note[data-id="${noteId}"]`, '.tree-dir[data-dir="root/inbox/测试目录/子"]', 'into');
   await page.waitForTimeout(800);
   const stSame = await page.evaluate(async (id) => (await fetch('/api/notes/' + id)).status, noteId);
   const movedNote = await page.evaluate(async (id) => (await fetch('/api/notes/' + id)).json(), noteId);
@@ -1379,253 +1398,47 @@ async function main() {
   );
   check('笔记拖进空目录仍然生效', droppedDir === 'root/inbox/空拖目录', droppedDir);
 
-  console.log('\n[10d] 目录多色（右键菜单内嵌色点 + 自定义 hex + 应用到子目录 + 清除）');
+  console.log('\n[10d] 目录颜色标签已移除（右键菜单精简 / 树节点无颜色）');
   {
-    const colorBase = 'root/inbox/颜色测试';
-    const colorChild = 'root/inbox/颜色测试/子目录';
-    await page.evaluate(async (child) => {
-      await fetch('/api/dirs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: child }) });
-    }, colorChild);
+    const colorTestDir = 'root/inbox/颜色测试';
+    await page.evaluate(async (p) => {
+      await fetch('/api/dirs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: p }) });
+    }, colorTestDir);
     await page.reload({ waitUntil: 'networkidle' });
     await page.waitForTimeout(600);
-    const colorRow = `.tree-dir[data-dir="${colorBase}"]`;
-    const childRow = `.tree-dir[data-dir="${colorChild}"]`;
-    await page.click(colorRow, { button: 'right' });
+    await page.click(`.tree-dir[data-dir="${colorTestDir}"]`, { button: 'right' });
     await page.waitForTimeout(200);
-    const menuColor = await page.evaluate(() => ({
-      swatches: document.querySelectorAll('#noteCtx [data-act="color"] [data-color]').length,
-      hasCustom: !!document.querySelector('#noteCtx [data-act="color-custom"]'),
-      hasSub: !!document.querySelector('#noteCtx [data-dir-color-sub]'),
-      hasClear: !!document.querySelector('#noteCtx [data-act="color-clear"]'),
-    }));
-    check(
-      '目录右键菜单含 10 个预设色点 / 自定义 / 应用到子目录 / 清除',
-      menuColor.swatches === 10 && menuColor.hasCustom && menuColor.hasSub && menuColor.hasClear,
-      menuColor
-    );
-    await page.click('#noteCtx [data-act="color"] [data-color="#C8A25A"]');
-    await page.waitForTimeout(500);
-    const pickedInfo = await page.evaluate(async (p) => {
-      const tree = await (await fetch('/api/tree')).json();
-      const find = (list) => {
-        for (const n of list) {
-          if (n.path === p) return n;
-          const h = find(n.dirs);
-          if (h) return h;
-        }
-        return null;
-      };
-      const node = find(tree.root.dirs);
-      const row = document.querySelector(`.tree-dir[data-dir="${p}"]`);
-      const cs = row ? getComputedStyle(row, '::before') : null;
+    const menuNoColor = await page.evaluate(() => {
+      const m = document.querySelector('#noteCtx');
+      const row = document.querySelector('.tree-dir[data-dir="root/inbox/颜色测试"]');
       return {
-        apiColor: node?.color || '',
+        acts: [...(m?.querySelectorAll('.ctx-item') || [])].map((b) => b.dataset.act),
+        swatches: document.querySelectorAll(
+          '#noteCtx [data-act="color"], #noteCtx [data-color], #noteCtx [data-dir-color-hex], #noteCtx [data-dir-color-sub]'
+        ).length,
         rowColor: row?.dataset.color || '',
         hasColor: !!row && row.classList.contains('has-color'),
-        pressed: document.querySelector('#noteCtx [data-color="#C8A25A"]')?.getAttribute('aria-pressed'),
-        menuOpen: !!document.querySelector('#noteCtx'),
-        bar: cs ? (cs.content === 'none' ? 'none' : cs.width) : '',
-      };
-    }, colorBase);
-    check(
-      '点色点立即生效并持久化到后端，菜单保持打开、选中环显示、左侧出现 3px 色条',
-      pickedInfo.apiColor === '#c8a25a' &&
-        pickedInfo.rowColor === '#c8a25a' &&
-        pickedInfo.hasColor &&
-        pickedInfo.pressed === 'true' &&
-        pickedInfo.menuOpen &&
-        pickedInfo.bar === '3px',
-      pickedInfo
-    );
-    await page.keyboard.press('Escape');
-    await page.waitForTimeout(150);
-    await page.reload({ waitUntil: 'networkidle' });
-    await page.waitForTimeout(600);
-    const persisted = await page.evaluate((p) => {
-      const row = document.querySelector(`.tree-dir[data-dir="${p}"]`);
-      return { color: row?.dataset.color || '', has: !!row && row.classList.contains('has-color') };
-    }, colorBase);
-    check('目录颜色刷新后仍然保留', persisted.color === '#c8a25a' && persisted.has, persisted);
-
-    // 应用到子目录（勾选后选色带 recursive）
-    await page.click(colorRow, { button: 'right' });
-    await page.waitForTimeout(150);
-    await page.locator('#noteCtx [data-dir-color-sub]').check();
-    await page.click('#noteCtx [data-act="color"] [data-color="#6FA9A4"]');
-    await page.waitForTimeout(500);
-    const recInfo = await page.evaluate(async ({ base, child }) => {
-      const tree = await (await fetch('/api/tree')).json();
-      const find = (list, p) => {
-        for (const n of list) {
-          if (n.path === p) return n;
-          const h = find(n.dirs, p);
-          if (h) return h;
-        }
-        return null;
-      };
-      const bar = (sel) => {
-        const row = document.querySelector(sel);
-        if (!row) return '';
-        const cs = getComputedStyle(row, '::before');
-        return cs.content === 'none' ? 'none' : cs.width;
-      };
-      return {
-        base: find(tree.root.dirs, base)?.color || '',
-        child: find(tree.root.dirs, child)?.color || '',
-        childRow: document.querySelector(`.tree-dir[data-dir="${child}"]`)?.dataset.color || '',
-        baseBar: bar(`.tree-dir[data-dir="${base}"]`),
-        childBar: bar(`.tree-dir[data-dir="${child}"]`),
-      };
-    }, { base: colorBase, child: colorChild });
-    check(
-      '勾选「应用到子目录」后同色覆盖整棵子树，父子行都有色条',
-      recInfo.base === '#6fa9a4' && recInfo.child === '#6fa9a4' && recInfo.childRow === '#6fa9a4' && recInfo.baseBar === '3px' && recInfo.childBar === '3px',
-      recInfo
-    );
-
-    // 自定义 hex：非法行内提示不生效
-    await page.click('#noteCtx [data-act="color-custom"]');
-    await page.waitForTimeout(150);
-    await page.fill('#noteCtx [data-dir-color-hex]', '#12');
-    await page.locator('#noteCtx [data-dir-color-hex]').press('Enter');
-    await page.waitForTimeout(250);
-    const badHex = await page.evaluate(() => ({
-      err: document.querySelector('#noteCtx .ctx-hex-err')?.textContent || '',
-      color: document.querySelector('.tree-dir[data-dir="root/inbox/颜色测试"]')?.dataset.color || '',
-    }));
-    check('自定义 hex 非法时给出行内提示且不生效', badHex.err.includes('#RGB') && badHex.color === '#6fa9a4', badHex);
-    // 合法 #RGB 归一为小写 #rrggbb（复选仍勾选 → 也应用到子目录）
-    await page.fill('#noteCtx [data-dir-color-hex]', '#ABC');
-    await page.locator('#noteCtx [data-dir-color-hex]').press('Enter');
-    await page.waitForTimeout(500);
-    const goodHex = await page.evaluate(async ({ base, child }) => {
-      const tree = await (await fetch('/api/tree')).json();
-      const find = (list, p) => {
-        for (const n of list) {
-          if (n.path === p) return n;
-          const h = find(n.dirs, p);
-          if (h) return h;
-        }
-        return null;
-      };
-      return {
-        base: find(tree.root.dirs, base)?.color || '',
-        child: find(tree.root.dirs, child)?.color || '',
-        row: document.querySelector(`.tree-dir[data-dir="${base}"]`)?.dataset.color || '',
-      };
-    }, { base: colorBase, child: colorChild });
-    check(
-      '自定义 hex 合法时生效并归一为 #rrggbb（带应用到子目录）',
-      goodHex.base === '#aabbcc' && goodHex.child === '#aabbcc' && goodHex.row === '#aabbcc',
-      goodHex
-    );
-
-    // 清除颜色（带 recursive）
-    await page.click('#noteCtx [data-act="color-clear"]');
-    await page.waitForTimeout(500);
-    const cleared = await page.evaluate(async ({ base, child }) => {
-      const tree = await (await fetch('/api/tree')).json();
-      const find = (list, p) => {
-        for (const n of list) {
-          if (n.path === p) return n;
-          const h = find(n.dirs, p);
-          if (h) return h;
-        }
-        return null;
-      };
-      return {
-        base: find(tree.root.dirs, base)?.color || '',
-        child: find(tree.root.dirs, child)?.color || '',
-        hasColor: !!document.querySelector(`.tree-dir[data-dir="${base}"]`)?.classList.contains('has-color'),
-      };
-    }, { base: colorBase, child: colorChild });
-    check('清除颜色（带应用到子目录）清空父子颜色并移除色条', cleared.base === '' && cleared.child === '' && !cleared.hasColor, cleared);
-    await page.keyboard.press('Escape');
-    await page.waitForTimeout(150);
-
-    // 重新打开菜单：应用到子目录默认不勾选；父设色（非递归）子目录不继承显示
-    await page.click(colorRow, { button: 'right' });
-    await page.waitForTimeout(150);
-    const subUnchecked = await page.evaluate(() => document.querySelector('#noteCtx [data-dir-color-sub]')?.checked === false);
-    check('重新打开目录菜单：应用到子目录默认不勾选（之前勾选不粘连）', subUnchecked);
-    await page.click('#noteCtx [data-act="color"] [data-color="#C98A76"]');
-    await page.waitForTimeout(500);
-    const noInherit = await page.evaluate(async ({ base, child }) => {
-      const tree = await (await fetch('/api/tree')).json();
-      const find = (list, p) => {
-        for (const n of list) {
-          if (n.path === p) return n;
-          const h = find(n.dirs, p);
-          if (h) return h;
-        }
-        return null;
-      };
-      const childRow = document.querySelector(`.tree-dir[data-dir="${child}"]`);
-      return {
-        base: find(tree.root.dirs, base)?.color || '',
-        child: find(tree.root.dirs, child)?.color || '',
-        childHas: !!childRow && childRow.classList.contains('has-color'),
-      };
-    }, { base: colorBase, child: colorChild });
-    check('子目录不继承父色显示（父设色后子目录仍无颜色）', noInherit.base === '#c98a76' && noInherit.child === '' && !noInherit.childHas, noInherit);
-
-    // 普通目录可设色：染图标且画左侧色条（旧模型的「根目录」特例已随 hidden root 移除）
-    await page.keyboard.press('Escape');
-    await page.waitForTimeout(150);
-    await page.click('.tree-dir[data-dir="root/inbox"]', { button: 'right' });
-    await page.waitForTimeout(150);
-    await page.click('#noteCtx [data-act="color"] [data-color="#7C8FC4"]');
-    await page.waitForTimeout(500);
-    const rootCol = await page.evaluate(async () => {
-      const tree = await (await fetch('/api/tree')).json();
-      const inbox = tree.root.dirs.find((r) => r.path === 'root/inbox');
-      const row = document.querySelector('.tree-dir[data-dir="root/inbox"]');
-      const cs = getComputedStyle(row, '::before');
-      return {
-        api: inbox?.color || '',
-        row: row.dataset.color || '',
-        root: row.classList.contains('is-root'),
-        hasColor: row.classList.contains('has-color'),
-        bar: cs.content === 'none' ? 'none' : cs.width,
       };
     });
     check(
-      '普通目录设色：染图标并画左侧色条，无 is-root 标记',
-      rootCol.api === '#7c8fc4' && rootCol.row === '#7c8fc4' && !rootCol.root && rootCol.hasColor && rootCol.bar === '3px',
-      rootCol
+      '目录右键只剩新建子目录 / 重命名 / 删除（颜色区已移除）',
+      menuNoColor.acts.join(',') === 'new-subdir,rename,delete' && menuNoColor.swatches === 0,
+      menuNoColor
     );
-
-    // 重命名保留颜色
+    check('目录树节点不再带颜色属性 / has-color 类', menuNoColor.rowColor === '' && !menuNoColor.hasColor, menuNoColor);
+    const apiColor = await page.evaluate(async () => {
+      const t = await (await fetch('/api/tree')).json();
+      const walk = (list) => (list || []).some((n) => 'color' in n || walk(n.dirs));
+      return walk(t.root?.dirs);
+    });
+    check('目录树接口不再返回 color 字段', apiColor === false, apiColor);
     await page.keyboard.press('Escape');
     await page.waitForTimeout(150);
-    await page.click(colorRow, { button: 'right' });
-    await page.waitForTimeout(150);
-    await page.click('#noteCtx [data-act="rename"]');
-    await page.waitForTimeout(200);
-    await page.fill('[data-rename]', '颜色改名');
-    await page.locator('[data-rename]').press('Enter');
-    await waitUntil(async () => (await page.locator('.tree-dir[data-dir="root/inbox/颜色改名"]').count()) === 1);
-    const renamedColor = await page.evaluate(() => document.querySelector('.tree-dir[data-dir="root/inbox/颜色改名"]')?.dataset.color || '');
-    check('目录重命名后颜色保留', renamedColor === '#c98a76', renamedColor);
-
-    // 移动后颜色跟随新路径
-    await page.evaluate(async () => {
-      await fetch('/api/dirs/move', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: 'root/inbox/颜色改名', parent: 'root/notes', index: 0 }) });
-    });
+    await page.evaluate(async (p) => {
+      await fetch('/api/dirs/' + p.split('/').map(encodeURIComponent).join('/'), { method: 'DELETE' });
+    }, colorTestDir);
     await page.reload({ waitUntil: 'networkidle' });
-    await page.waitForTimeout(600);
-    const movedColor = await page.evaluate(() => document.querySelector('.tree-dir[data-dir="root/notes/颜色改名"]')?.dataset.color || '');
-    check('目录移动后颜色保留', movedColor === '#c98a76', movedColor);
-
-    // 清理颜色测试数据
-    await page.evaluate(async () => {
-      await fetch('/api/dirs/root/inbox', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ color: '' }) });
-      const enc = (p) => p.split('/').map(encodeURIComponent).join('/');
-      await fetch('/api/dirs/' + enc('root/notes/颜色改名/子目录'), { method: 'DELETE' });
-      await fetch('/api/dirs/' + enc('root/notes/颜色改名'), { method: 'DELETE' });
-    });
-    await page.reload({ waitUntil: 'networkidle' });
-    await page.waitForTimeout(500);
+    await page.waitForTimeout(400);
   }
 
   console.log('\n[10e] 目录行点击=选中+开合 + caret 只开合 + 拖动阈值 / 抑制误触 / drop 后展开');
@@ -2344,28 +2157,31 @@ async function main() {
   const expBtn = await page.evaluate(() => {
     const b = document.querySelector('#exportBtn');
     if (!b) return null;
-    const box = b.closest('#noteActions');
+    const box = b.closest('.rail-top');
+    const imp = document.querySelector('#importBtn');
     return {
-      inNoteActions: !!box,
-      isFirst: !!box && box.firstElementChild === b,
+      inRailTop: !!box,
+      besideImport: !!box && !!imp && b.nextElementSibling === imp,
       title: b.getAttribute('title'),
       aria: b.getAttribute('aria-label'),
       haspopup: b.getAttribute('aria-haspopup'),
       expanded: b.getAttribute('aria-expanded'),
       icon: b.querySelector('use')?.getAttribute('href'),
       open: b.classList.contains('is-open'),
+      disabled: b.disabled,
     };
   });
   check(
-    '导出按钮：在 #noteActions 首位，title/aria-label 为「导出」，图标 #i-download，默认收起',
+    '导出按钮：在侧栏导入按钮旁，title 为「导出 Markdown / PDF」、aria-label 为「导出」，图标 #i-download，默认收起',
     !!expBtn &&
-      expBtn.inNoteActions &&
-      expBtn.isFirst &&
-      expBtn.title === '导出' &&
+      expBtn.inRailTop &&
+      expBtn.besideImport &&
+      expBtn.title === '导出 Markdown / PDF' &&
       expBtn.aria === '导出' &&
       expBtn.haspopup === 'menu' &&
       expBtn.expanded === 'false' &&
       !expBtn.open &&
+      !expBtn.disabled &&
       expBtn.icon === '#i-download',
     expBtn
   );
@@ -2404,8 +2220,11 @@ async function main() {
     expMenu
   );
   check(
-    '导出菜单：PDF 项副标题说明后台生成，底部说明「后台生成 + 文件名用笔记标题」',
-    /后台生成/.test(expMenu.pdfSub || '') && /后台生成/.test(expMenu.foot || '') && /文件名用笔记标题/.test(expMenu.foot || ''),
+    '导出菜单：Markdown 项说明图片内嵌、PDF 项说明后台生成含图片，底部说明文件名用笔记标题',
+    /后台生成/.test(expMenu.pdfSub || '') &&
+      /含图片/.test(expMenu.pdfSub || '') &&
+      /文件名用笔记标题/.test(expMenu.foot || '') &&
+      /图片一并导出/.test(expMenu.foot || ''),
     { pdfSub: expMenu.pdfSub, foot: expMenu.foot }
   );
 
@@ -2440,6 +2259,42 @@ async function main() {
   check('导出 MD：内容 === 笔记 Markdown 原文', mdBody === mdSaved, { mdBody, mdSaved });
   check('导出 MD：toast 提示已导出', mdToast.includes('已导出') && mdToast.includes('项目复盘 · 2026.md'), mdToast);
   check('导出 MD：菜单已关闭', await page.evaluate(() => !document.querySelector('#exportMenu')));
+
+  // 导出 MD 含图片：本地附件图片转成 data: URI 内嵌（单文件离线也能看图）
+  const imgNoteId = await page.evaluate(async () => {
+    const png = Uint8Array.from(
+      atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='),
+      (c) => c.charCodeAt(0)
+    );
+    const fd = new FormData();
+    fd.append('file', new Blob([png], { type: 'image/png' }), 'dot.png');
+    const up = await (await fetch('/api/upload', { method: 'POST', body: fd })).json();
+    const r = await fetch('/api/notes', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dir: 'root/inbox', content: '# 图片导出\n\n![点](' + up.url + ')\n', tags: [] }),
+    });
+    return (await r.json()).id;
+  });
+  await page.reload({ waitUntil: 'networkidle' });
+  await page.waitForTimeout(500);
+  await page.click(`.tree-note[data-id="${imgNoteId}"]`);
+  await page.waitForTimeout(600);
+  await page.click('#exportBtn');
+  await page.waitForTimeout(200);
+  const [imgMdDownload] = await Promise.all([
+    page.waitForEvent('download'),
+    page.click('#exportMenu [data-export="md"]'),
+  ]);
+  const imgMd = fs.readFileSync(await imgMdDownload.path(), 'utf8');
+  check(
+    '导出 MD 含图片：图片已转成 data:image/png;base64 内嵌',
+    imgMd.includes('data:image/png;base64,') && !imgMd.includes('/attachments/'),
+    imgMd.slice(0, 160)
+  );
+  await page.evaluate(async (id) => fetch('/api/notes/' + id, { method: 'DELETE' }), imgNoteId);
+  await page.reload({ waitUntil: 'networkidle' });
+  await page.waitForTimeout(400);
 
   // PDF 导出：由后台生成（POST /api/export/pdf），前端拿 Blob 直接下载，不走 window.print
   await page.evaluate(() => {
@@ -2532,6 +2387,9 @@ async function main() {
   // 390px 窄屏：菜单靠右对齐且不溢出视口
   await page.setViewportSize({ width: 390, height: 780 });
   await page.waitForTimeout(300);
+  // 窄屏导出按钮在侧栏里：先拉开侧栏抽屉再点导出
+  await page.click('#railToggle');
+  await page.waitForTimeout(300);
   await page.click('#exportBtn');
   await page.waitForTimeout(250);
   const narrow = await page.evaluate(() => {
@@ -2548,6 +2406,8 @@ async function main() {
   check('390px 窄屏：导出菜单靠右且不超出视口', !narrow.missing && narrow.inView && narrow.right <= 390, narrow);
   await page.keyboard.press('Escape');
   await page.waitForTimeout(200);
+  await page.click('#rail .rail-close');
+  await page.waitForTimeout(200);
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.waitForTimeout(300);
 
@@ -2557,11 +2417,11 @@ async function main() {
   await page.click('#setTrash');
   await page.waitForTimeout(600);
   check(
-    '回收站视图下导出按钮隐藏',
+    '回收站视图下导出按钮不可用（无笔记时禁用）',
     await page.evaluate(() => {
       const b = document.querySelector('#exportBtn');
       if (!b) return true;
-      return b.offsetParent === null;
+      return b.offsetParent === null || b.disabled === true;
     })
   );
   await page.click('#trashBack');
@@ -2610,7 +2470,7 @@ async function main() {
     kind: document.querySelector('#noteCtx')?.dataset.kind,
     acts: [...document.querySelectorAll('#noteCtx .ctx-item')].map((b) => b.dataset.act),
   }));
-  check('目录右键菜单：新建子目录 / 重命名 / 导入到此处 / 删除', dirMenu.kind === 'dir' && dirMenu.acts.join(',') === 'new-subdir,rename,import,delete', dirMenu);
+  check('目录右键菜单：新建子目录 / 重命名 / 删除（不再有导入入口）', dirMenu.kind === 'dir' && dirMenu.acts.join(',') === 'new-subdir,rename,delete', dirMenu);
   await page.click('#noteCtx [data-act="rename"]');
   await page.waitForTimeout(200);
   const renameBox = await page.evaluate(() => {
@@ -2702,7 +2562,7 @@ async function main() {
 
   // 选区在编辑器外面时不误清
   const outsideSel = await page.evaluate(() => {
-    const hint = document.querySelector('.editor-hint');
+    const hint = document.querySelector('.meta-row');
     if (!hint) return { missing: true };
     const r = document.createRange();
     r.selectNodeContents(hint);
@@ -2952,14 +2812,16 @@ async function main() {
     const preBox = await page.locator('#edVditor .vditor-ir pre.vditor-reset').boundingBox();
     await page.mouse.move(preBox.x + preBox.width / 2, preBox.y + 40);
     await page.waitForTimeout(300);
-    const hint = await page.evaluate(() => {
-      const h = document.querySelector('.ed-lock-hint');
-      return { show: !!h, text: h?.textContent || '', opacity: h ? getComputedStyle(h).opacity : '0', extraBtn: !!document.querySelector('#lockEditBtn') };
-    });
-    check('锁定态 hover 正文出现极淡「点击编辑」提示，无其他常驻 UI', hint.show && hint.text.trim() === '点击编辑' && Number(hint.opacity) > 0 && !hint.extraBtn, hint);
-    await page.mouse.move(8, 8);
-    await page.waitForTimeout(250);
-    check('鼠标移出正文后提示消失（零常驻 UI）', await page.evaluate(() => !document.querySelector('.ed-lock-hint')));
+    const hint = await page.evaluate(() => ({
+      show: !!document.querySelector('.ed-lock-hint'),
+      extraBtn: !!document.querySelector('#lockEditBtn'),
+      bottomHint: !!document.querySelector('.editor-hint'),
+    }));
+    check(
+      '锁定态 hover 正文不再出现「点击编辑」跟随提示，编辑器底部也无快捷键提示条',
+      !hint.show && !hint.extraBtn && !hint.bottomHint,
+      hint
+    );
 
     const tapPos = await page.evaluate(() => {
       const pre = document.querySelector('#edVditor .vditor-ir pre.vditor-reset');
@@ -3400,11 +3262,14 @@ async function main() {
     );
     await waitUntil(async () => (await btnPhase()).state === 'done', 20000, 40);
     const doneBtn = await btnPhase();
-    const doneBubble = ((await page.locator('#impBubble').textContent()) || '').trim();
+    const doneToast = await page.evaluate(() => ({
+      text: (document.querySelector('#toast')?.innerText || '').replace(/\s+/g, ' ').trim(),
+      show: !!document.querySelector('#toast')?.classList.contains('show'),
+    }));
     check(
-      '后台完成：按钮变完成态（data-state=done / 方案 B）+ 气泡「导入完成 · 目录已自动刷新」',
-      doneBtn.state === 'done' && doneBtn.variant === 'B' && doneBubble.includes('导入完成 · 目录已自动刷新'),
-      { doneBtn, doneBubble }
+      '后台完成：按钮变完成态（data-state=done / 方案 B）+ 底部 Toast「导入完成 · 目录已自动刷新」',
+      doneBtn.state === 'done' && doneBtn.variant === 'B' && doneToast.text.includes('导入完成 · 目录已自动刷新'),
+      { doneBtn, doneToast }
     );
     const treeAuto = await waitUntil(
       async () =>
@@ -3530,22 +3395,15 @@ async function main() {
     );
     await waitUntil(async () => (await btnPhase()).phase === 'idle', 4000);
 
-    // 目录右键「导入到此处…」入口：默认带入该目录并取消
+    // 目录右键不再提供「导入到此处…」入口（导入统一从侧栏导入按钮 / 命令面板进入）
     await page.click('.tree-dir[data-dir="root/inbox"]', { button: 'right' });
     await page.waitForTimeout(150);
-    await page.click('#noteCtx [data-act="import"]');
-    await page.waitForTimeout(250);
-    check('目录右键入口打开导入弹窗', await page.locator('#importOverlay.open').isVisible());
-    const ctxNote = (await page.locator('#impTargetNote').innerText()).trim();
-    const ctxDirVal = await page.locator('#impTarget').inputValue();
-    check(
-      '右键入口默认导入到该文件夹（弹窗标注「来自目录右键」）',
-      ctxDirVal === 'root/inbox' && ctxNote.includes('导入到此处') && ctxNote.includes('带入该目录 inbox'),
-      { ctxDirVal, ctxNote }
+    const ctxActs = await page.evaluate(() =>
+      [...document.querySelectorAll('#noteCtx .ctx-item')].map((b) => b.dataset.act)
     );
-    await page.click('#importDlg .imp-foot .plain-btn:not(.primary)');
+    check('目录右键不再提供导入入口', !ctxActs.includes('import'), ctxActs);
+    await page.keyboard.press('Escape');
     await page.waitForTimeout(150);
-    check('取消后导入弹窗关闭', !(await page.locator('#importOverlay.open').isVisible()));
     fs.rmSync(impDir, { recursive: true, force: true });
   }
 
@@ -3723,13 +3581,21 @@ async function main() {
     // 进入后台
     await waitUntil(async () => (await btnPhase()).phase === 'bg', 8000, 30);
     const bgState = await btnPhase();
-    const bgBubble = ((await page.locator('#impBubble').textContent()) || '').trim();
+    const bgToast = await page.evaluate(() => ({
+      text: (document.querySelector('#toast')?.innerText || '').replace(/\s+/g, ' ').trim(),
+      hasAct: !!document.querySelector('#toastAct'),
+      show: !!document.querySelector('#toast')?.classList.contains('show'),
+    }));
     check(
       '按钮进入后台导入中态（data-state=bg / 方案 B 进度环 + 呼吸箭头）',
       bgState.state === 'bg' && bgState.variant === 'B' && bgState.title.includes('后台导入中'),
       bgState
     );
-    check('转入后台气泡「已转入后台，在这里查看」', bgBubble.includes('已转入后台，在这里查看'), bgBubble);
+    check(
+      '转入后台统一底部 Toast「导入任务已转入后台。」（带查看动作）',
+      bgToast.text.includes('导入任务已转入后台。') && bgToast.hasAct,
+      bgToast
+    );
     const btnVisual = await page.evaluate(() => {
       const btn = document.querySelector('#importBtn');
       const ring = btn.querySelector('.imp-ring');
@@ -3774,17 +3640,20 @@ async function main() {
     await page.waitForTimeout(260);
     check('再点导入按钮收起小面板', (await page.evaluate(() => getComputedStyle(document.querySelector('#impPanel')).visibility)) === 'hidden');
 
-    // 互斥（前端）：后台任务期间目录右键「导入到此处…」被挡下，不会开启新导入、不替换当前任务
+    // 互斥（前端）：后台任务期间从命令面板再发起导入会被挡下，不会开启新导入、不替换当前任务
     const jobBefore = await page.evaluate(() => localStorage.getItem('zfook.import.job') || '');
-    await page.click('.tree-dir[data-dir="root/inbox"]', { button: 'right' });
-    await page.waitForTimeout(180);
-    await page.click('#noteCtx [data-act="import"]');
-    await page.waitForTimeout(260);
+    await page.keyboard.press('Control+k');
+    await page.waitForTimeout(250);
+    await page.keyboard.type('导入笔记');
+    await page.waitForTimeout(350);
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(300);
     const blockInfo = await page.evaluate(() => ({
       dialogOpen: !!document.querySelector('#importOverlay.open'),
       attn: document.querySelector('#importBtn').classList.contains('attn'),
       job: localStorage.getItem('zfook.import.job') || '',
       phase: document.querySelector('#importBtn').dataset.phase,
+      toast: (document.querySelector('#toast')?.innerText || '').replace(/\s+/g, ' ').trim(),
     }));
     check(
       '互斥：已有后台导入任务时任何入口都不得开启新导入（toast + 按钮脉冲 + 任务不被替换）',
@@ -3793,6 +3662,7 @@ async function main() {
         blockInfo.job === jobBefore &&
         blockInfo.job.length > 0 &&
         blockInfo.phase === 'bg' &&
+        blockInfo.toast.includes('已有后台导入任务在进行中') &&
         (await toastText()).includes('已有后台导入任务在进行中，同一时间只支持一个'),
       { blockInfo, toast: await toastText(), jobBefore }
     );
