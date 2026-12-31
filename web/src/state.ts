@@ -31,6 +31,7 @@ const DEFAULT_PREFS: Prefs = {
   collapsed: {},
   selected: null,
   dir: ROOT_DIR,
+  railCollapsed: false,
 }
 
 export const state = reactive({
@@ -57,6 +58,13 @@ export const state = reactive({
   /** 编辑器当前是否处于静默锁定（只读）态：由 Editor.vue 同步，顶栏据此把「已保存」显示成「只读」 */
   editorLocked: false,
   railOpen: false,
+  /** 拖拽落位后的短暂高亮 key（'n:<id>' / 'd:<path>'）：落位动画用 */
+  movedKey: '',
+  movedAt: 0,
+  /** 正在播放删除过渡动画的树行 key（'n:<id>' / 'd:<path>'） */
+  leavingKeys: {} as Record<string, boolean>,
+  /** 当前笔记被删除时的编辑区淡出态 */
+  editorLeaving: false,
   railSearch: '',
   docVersion: 0,
   toast: { show: false, msg: '', action: '', fn: null as null | (() => void) },
@@ -65,13 +73,8 @@ export const state = reactive({
   aboutOpen: false,
   paletteOpen: false,
   importOpen: false,
-  importDir: '',
-  /**
-   * 导入入口来源：top = 顶部入口（侧栏导入按钮 / 命令面板），固定导到根目录 root；
-   * context = 目录右键「导入到此处…」，带入该目录。弹窗据此给出不同的目标目录说明。
-   */
-  importSource: 'top' as 'top' | 'context',
-  dirPopOpen: false,
+  /** 正在清理未引用图片（设置里「手动清理」按钮的 loading 态） */
+  cleaningAttachments: false,
   dirInputNonce: 0,
   printHTML: '',
   ctxMenu: {
@@ -84,10 +87,19 @@ export const state = reactive({
     title: '',
     path: '',
     isRoot: false,
-    /** 目录右键菜单：当前目录颜色（空 = 默认色） */
-    color: '',
-    /** 目录右键菜单：「应用到子目录」复选框状态 */
-    dirRecursive: false,
+  },
+  /** 编辑器内右键菜单（超链接 / 图片 / 表格等）：由 Editor.vue 直接管理 */
+  edMenu: {
+    show: false,
+    x: 0,
+    y: 0,
+    kind: '' as '' | 'link' | 'image' | 'table',
+    href: '',
+    src: '',
+    alt: '',
+    /** 表格右键时命中的单元格（行/列号 0 起，含 thead 行） */
+    row: -1,
+    col: -1,
   },
   version: '0.2.8',
 })
@@ -565,9 +577,61 @@ export function allDirPaths(roots: TreeNode[] = state.roots): string[] {
   return out
 }
 
+/** 折叠目录时连同所有子目录一并折叠（展开父级后子级仍保持折叠态，不会整棵子树突然弹开） */
+function collapseSubtree(node: TreeNode) {
+  for (const d of node.dirs) {
+    state.prefs.collapsed[d.path] = true
+    collapseSubtree(d)
+  }
+}
+
 export function toggleDir(path: string) {
-  state.prefs.collapsed[path] = !state.prefs.collapsed[path]
+  const next = !state.prefs.collapsed[path]
+  state.prefs.collapsed[path] = next
+  if (next) {
+    const node = findTreeNode(state.roots, path)
+    if (node) collapseSubtree(node)
+  }
   persistPrefs()
+}
+
+/**
+ * 聚焦当前笔记：清掉侧栏筛选（若在筛选态）→ 展开笔记所在目录的所有上级 →
+ * 把当前笔记（没有打开笔记时退到选中目录）滚动到可视区并短暂高亮。
+ */
+export async function focusCurrentNote() {
+  const note = state.note && !state.note.draft ? state.note : null
+  const targetId = note?.id || state.selected || ''
+  if (state.railSearch.trim()) {
+    state.railSearch = ''
+    await refreshTree().catch(() => {})
+  }
+  // 目录路径：优先当前笔记，其次选中目录（state.selected 指向的笔记所在目录）
+  let dir = note?.dir || ''
+  if (!dir && targetId) {
+    const hit = flattenNotes(state.roots).find((n) => n.id === targetId)
+    if (hit) dir = hit.dir || ROOT_DIR
+  }
+  if (!dir) dir = state.prefs.dir || ROOT_DIR
+  expandPath(dir)
+  if (dir) state.prefs.collapsed[dir] = false
+  persistPrefs()
+  await nextTick()
+  await nextTick()
+  const tree = document.getElementById('tree')
+  if (!tree) return
+  let el: HTMLElement | null = null
+  if (note || targetId) {
+    el = tree.querySelector<HTMLElement>(`.tree-note[data-id="${CSS.escape(targetId)}"]`)
+  }
+  if (!el && dir) el = tree.querySelector<HTMLElement>(`.tree-dir[data-dir="${CSS.escape(dir)}"]`)
+  if (!el) return
+  el.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  el.classList.remove('focus-flash')
+  // 强制回流重新触发一次高亮动画
+  void el.offsetWidth
+  el.classList.add('focus-flash')
+  window.setTimeout(() => el?.classList.remove('focus-flash'), 1100)
 }
 
 /**
@@ -624,6 +688,127 @@ export function openDirInput() {
   }
   cancelNewDir()
   state.dirInputNonce++
+}
+
+/* ---------------- 树本地变更（拖拽乐观更新 / 删除过渡） ---------------- */
+
+/** 删除过渡时长（树行收起 / 编辑区淡出），随后才发删除请求 */
+const LEAVE_MS = 170
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms))
+}
+
+/** 拖拽落位后的瞬时高亮 + 轻微弹入（retrigger） */
+function markMoved(key: string) {
+  state.movedKey = ''
+  state.movedAt = Date.now()
+  window.setTimeout(() => {
+    state.movedKey = key
+  }, 0)
+  const at = state.movedAt
+  window.setTimeout(() => {
+    if (state.movedAt === at && state.movedKey === key) state.movedKey = ''
+  }, 1000)
+}
+
+/** 重算各目录节点 total（含整棵子树）与根级总数 */
+function recountTree() {
+  const count = (n: TreeNode): number => {
+    n.total = n.notes.length + n.dirs.reduce((sum, d) => sum + count(d), 0)
+    return n.total
+  }
+  state.roots.forEach(count)
+  state.rootTotal = state.rootNotes.length + state.roots.reduce((sum, d) => sum + d.total, 0)
+}
+
+/** 从树里摘下一篇笔记（返回它原来的位置，用于失败时回滚 / 计算） */
+function takeNoteLocal(id: string): { note: NoteMeta; dir: string; index: number } | null {
+  const take = (list: NoteMeta[], dir: string) => {
+    const i = list.findIndex((n) => n.id === id)
+    if (i < 0) return null
+    const [note] = list.splice(i, 1)
+    return { note, dir, index: i }
+  }
+  const fromRoot = take(state.rootNotes, ROOT_DIR)
+  if (fromRoot) return fromRoot
+  let hit: { note: NoteMeta; dir: string; index: number } | null = null
+  const walk = (list: TreeNode[]) => {
+    for (const d of list) {
+      if (hit) return
+      hit = take(d.notes, d.path)
+      if (hit) return
+      walk(d.dirs)
+    }
+  }
+  walk(state.roots)
+  return hit
+}
+
+/** 把笔记插进目标目录的指定下标（目标目录不存在返回 false） */
+function insertNoteLocal(dir: string, note: NoteMeta, index: number): boolean {
+  const target = dir === ROOT_DIR ? state.rootNotes : findTreeNode(state.roots, dir)?.notes
+  if (!target) return false
+  const i = Math.max(0, Math.min(index, target.length))
+  note.dir = dir
+  target.splice(i, 0, note)
+  return true
+}
+
+/** 从树里摘下一个目录节点（返回原父目录 / 原下标 / 原路径） */
+function takeDirLocal(path: string): { node: TreeNode; parent: string; index: number; oldPath: string } | null {
+  const detach = (list: TreeNode[], parent: string) => {
+    const i = list.findIndex((n) => n.path === path)
+    if (i < 0) return null
+    const [node] = list.splice(i, 1)
+    return { node, parent, index: i, oldPath: path }
+  }
+  const fromRoots = detach(state.roots, ROOT_DIR)
+  if (fromRoots) return fromRoots
+  let hit: { node: TreeNode; parent: string; index: number; oldPath: string } | null = null
+  const walk = (list: TreeNode[]) => {
+    for (const d of list) {
+      if (hit) return
+      hit = detach(d.dirs, d.path)
+      if (hit) return
+      walk(d.dirs)
+    }
+  }
+  walk(state.roots)
+  return hit
+}
+
+/** 把树节点及其所有子孙的 path 前缀从 oldPrefix 改成 newPrefix */
+function rewriteDirPaths(node: TreeNode, oldPrefix: string, newPrefix: string) {
+  const rewrite = (n: TreeNode) => {
+    n.path = mapDirPrefix(n.path, oldPrefix, newPrefix)
+    n.dirs.forEach(rewrite)
+  }
+  rewrite(node)
+}
+
+/** 目录路径变更后，同步选中目录 / 笔记归属 / 折叠状态 / 正在编辑的目录 */
+function remapDirState(oldPath: string, newPath: string) {
+  if (oldPath === newPath) return
+  state.prefs.dir = mapDirPrefix(state.prefs.dir, oldPath, newPath)
+  if (state.note && state.note.dir) state.note.dir = mapDirPrefix(state.note.dir, oldPath, newPath)
+  const next: Record<string, boolean> = {}
+  Object.keys(state.prefs.collapsed).forEach((k) => {
+    next[mapDirPrefix(k, oldPath, newPath)] = state.prefs.collapsed[k]
+  })
+  state.prefs.collapsed = next
+  if (state.newDirParent) state.newDirParent = mapDirPrefix(state.newDirParent, oldPath, newPath)
+  if (state.renamingDir) state.renamingDir = mapDirPrefix(state.renamingDir, oldPath, newPath)
+  persistPrefs()
+}
+
+/** 把目录节点插进目标父目录的指定下标；父目录必须已存在于树里 */
+function insertDirLocal(parent: string, node: TreeNode, index: number): boolean {
+  const list = parent === ROOT_DIR ? state.roots : findTreeNode(state.roots, parent)?.dirs
+  if (!list) return false
+  const i = Math.max(0, Math.min(index, list.length))
+  list.splice(i, 0, node)
+  return true
 }
 
 /* ---------------- save state ---------------- */
@@ -810,6 +995,8 @@ async function doCommit(keepalive = false): Promise<boolean> {
     }
   }
 
+  const prevMeta = [...state.rootNotes, ...flattenNotes(state.roots)].find((m) => m.id === n.id)
+  const prevTitle = prevMeta ? prevMeta.title : null
   state.saveState = 'saving'
   try {
     snapshot.startedAt = Date.now()
@@ -837,6 +1024,8 @@ async function doCommit(keepalive = false): Promise<boolean> {
     }
     clearPendingIf(n.id, snapshot.content, snapshot.title, snapshot.tags)
     await refreshTree().catch(() => {})
+    // 标题改名后给树里的对应行一个落位高亮过渡，避免文字生硬跳变
+    if (prevTitle !== null && prevTitle !== (updated.title || '')) markMoved('n:' + n.id)
     return true
   } catch (e: any) {
     failCommit(n, snapshot, e)
@@ -935,8 +1124,89 @@ function downloadBlob(filename: string, blob: Blob) {
   setTimeout(() => URL.revokeObjectURL(url), 2000)
 }
 
+/** 读出 Blob 为 data: URL（导出 Markdown 时内嵌图片用） */
+function blobToDataURL(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader()
+    fr.onload = () => resolve(String(fr.result || ''))
+    fr.onerror = () => reject(fr.error || new Error('读取图片失败'))
+    fr.readAsDataURL(blob)
+  })
+}
+
+function attachmentMime(path: string, blobType: string): string {
+  if (blobType && blobType !== 'application/octet-stream') return blobType
+  const ext = (path.split(/[?#]/)[0].split('.').pop() || '').toLowerCase()
+  switch (ext) {
+    case 'png':
+      return 'image/png'
+    case 'jpg':
+    case 'jpeg':
+      return 'image/jpeg'
+    case 'gif':
+      return 'image/gif'
+    case 'webp':
+      return 'image/webp'
+    case 'svg':
+      return 'image/svg+xml'
+    default:
+      return 'image/png'
+  }
+}
+
 /**
- * 导出当前笔记为 Markdown 文件：直接下载最新的 Markdown 正文（不含 front matter）。
+ * 把 Markdown 里引用本机附件 /attachments/... 的图片替换成 data: URI：
+ * 导出的 .md 单文件即可带图显示（离线 / 换设备都不丢图）。取图失败的保留原路径。
+ */
+async function embedMarkdownImages(
+  md: string
+): Promise<{ text: string; total: number; failed: number }> {
+  const reMD = /!\[[^\]]*\]\((?:<)?(\/attachments\/[^)\s>]+)(?:>)?(?:\s+"[^"]*")?\)/g
+  const reHTML = /(<img\b[^>]*?\bsrc=["'])(\/attachments\/[^"']+)(["'])/gi
+  const paths = new Set<string>()
+  let m: RegExpExecArray | null
+  while ((m = reMD.exec(md))) paths.add(m[1])
+  while ((m = reHTML.exec(md))) paths.add(m[2])
+  if (!paths.size) return { text: md, total: 0, failed: 0 }
+
+  const cache = new Map<string, string | null>()
+  await Promise.all(
+    Array.from(paths).map(async (p) => {
+      try {
+        const res = await fetch(p)
+        if (!res.ok) throw new Error('HTTP ' + res.status)
+        const blob = await res.blob()
+        const typed = new Blob([blob], { type: attachmentMime(p, blob.type) })
+        cache.set(p, await blobToDataURL(typed))
+      } catch {
+        cache.set(p, null)
+      }
+    })
+  )
+
+  let failed = 0
+  let text = md.replace(reMD, (whole, p: string) => {
+    const v = cache.get(p)
+    if (!v) {
+      failed++
+      return whole
+    }
+    return whole.replace(p, v)
+  })
+  text = text.replace(reHTML, (whole, pre: string, p: string, post: string) => {
+    const v = cache.get(p)
+    if (!v) {
+      failed++
+      return whole
+    }
+    return pre + v + post
+  })
+  return { text, total: paths.size, failed }
+}
+
+/**
+ * 导出当前笔记为 Markdown 文件：下载最新的 Markdown 正文（不含 front matter），
+ * 引用到的本地附件图片转成 data: URI 内嵌（导出的单文件自带图片）。
  * 不改动 dirty / 保存状态，也不会触发保存。
  * @returns 实际下载的文件名；没有打开笔记或下载失败时返回 null
  */
@@ -946,8 +1216,11 @@ export async function exportNoteMarkdown(): Promise<string | null> {
   const content = latestContent(n)
   const filename = safeFileName(effectiveTitle(n.title, content)) + '.md'
   try {
-    downloadBlob(filename, new Blob([content], { type: 'text/markdown;charset=utf-8' }))
-    toast('已导出 ' + filename)
+    const { text, total, failed } = await embedMarkdownImages(content)
+    downloadBlob(filename, new Blob([text], { type: 'text/markdown;charset=utf-8' }))
+    if (total === 0) toast('已导出 ' + filename)
+    else if (failed > 0) toast(`已导出 ${filename}（${total - failed}/${total} 张图片已内嵌）`)
+    else toast(`已导出 ${filename}（已内嵌 ${total} 张图片）`)
     return filename
   } catch (e: any) {
     toast('导出失败：' + (e?.message || e))
@@ -1103,8 +1376,13 @@ export async function deleteNoteById(id: string) {
   }
   // 删除当前打开的笔记前先记下邻居：删除完成后自动打开它，避免编辑区空着
   const nextId = isCurrent ? neighborNoteAfterDelete(id, state.note?.dir || state.prefs.dir || ROOT_DIR) : null
+  // 先播放删除过渡（树行收起 / 当前笔记淡出），再发请求；失败时在 catch 里还原
+  state.leavingKeys['n:' + id] = true
+  if (isCurrent) state.editorLeaving = true
+  await sleep(LEAVE_MS)
   try {
     await api.deleteNote(id)
+    delete state.leavingKeys['n:' + id]
     if (isCurrent) {
       state.note = null
       state.selected = null
@@ -1113,6 +1391,7 @@ export async function deleteNoteById(id: string) {
       state.dirty = false
       state.saveState = 'saved'
       state.saveText = '已保存'
+      state.editorLeaving = false
       persistPrefs()
     }
     await Promise.all([refreshTree().catch(() => {}), refreshTrash().catch(() => {})])
@@ -1127,6 +1406,8 @@ export async function deleteNoteById(id: string) {
       void restoreTrash(id)
     })
   } catch (e: any) {
+    delete state.leavingKeys['n:' + id]
+    state.editorLeaving = false
     toast('删除失败：' + (e?.message || e))
   }
 }
@@ -1146,8 +1427,6 @@ export function openNoteCtx(e: MouseEvent, n: NoteMeta, dir: string) {
     title: n.title || '无标题',
     path: '',
     isRoot: false,
-    color: '',
-    dirRecursive: false,
   }
 }
 
@@ -1165,63 +1444,21 @@ export function openDirCtx(e: MouseEvent, node: TreeNode, root: boolean) {
     title: node.name,
     path: node.path,
     isRoot: root,
-    color: node.color || '',
-    dirRecursive: false,
   }
 }
 
 export function closeNoteCtx() {
   state.ctxMenu.show = false
-}
-
-/* ---------------- 目录颜色 ---------------- */
-
-/** 本地先更新树里的目录颜色（失败时 refreshTree 会拿服务端状态覆盖回来） */
-function applyDirColorLocal(path: string, color: string, recursive: boolean) {
-  const next = color || undefined
-  const walk = (list: TreeNode[]) => {
-    list.forEach((n) => {
-      if (n.path === path || (recursive && n.path.startsWith(path + '/'))) {
-        if (next) n.color = next
-        else delete n.color
-      }
-      walk(n.dirs)
-    })
-  }
-  walk(state.roots)
-}
-
-/**
- * 设置目录颜色（空字符串=清除；recursive=应用到整棵子树）。
- * 成功后同步更新树与右键菜单里的当前色，并刷新树（保留 railSearch 过滤结果）。
- * @returns 归一化后的颜色（清除为空字符串）；失败返回 null
- */
-export async function setDirColor(path: string, color: string, recursive = false): Promise<string | null> {
-  if (!path) return null
-  try {
-    const res = await api.setDirColor(path, color, recursive)
-    const norm = res?.color || ''
-    applyDirColorLocal(path, norm, recursive)
-    if (state.ctxMenu.kind === 'dir' && state.ctxMenu.path === path) state.ctxMenu.color = norm
-    await refreshTree().catch(() => {})
-    return norm
-  } catch (e: any) {
-    toast('设置颜色失败：' + (e?.message || e))
-    return null
-  }
+  state.edMenu.show = false
 }
 
 /* ---------------- 导入笔记弹窗 ---------------- */
 
-/** 导入目标目录：'' 或 'root' 都表示根目录；非空是具体文件夹路径。 */
 /**
- * 打开导入弹窗。
- * - 不带目录（左上方导入按钮 / 命令面板「导入笔记…」）：默认导到**根目录**，
- *   带文件夹的按原文件夹名在根目录下建目录，散文件放进「导入」目录；
- * - 带目录（目录右键「导入到此处…」）：默认带入该文件夹。
+ * 打开导入弹窗：导入目标在弹窗里选择（默认根目录）。
  * 互斥：同一时间只支持一个后台导入任务（含飞入途中），占用期间任何入口都不得开启新导入。
  */
-export function openImport(dir?: string) {
+export function openImport() {
   closeNoteCtx()
   state.settingsOpen = false
   state.paletteOpen = false
@@ -1230,9 +1467,28 @@ export function openImport(dir?: string) {
     showAttn()
     return
   }
-  state.importDir = dir ?? ''
-  state.importSource = dir ? 'context' : 'top'
   state.importOpen = true
+}
+
+/** 设置里「手动清理未引用图片」：清掉没有被任何笔记（含回收站）引用的附件，释放磁盘空间 */
+export async function cleanupAttachments() {
+  if (state.cleaningAttachments) return
+  state.cleaningAttachments = true
+  try {
+    const res = await api.cleanupAttachments()
+    if (res.removed > 0) toast(`已清理 ${res.removed} 张未引用图片，释放 ${formatBytes(res.freed)}`)
+    else toast('没有需要清理的未引用图片')
+  } catch (e: any) {
+    toast('清理失败：' + (e?.message || e))
+  } finally {
+    state.cleaningAttachments = false
+  }
+}
+
+function formatBytes(n: number): string {
+  if (n < 1024) return n + ' B'
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB'
+  return (n / 1024 / 1024).toFixed(1) + ' MB'
 }
 
 export function closeImport() {
@@ -1357,7 +1613,7 @@ export function destroyTrash(item: TrashItem) {
 /**
  * 新建目录。
  * @param input 目录名，可用 `/` 分层；以 `root` 开头时按绝对路径（root/...）处理
- * @param parent 基准父目录（省略时用 prefs.dir，保持命令面板 / DirPop「新建目录…」的旧行为）
+ * @param parent 基准父目录（省略时用 prefs.dir，保持命令面板「新建目录…」的旧行为）
  * @returns 创建后的完整路径；失败或输入为空返回 null
  */
 export async function createDir(input: string, parent?: string): Promise<string | null> {
@@ -1440,6 +1696,16 @@ export async function moveNoteTo(id: string, dir: string, index: number) {
       const ok = await commit()
       if (!ok) return
     }
+    // 乐观落位：立刻把笔记挪到目标位置并播放落位动画，不等网络往返（失败时 refreshTree 还原）
+    const det = takeNoteLocal(id)
+    if (det) {
+      if (insertNoteLocal(dir, det.note, index)) {
+        recountTree()
+        markMoved('n:' + id)
+      } else {
+        insertNoteLocal(det.dir, det.note, det.index)
+      }
+    }
     const moved = await api.moveNote(id, dir, index)
     if (state.note && state.note.id === id) {
       state.note.dir = moved.dir
@@ -1447,7 +1713,7 @@ export async function moveNoteTo(id: string, dir: string, index: number) {
       persistPrefs()
     }
     expandPath(dir)
-    await refreshTree()
+    await refreshTree().catch(() => {})
   } catch (e: any) {
     toast('移动失败：' + (e?.message || e))
     await refreshTree().catch(() => {})
@@ -1462,21 +1728,30 @@ export async function moveDirTo(path: string, parent: string, index: number) {
       const ok = await commit()
       if (!ok) return
     }
+    // 乐观落位：立即挪动目录节点（跨父级时同步重写子树路径与选中/折叠状态）
+    let optimisticPath = path
+    const det = takeDirLocal(path)
+    if (det) {
+      const oldPath = det.oldPath
+      const name = det.node.name
+      optimisticPath = det.parent === parent ? oldPath : (parent === ROOT_DIR ? ROOT_DIR + '/' + name : parent + '/' + name)
+      if (insertDirLocal(parent, det.node, index)) {
+        rewriteDirPaths(det.node, oldPath, optimisticPath)
+        remapDirState(oldPath, optimisticPath)
+        markMoved('d:' + optimisticPath)
+      } else {
+        insertDirLocal(det.parent, det.node, det.index)
+        optimisticPath = oldPath
+      }
+    }
     const res = await api.moveDir(path, parent, index)
-    const np = res.path || path
-    if (np !== path) {
-      state.prefs.dir = mapDirPrefix(state.prefs.dir, path, np)
-      if (state.note && state.note.dir) state.note.dir = mapDirPrefix(state.note.dir, path, np)
-      const next: Record<string, boolean> = {}
-      Object.keys(state.prefs.collapsed).forEach((k) => {
-        next[mapDirPrefix(k, path, np)] = state.prefs.collapsed[k]
-      })
-      state.prefs.collapsed = next
-      expandPath(np)
-      persistPrefs()
+    const np = res.path || optimisticPath
+    if (np !== optimisticPath) {
+      remapDirState(optimisticPath, np)
+      optimisticPath = np
     }
     expandPath(parent)
-    await refreshTree()
+    await refreshTree().catch(() => {})
   } catch (e: any) {
     toast('移动目录失败：' + (e?.message || e))
     await refreshTree().catch(() => {})
@@ -1562,12 +1837,19 @@ export async function requestDeleteDir(path: string) {
   }
 
   askConfirm(msg, '删除目录', async () => {
+    // 先播放目录行删除过渡，再真正删除
+    state.leavingKeys['d:' + path] = true
+    await sleep(LEAVE_MS)
     try {
       if (state.dirty || hasPendingEdit()) {
         const ok = await commit()
-        if (!ok) return
+        if (!ok) {
+          delete state.leavingKeys['d:' + path]
+          return
+        }
       }
       const res = await api.deleteDir(path)
+      delete state.leavingKeys['d:' + path]
       if (state.prefs.dir === path || state.prefs.dir.startsWith(path + '/')) {
         state.prefs.dir = parent || ROOT_DIR
       }
@@ -1603,6 +1885,7 @@ export async function requestDeleteDir(path: string) {
       const n = typeof res?.trashed === 'number' ? res.trashed : notes
       toast(n > 0 ? `已删除目录「${node.name}」，${n} 篇笔记已移入回收站` : `已删除目录「${node.name}」`)
     } catch (e: any) {
+      delete state.leavingKeys['d:' + path]
       toast('删除失败：' + (e?.message || e))
       await refreshTree().catch(() => {})
     }

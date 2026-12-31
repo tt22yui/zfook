@@ -30,8 +30,6 @@ export interface TreeNode {
   path: string
   name: string
   total: number
-  /** 目录颜色（#rrggbb 小写）；未设色时后端不返回该字段 */
-  color?: string
   dirs: TreeNode[]
   notes: NoteMeta[]
 }
@@ -71,4 +69,6 @@ export interface Prefs {
   collapsed: Record<string, boolean>
   selected: string | null
   dir: string
+  /** 桌面端左侧栏是否收起（默认展开 false；窄屏抽屉仍用 state.railOpen） */
+  railCollapsed?: boolean
 }

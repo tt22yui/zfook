@@ -215,9 +215,12 @@ export const api = {
   async deleteDir(path: string) {
     return req<{ ok: boolean; trashed: number }>('DELETE', `/api/dirs/${encId(path)}`)
   },
-  /** 设置目录颜色（空字符串清除；recursive=true 应用到整棵子树） */
-  async setDirColor(path: string, color: string, recursive = false) {
-    return req<{ ok: boolean; color: string }>('PATCH', `/api/dirs/${encId(path)}`, { color, recursive })
+  /** 手动清理未被任何笔记引用的图片附件（保护期内的新图会跳过） */
+  async cleanupAttachments() {
+    return req<{ ok: boolean; removed: number; freed: number; skipped: number }>(
+      'POST',
+      '/api/attachments/cleanup'
+    )
   },
   async listNotes(params: { dir?: string; tag?: string; limit?: number } = {}) {
     const qs = new URLSearchParams()
@@ -237,11 +240,12 @@ export const api = {
   async destroyTrash(id: string) {
     return req<{ ok: boolean }>('DELETE', `/api/trash/${encId(id)}`)
   },
-  async search(q: string, limit = 20): Promise<SearchResponse> {
-    const data = await req<{ items?: SearchResponse['items']; total?: number }>(
-      'GET',
-      `/api/search?q=${encodeURIComponent(q)}&limit=${limit}`
-    )
+  async search(q: string, limit = 20, scope: 'all' | 'title' | 'body' = 'all'): Promise<SearchResponse> {
+    const qs = new URLSearchParams()
+    qs.set('q', q)
+    qs.set('limit', String(limit))
+    if (scope && scope !== 'all') qs.set('scope', scope)
+    const data = await req<{ items?: SearchResponse['items']; total?: number }>('GET', `/api/search?${qs}`)
     return { items: data.items || [], total: typeof data.total === 'number' ? data.total : (data.items || []).length }
   },
   async getUI() {
