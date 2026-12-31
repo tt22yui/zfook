@@ -56,6 +56,22 @@ const inputRef = ref<HTMLInputElement | null>(null)
 const listRef = ref<HTMLElement | null>(null)
 const prevBodyRef = ref<HTMLElement | null>(null)
 
+type SearchScope = 'all' | 'title' | 'body'
+const SCOPES: { id: SearchScope; label: string }[] = [
+  { id: 'all', label: '全部' },
+  { id: 'title', label: '标题' },
+  { id: 'body', label: '正文' },
+]
+const scope = ref<SearchScope>('all')
+/** 最近笔记标题（空态无结果时作为可点击的搜索建议） */
+const recentTitles = ref<string[]>([])
+const suggestions = computed(() => {
+  const list = recentTitles.value.slice(0, 3)
+  return list.length ? list : ['搜索', '导入', '笔记']
+})
+/** 回车意图：结果还在路上时按 Enter，结果到达后自动打开高亮项（回车始终有响应） */
+let wantOpen = false
+
 let loadSeq = 0
 let previewSeq = 0
 let debounceTimer: ReturnType<typeof setTimeout> | undefined
@@ -197,14 +213,20 @@ async function loadList(q: string) {
   const seq = ++loadSeq
   const raw = q.trim()
   const lower = raw.toLowerCase()
+  loading.value = true
+  if (raw) {
+    // 新查询立刻清空旧列表与旧预览，显示「正在搜索」加载态，避免看到过期结果
+    items.value = []
+    active.value = 0
+    clearPreview()
+  }
   const out: PItem[] = []
   let totalCount = 0
 
   if (raw) {
-    loading.value = true
     let hits: SearchHit[] = []
     try {
-      const res = await api.search(raw, 20)
+      const res = await api.search(raw, 20, scope.value)
       hits = res.items || []
       totalCount = res.total || 0
     } catch {
@@ -216,16 +238,15 @@ async function loadList(q: string) {
     total.value = totalCount
     appliedQuery.value = raw
     hits.slice(0, 20).forEach((hit) => out.push(noteItemFromHit(hit, raw)))
+    out.push(
+      cmdItem('plus', '新建「' + raw + '」', '作为标题创建', () => newDraftSafe(undefined, raw), raw)
+    )
     if ('导入笔记'.includes(lower) || 'import'.includes(lower) || 'onenote'.includes(lower)) {
       out.push(
         cmdItem('import', '导入笔记…', 'OneNote / Markdown / TXT · 默认导入到根目录', () => openImport(), raw)
       )
     }
-    out.push(
-      cmdItem('plus', '新建「' + raw + '」', '作为标题创建', () => newDraftSafe(undefined, raw), raw)
-    )
   } else {
-    loading.value = true
     let recents: NoteMeta[] = []
     try {
       recents = await api.listNotes({ limit: 6 })
@@ -236,6 +257,10 @@ async function loadList(q: string) {
     loading.value = false
     total.value = recents.length
     appliedQuery.value = ''
+    recentTitles.value = recents
+      .slice(0, 3)
+      .map((n) => (n.title || '').trim())
+      .filter(Boolean)
     recents.slice(0, 6).forEach((n) => out.push(noteItemFromMeta(n, '')))
     out.push(
       cmdItem(
@@ -305,6 +330,19 @@ async function loadList(q: string) {
   active.value = 0
   await nextTick()
   scrollActive()
+  if (wantOpen) {
+    wantOpen = false
+    const hasNote = out.some((it) => it.type === 'note')
+    if (raw && !hasNote) {
+      toast('没有找到匹配的笔记，换个关键词试试')
+    } else {
+      const it = items.value[0]
+      if (it) {
+        close()
+        it.run()
+      }
+    }
+  }
 }
 
 function scrollActive() {
@@ -329,6 +367,13 @@ function runIndex(i: number) {
 
 function onQuery() {
   if (debounceTimer) clearTimeout(debounceTimer)
+  if (query.value.trim()) {
+    // 输入新词立刻进入加载态并清掉旧结果，避免防抖窗口里还显示上一次的列表与预览
+    loading.value = true
+    items.value = []
+    active.value = 0
+    clearPreview()
+  }
   debounceTimer = setTimeout(() => {
     debounceTimer = undefined
     void loadList(query.value)
@@ -346,15 +391,56 @@ async function onKeydown(e: KeyboardEvent) {
     setActive(active.value - 1)
   } else if (e.key === 'Enter') {
     e.preventDefault()
-    // 防抖窗口内按 Enter：先立刻把当前输入查完、刷新列表，再执行首项，
-    // 避免拿旧列表的 runIndex（例如打开空态最近笔记而不是新词命中项）。
+    // 回车始终有响应：防抖 / 请求还没回来时不丢意图，记下待打开，结果到达后自动打开高亮项
     if (debounceTimer) {
       clearTimeout(debounceTimer)
       debounceTimer = undefined
+      wantOpen = true
       await loadList(query.value)
+      return
+    }
+    if (loading.value) {
+      wantOpen = true
+      return
     }
     runIndex(active.value)
+  } else if (e.key === 'Escape') {
+    e.preventDefault()
+    close()
   }
+}
+
+function clearQuery() {
+  query.value = ''
+  active.value = 0
+  if (debounceTimer) {
+    clearTimeout(debounceTimer)
+    debounceTimer = undefined
+  }
+  void loadList('')
+  nextTick(() => inputRef.value?.focus())
+}
+
+function enterScope(s: SearchScope) {
+  if (scope.value === s) return
+  scope.value = s
+  if (debounceTimer) {
+    clearTimeout(debounceTimer)
+    debounceTimer = undefined
+  }
+  if (query.value.trim()) void loadList(query.value)
+  nextTick(() => inputRef.value?.focus())
+}
+
+function applySuggestion(s: string) {
+  query.value = s
+  active.value = 0
+  if (debounceTimer) {
+    clearTimeout(debounceTimer)
+    debounceTimer = undefined
+  }
+  void loadList(s)
+  nextTick(() => inputRef.value?.focus())
 }
 
 /* ---------------- 右侧预览 ---------------- */
@@ -486,6 +572,7 @@ watch(
     if (!open) {
       loadSeq++
       previewSeq++
+      wantOpen = false
       if (debounceTimer) clearTimeout(debounceTimer)
       debounceTimer = undefined
       return
@@ -495,6 +582,8 @@ watch(
     items.value = []
     active.value = 0
     total.value = 0
+    scope.value = 'all'
+    wantOpen = false
     previewNote.value = null
     previewHtml.value = ''
     previewHits.value = 0
@@ -548,10 +637,37 @@ onBeforeUnmount(() => {
               @input="onQuery"
               @keydown="onKeydown"
             />
-            <kbd>esc</kbd>
+            <button
+              v-if="query"
+              type="button"
+              class="palette-clear"
+              id="paletteClear"
+              title="清空搜索词"
+              @click="clearQuery"
+            >
+              清空
+            </button>
+            <kbd v-else>esc</kbd>
+          </div>
+          <div class="palette-scope" role="group" aria-label="搜索范围">
+            <button
+              v-for="s in SCOPES"
+              :key="s.id"
+              type="button"
+              class="palette-chip"
+              :data-scope="s.id"
+              :aria-pressed="scope === s.id ? 'true' : 'false'"
+              @click="enterScope(s.id)"
+            >
+              {{ s.label }}
+            </button>
+            <span class="palette-scope-tip">范围筛选立即生效</span>
           </div>
           <div class="palette-meta" id="paletteMeta">
-            <template v-if="appliedQuery">
+            <template v-if="loading">
+              <span class="palette-loading">正在搜索 <b>{{ query.trim() || '…' }}</b>…</span>
+            </template>
+            <template v-else-if="appliedQuery">
               <span>找到 <b>{{ total }}</b> 篇</span>
               <span class="sep">·</span>
               <span>显示前 {{ items.filter((x) => x.type === 'note').length }}</span>
@@ -561,7 +677,7 @@ onBeforeUnmount(() => {
               <span class="sep">·</span>
               <span>{{ items.filter((x) => x.type === 'cmd').length }} 项命令</span>
             </template>
-            <span v-if="loading" class="palette-loading">搜索中…</span>
+            <span v-if="loading" class="palette-spinner" aria-hidden="true"></span>
           </div>
           <div class="palette-list" id="paletteList" ref="listRef" role="listbox">
             <template v-for="(it, i) in items" :key="i">
@@ -586,8 +702,20 @@ onBeforeUnmount(() => {
                 <span v-if="it.kbd" class="palette-item__k">{{ it.kbd }}</span>
               </button>
             </template>
-            <div v-if="noNotes" class="palette-empty" data-empty="no-hits">
-              没有命中「{{ appliedQuery }}」的笔记，回车可直接新建。
+            <div v-if="noNotes && appliedQuery && !loading" class="palette-empty" data-empty="no-hits">
+              <b>没有找到「{{ appliedQuery }}」</b>
+              <span class="palette-empty-sub">换个关键词试试，或切换搜索范围（标题 / 正文）。</span>
+              <span class="palette-sugg">
+                <button
+                  v-for="s in suggestions"
+                  :key="s"
+                  type="button"
+                  class="palette-chip"
+                  @click="applySuggestion(s)"
+                >
+                  {{ s }}
+                </button>
+              </span>
             </div>
             <div v-if="!items.length && !loading" class="palette-empty">没找到。换个词，或者直接新建。</div>
           </div>
@@ -617,6 +745,7 @@ onBeforeUnmount(() => {
       </div>
       <div class="palette-foot">
         <span>↑↓ 选择</span><span>↵ 打开</span><span>esc 关闭</span>
+        <span class="palette-enter-ok">回车始终可用</span>
       </div>
     </div>
   </div>
