@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { nextTick, reactive, ref, watch } from 'vue'
-import { setAutosave, setTheme, showTrash, state } from '../state'
+import { setAutosave, setTheme, showTrash, state, cleanupAttachments } from '../state'
 import type { ThemePref } from '../types'
 
 const popRef = ref<HTMLElement | null>(null)
@@ -38,6 +38,11 @@ function goTrash() {
 function goAbout() {
   state.settingsOpen = false
   state.aboutOpen = true
+}
+
+function runCleanup() {
+  if (state.cleaningAttachments) return
+  void cleanupAttachments()
 }
 </script>
 
@@ -100,6 +105,16 @@ function goAbout() {
       <svg class="i" style="width: 15px; height: 15px"><use href="#i-trash"></use></svg>
       <span class="pname">回收站</span>
       <span class="set-count" id="setTrashCount">{{ state.trash.length }}</span>
+    </button>
+    <button
+      class="set-row set-btn"
+      id="setCleanup"
+      title="删除未被任何笔记引用的图片附件（每天也会自动清理一次）"
+      :disabled="state.cleaningAttachments"
+      @click="runCleanup"
+    >
+      <svg class="i" style="width: 15px; height: 15px"><use href="#i-sweep"></use></svg>
+      <span class="pname">{{ state.cleaningAttachments ? '正在清理未引用图片…' : '清理未引用图片' }}</span>
     </button>
     <div class="pop-sep"></div>
     <button class="set-row set-btn" id="setAbout" @click="goAbout">

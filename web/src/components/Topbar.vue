@@ -2,9 +2,9 @@
 import { computed } from 'vue'
 import {
   backFromTrash,
-  deleteCurrent,
   editor,
   newDraft,
+  persistPrefs,
   printNote,
   saveNow,
   state,
@@ -12,7 +12,6 @@ import {
   toggleSource,
 } from '../state'
 import EditorToolbar from './EditorToolbar.vue'
-import ExportMenu from './ExportMenu.vue'
 import { isMobile } from '../lib/viewport'
 import type { MdAction, TableSize } from './editor/commands'
 
@@ -38,7 +37,7 @@ const saveLabel = computed(() => {
 })
 const saveStateAttr = computed(() => (readOnly.value ? 'readonly' : state.saveState))
 const saveTip = computed(() => {
-  if (readOnly.value) return '只读 · 点击编辑区或此处解锁编辑'
+  if (readOnly.value) return '只读 · 点击正文或此处进入编辑'
   if (state.saveState === 'dirty') return '有未保存改动，点击立即保存'
   if (state.saveState === 'saving') return '正在保存…'
   if (state.saveState === 'empty') return '空笔记 · 不会保存'
@@ -62,10 +61,6 @@ function onSave() {
   void saveNow()
 }
 
-function onDelete() {
-  void deleteCurrent()
-}
-
 function onToggleSource() {
   void toggleSource()
 }
@@ -74,14 +69,32 @@ function onPrint() {
   void printNote()
 }
 
+/** 侧栏开关：桌面端折叠 / 展开侧栏（记忆状态）；窄屏开关抽屉 */
 function toggleRail() {
-  state.railOpen = !state.railOpen
+  if (isMobile.value) {
+    state.railOpen = !state.railOpen
+    return
+  }
+  state.prefs.railCollapsed = !state.prefs.railCollapsed
+  persistPrefs()
 }
+
+const railToggleLabel = computed(() => {
+  if (isMobile.value) return state.railOpen ? '收起目录' : '打开目录'
+  return state.prefs.railCollapsed ? '展开侧栏' : '收起侧栏'
+})
 </script>
 
 <template>
   <header class="topbar" id="topbar">
-    <button class="icon-btn" id="railToggle" aria-label="打开目录" @click="toggleRail">
+    <button
+      class="icon-btn"
+      id="railToggle"
+      :title="railToggleLabel"
+      :aria-label="railToggleLabel"
+      :aria-expanded="isMobile ? (state.railOpen ? 'true' : 'false') : state.prefs.railCollapsed ? 'false' : 'true'"
+      @click="toggleRail"
+    >
       <svg class="i"><use href="#i-menu"></use></svg>
     </button>
 
@@ -114,7 +127,6 @@ function toggleRail() {
         <svg class="i"><use href="#i-plus"></use></svg>
       </button>
       <span id="noteActions" :hidden="!hasNote">
-        <ExportMenu />
         <button class="icon-btn" id="printBtn" title="打印" aria-label="打印" @click="onPrint">
           <svg class="i"><use href="#i-print"></use></svg>
         </button>
@@ -129,9 +141,6 @@ function toggleRail() {
           @click="onToggleSource"
         >
           <svg class="i"><use href="#i-code"></use></svg>
-        </button>
-        <button class="icon-btn" id="deleteBtn" title="移入回收站" aria-label="移入回收站" @click="onDelete">
-          <svg class="i"><use href="#i-trash"></use></svg>
         </button>
       </span>
       <button class="back-btn" id="trashBack" aria-label="返回笔记" @click="backFromTrash()">

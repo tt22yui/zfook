@@ -25,7 +25,6 @@ export const DONE_HOLD_MS = 1900
 
 /** 气泡停留时长 */
 const BUBBLE_ENTER_MS = 2200
-const BUBBLE_BG_MS = 2600
 const BUBBLE_DONE_MS = 2200
 /** 恢复的后台任务：气泡提示停留时长 */
 const BUBBLE_RESTORE_MS = 3000
@@ -260,11 +259,7 @@ function setBubble(text: string, kind: BubbleKind, ms: number) {
   if (!text || ms <= 0) return
   bubbleTimer = window.setTimeout(() => {
     bubbleTimer = undefined
-    // 「已转入后台」到点后改成「后台导入中 x/y」，让气泡多留一会儿
-    if (importBg.bubbleKind === 'enter' && importBg.phase === 'bg') {
-      setBubble(bgBubbleText(), 'bg', BUBBLE_BG_MS)
-      return
-    }
+    // 「已转入后台」只提示一次，到点直接清空（进度看按钮 / 小面板，不再持续弹底部 Toast）
     importBg.bubble = ''
     importBg.bubbleKind = 'none'
   }, ms)
@@ -380,12 +375,12 @@ export function startBackground(input: StartBackgroundInput) {
   }, FLY_MS)
 }
 
-/** 飞入动画结束、正式进入后台态：按钮弹一下 + 气泡提示 + 开始轮询。 */
+/** 飞入动画结束、正式进入后台态：按钮弹一下 + 底部 Toast 提示 + 开始轮询。 */
 function enterBg() {
   if (importBg.phase !== 'fly') return
   importBg.phase = 'bg'
   importBg.arriveAt = Date.now()
-  setBubble('已转入后台，在这里查看', 'enter', BUBBLE_ENTER_MS)
+  setBubble('导入任务已转入后台。', 'enter', BUBBLE_ENTER_MS)
   startPolling()
   void pollNow()
 }

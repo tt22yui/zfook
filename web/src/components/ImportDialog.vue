@@ -73,14 +73,12 @@ function optionLabel(d: string): string {
 }
 
 /**
- * 目标位置说明：
- * - 左上方入口 / 命令面板：默认导入到根目录，带文件夹的按原文件夹名在根目录下建目录，
- *   散文件放进「导入」目录；
- * - 目录右键「导入到此处…」：带入该文件夹。
+ * 目标位置说明：默认导入到根目录（带文件夹的按原文件夹名在根目录下建目录，散文件放进「导入」目录），
+ * 也可以在下方下拉里改到指定文件夹。
  */
 const targetNote = computed(() => {
-  if (state.importSource === 'context') {
-    return `来自目录右键「导入到此处…」：带入该目录 ${displayDir(targetDir.value || ROOT_DIR)}。`
+  if (targetDir.value && targetDir.value !== ROOT_DIR) {
+    return `导入到指定目录 ${displayDir(targetDir.value)}。`
   }
   return '默认导入到根目录：带文件夹的按原文件夹名在根目录下建目录，散文件放进「导入」目录。'
 })
@@ -211,8 +209,8 @@ function resetAll() {
 function onOpen() {
   resetAll()
   setDialogOpen(true)
-  // 目标目录：'root' 或空都表示根目录
-  targetDir.value = state.importDir || ROOT_DIR
+  // 目标目录：默认根目录（'root'），可在弹窗下拉里改
+  targetDir.value = ROOT_DIR
 }
 
 watch(

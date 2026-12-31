@@ -6,6 +6,7 @@ import {
   displayDir,
   expandPath,
   foldAll,
+  focusCurrentNote,
   newDraft,
   openImport,
   persistPrefs,
@@ -27,12 +28,14 @@ import {
   undoBgJob,
 } from '../lib/importBg'
 import NoteTree from './NoteTree.vue'
+import ExportMenu from './ExportMenu.vue'
+import { isMobile } from '../lib/viewport'
 
 const showDirInput = ref(false)
 const dirName = ref('')
 const dirInputRef = ref<HTMLInputElement | null>(null)
 
-// 命令面板 / DirPop「新建目录…」通过 state.dirInputNonce 唤出顶部输入框（在当前目录下建目录）
+// 命令面板「新建目录…」通过 state.dirInputNonce 唤出顶部输入框（在当前目录下建目录）
 watch(
   () => state.dirInputNonce,
   () => {
@@ -74,6 +77,21 @@ function finishDir(ok: boolean) {
 
 function toggleSettingsBtn() {
   state.settingsOpen = !state.settingsOpen
+}
+
+/** 侧栏收起：桌面端折叠整个侧栏（记忆到 prefs）；窄屏收起抽屉 */
+function onCollapseRail() {
+  if (isMobile.value) {
+    state.railOpen = false
+    return
+  }
+  state.prefs.railCollapsed = true
+  persistPrefs()
+}
+
+/** 聚焦当前笔记：展开所在目录并把树里的当前笔记滚动到可视区 */
+function onFocusNote() {
+  void focusCurrentNote()
 }
 
 /* ---------------- 需求 3（方案 B）：树头刷新按钮 ---------------- */
@@ -379,9 +397,27 @@ watch(
   }
 )
 
+/** 导入提示（原侧栏气泡）：统一改为页面底部 Toast；「查看」打开任务小面板 */
 watch(
   () => importBg.bubbleAt,
-  () => syncAnchor()
+  () => {
+    syncAnchor()
+    const kind = importBg.bubbleKind
+    if (!importBg.bubble) return
+    if (kind === 'enter') {
+      toast(importBg.bubble, '查看', () => {
+        syncAnchor()
+        togglePanel()
+      })
+    } else if (kind === 'done') {
+      toast(importBg.bubble)
+    } else if (kind === 'bg') {
+      toast(importBg.bubble, '查看', () => {
+        syncAnchor()
+        togglePanel()
+      })
+    }
+  }
 )
 
 watch(
@@ -454,6 +490,8 @@ onBeforeUnmount(() => {
         <b>泽波笔记</b>
       </div>
       <span class="spacer"></span>
+      <!-- 导出按钮（Markdown / PDF，均含图片）：与导入按钮并排 -->
+      <ExportMenu />
       <!-- 需求 5：导入按钮三态（默认箭头 / 进度环 + 呼吸箭头 / 环变绿 + ✓） -->
       <button
         ref="importBtnRef"
@@ -490,21 +528,18 @@ onBeforeUnmount(() => {
       >
         <svg class="i"><use href="#i-gear"></use></svg>
       </button>
+      <button
+        class="icon-btn rail-collapse"
+        id="railCollapseBtn"
+        title="收起侧栏"
+        aria-label="收起侧栏"
+        @click.stop="onCollapseRail"
+      >
+        <svg class="i"><use href="#i-panel-left"></use></svg>
+      </button>
       <button class="icon-btn rail-close" title="收起" aria-label="收起目录" @click="state.railOpen = false">
         <svg class="i"><use href="#i-x"></use></svg>
       </button>
-    </div>
-
-    <!-- 后台导入气泡：转入后台 / 后台导入中 / 导入完成 -->
-    <div
-      class="imp-bubble"
-      id="impBubble"
-      role="status"
-      aria-live="polite"
-      :class="{ on: !!importBg.bubble }"
-      :style="{ top: anchor.top + 'px', right: anchor.right + 'px' }"
-    >
-      {{ importBg.bubble }}
     </div>
 
     <!-- 后台任务小面板（点导入按钮开关；同一时间仅 1 个任务） -->
@@ -589,6 +624,15 @@ onBeforeUnmount(() => {
           @click="onRefreshTree"
         >
           <svg class="i"><use href="#i-refresh"></use></svg>
+        </button>
+        <button
+          class="mini fold-btn"
+          id="focusNoteBtn"
+          title="聚焦当前笔记"
+          aria-label="聚焦当前笔记"
+          @click="onFocusNote"
+        >
+          <svg class="i"><use href="#i-locate"></use></svg>
         </button>
         <span class="grow"></span>
         <button

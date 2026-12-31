@@ -47,6 +47,16 @@ function dirSelected(path: string): boolean {
   return state.prefs.dir === path && !state.selected && state.view !== 'trash'
 }
 
+/** 正在播放删除过渡的节点（删除请求发出前给行加收起动画） */
+function isLeaving(key: string): boolean {
+  return !!state.leavingKeys[key]
+}
+
+/** 刚拖拽落位 / 改名刷新的行：短暂高亮 + 弹入 */
+function isJustMoved(key: string): boolean {
+  return state.movedKey === key
+}
+
 function openRow(id: string) {
   // 拖拽刚结束（dragend 后 300ms 内）忽略行 click，避免拖完笔记被打开
   if (isRowClickSuppressed()) return
@@ -75,13 +85,6 @@ function onCaretClick(path: string) {
 function onRowPointerDown(e: MouseEvent) {
   if (e.button !== 0) return
   notePointerDown(e.clientX, e.clientY)
-}
-
-/** 行内联样式：缩进层级 + 目录色（--dir-color） */
-function rowStyle(node: TreeNode): string {
-  const base = '--d:' + props.depth
-  if (!node.color) return base
-  return base + ';--dir-color:' + node.color
 }
 
 /* ---------------- 就地新建子目录 ---------------- */
@@ -219,6 +222,14 @@ function parentOf(p: string): string {
 
 /** dragstart 的统一阈值检查：位移不足阈值（mousedown 后手抖误触）时取消本次拖动 */
 function allowDragStart(e: DragEvent): boolean {
+  // 正在播放删除过渡的行不参与拖动
+  const row = (e.currentTarget as HTMLElement | null)?.closest?.('.tree-row.is-leaving')
+  if (row) {
+    e.preventDefault()
+    clearPointerDown()
+    resetDrag()
+    return false
+  }
   if (!pointerMovedBeyondThreshold(e)) {
     e.preventDefault()
     clearPointerDown()
@@ -377,6 +388,8 @@ function onDrop(e: DragEvent) {
       :key="'root-' + n.id"
       class="tree-row tree-note"
       :class="{
+        'is-leaving': isLeaving('n:' + n.id),
+        'just-moved': isJustMoved('n:' + n.id),
         'is-dragging': drag.active && drag.kind === 'note' && drag.id === n.id,
         'drop-before': drag.overKey === 'n:' + n.id && drag.overPos === 'before',
         'drop-after': drag.overKey === 'n:' + n.id && drag.overPos === 'after',
@@ -423,16 +436,16 @@ function onDrop(e: DragEvent) {
       class="tree-row tree-dir"
       :class="{
         'is-open': isOpen(node),
-        'has-color': !!node.color,
+        'is-leaving': isLeaving('d:' + node.path),
+        'just-moved': isJustMoved('d:' + node.path),
         'is-dragging': drag.active && drag.kind === 'dir' && drag.id === node.path,
         'drop-before': drag.overKey === 'd:' + node.path && drag.overPos === 'before',
         'drop-after': drag.overKey === 'd:' + node.path && drag.overPos === 'after',
         'drop-into': drag.overKey === 'd:' + node.path && drag.overPos === 'into',
       }"
       :data-dir="node.path"
-      :data-color="node.color || ''"
       :draggable="reorderable ? 'true' : undefined"
-      :style="rowStyle(node)"
+      :style="'--d:' + props.depth"
       :aria-selected="dirSelected(node.path) ? 'true' : 'false'"
       @mousedown="onRowPointerDown"
       @click="onDirClick(node.path)"
@@ -488,6 +501,8 @@ function onDrop(e: DragEvent) {
         :key="n.id"
         class="tree-row tree-note"
         :class="{
+          'is-leaving': isLeaving('n:' + n.id),
+          'just-moved': isJustMoved('n:' + n.id),
           'is-dragging': drag.active && drag.kind === 'note' && drag.id === n.id,
           'drop-before': drag.overKey === 'n:' + n.id && drag.overPos === 'before',
           'drop-after': drag.overKey === 'n:' + n.id && drag.overPos === 'after',

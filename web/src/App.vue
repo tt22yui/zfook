@@ -18,7 +18,6 @@ import Editor from './components/Editor.vue'
 import TrashView from './components/TrashView.vue'
 import CommandPalette from './components/CommandPalette.vue'
 import SettingsPop from './components/SettingsPop.vue'
-import DirPop from './components/DirPop.vue'
 import AboutSheet from './components/AboutSheet.vue'
 import ConfirmDialog from './components/ConfirmDialog.vue'
 import ToastBar from './components/ToastBar.vue'
@@ -33,6 +32,7 @@ useViewportWatch()
 watchEffect(() => {
   document.body.classList.toggle('view-trash', state.view === 'trash')
   document.body.classList.toggle('rail-open', state.railOpen)
+  document.body.classList.toggle('rail-collapsed', !!state.prefs.railCollapsed)
 })
 
 // 网页标题（浏览器标签页）：显示当前笔记标题；无笔记 / 回收站时回到默认标题
@@ -59,6 +59,10 @@ function onKeydown(e: KeyboardEvent) {
   const mod = e.ctrlKey || e.metaKey
 
   if (e.key === 'Escape') {
+    if (state.edMenu.show) {
+      closeNoteCtx()
+      return
+    }
     if (state.ctxMenu.show) {
       closeNoteCtx()
       return
@@ -77,10 +81,6 @@ function onKeydown(e: KeyboardEvent) {
     }
     if (state.importOpen) {
       state.importOpen = false
-      return
-    }
-    if (state.dirPopOpen) {
-      state.dirPopOpen = false
       return
     }
     if (state.settingsOpen) {
@@ -124,10 +124,8 @@ function onMousedown(e: MouseEvent) {
   if (state.settingsOpen && !t.closest('#setPop') && !t.closest('#setBtn')) {
     state.settingsOpen = false
   }
-  if (state.dirPopOpen && !t.closest('#dirPop') && !t.closest('#dirPick')) {
-    state.dirPopOpen = false
-  }
   if (state.ctxMenu.show && !t.closest('#noteCtx')) closeNoteCtx()
+  if (state.edMenu.show && !t.closest('#edCtx')) closeNoteCtx()
 }
 
 function onScroll() {
@@ -188,7 +186,6 @@ onBeforeUnmount(() => {
   </div>
   <CommandPalette />
   <SettingsPop />
-  <DirPop />
   <AboutSheet />
   <ConfirmDialog />
   <ContextMenu />

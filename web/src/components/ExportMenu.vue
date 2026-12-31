@@ -102,7 +102,8 @@ onBeforeUnmount(() => {
     class="icon-btn export-btn"
     :class="{ 'is-open': open }"
     id="exportBtn"
-    title="导出"
+    :disabled="!hasNote"
+    :title="hasNote ? '导出 Markdown / PDF' : '导出（先打开一篇笔记）'"
     aria-label="导出"
     aria-haspopup="menu"
     :aria-expanded="open ? 'true' : 'false'"
@@ -131,7 +132,7 @@ onBeforeUnmount(() => {
         <span class="badge md" aria-hidden="true">.md</span>
         <span class="exp-txt">
           <b>Markdown 文件</b>
-          <span>原始 Markdown 文本</span>
+          <span>Markdown 文本 · 图片内嵌</span>
         </span>
         <svg class="i arrow" aria-hidden="true"><use href="#i-chev"></use></svg>
       </button>
@@ -140,14 +141,14 @@ onBeforeUnmount(() => {
         <span class="badge pdf" aria-hidden="true">.pdf</span>
         <span class="exp-txt">
           <b>PDF 文档</b>
-          <span>后台生成 PDF 文件</span>
+          <span>后台生成 PDF · 含图片</span>
         </span>
         <svg class="i arrow" aria-hidden="true"><use href="#i-chev"></use></svg>
       </button>
 
       <div class="exp-foot">
         <svg class="i" aria-hidden="true"><use href="#i-info"></use></svg>
-        PDF 由后台生成，文件名用笔记标题
+        文件名用笔记标题，图片一并导出
       </div>
     </div>
   </Teleport>
