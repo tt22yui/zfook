@@ -715,3 +715,29 @@ func TestSearchAPITotalAndSnippet(t *testing.T) {
 		t.Fatalf("missing total: %v", out)
 	}
 }
+
+func TestSearchAPIScope(t *testing.T) {
+	srv, _ := newTestServer(t)
+	if code, out := doJSON(t, "POST", srv.URL+"/api/notes", map[string]any{
+		"dir": "root/inbox", "content": "正文只有普通内容\n", "title": "部署标题",
+	}); code != 201 {
+		t.Fatalf("create title = %d %v", code, out)
+	}
+	if code, out := doJSON(t, "POST", srv.URL+"/api/notes", map[string]any{
+		"dir": "root/inbox", "content": "正文包含部署说明\n", "title": "普通标题",
+	}); code != 201 {
+		t.Fatalf("create body = %d %v", code, out)
+	}
+	code, out := doJSON(t, "GET", srv.URL+"/api/search?q=%E9%83%A8%E7%BD%B2&scope=title", nil)
+	if code != 200 || out["total"] != float64(1) {
+		t.Fatalf("scope=title = %d %v", code, out)
+	}
+	code, out = doJSON(t, "GET", srv.URL+"/api/search?q=%E9%83%A8%E7%BD%B2&scope=body", nil)
+	if code != 200 || out["total"] != float64(1) {
+		t.Fatalf("scope=body = %d %v", code, out)
+	}
+	code, out = doJSON(t, "GET", srv.URL+"/api/search?q=%E9%83%A8%E7%BD%B2&scope=all", nil)
+	if code != 200 || out["total"] != float64(2) {
+		t.Fatalf("scope=all = %d %v", code, out)
+	}
+}

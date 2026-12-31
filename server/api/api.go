@@ -484,11 +484,12 @@ func (h *handler) destroyTrash(w http.ResponseWriter, r *http.Request) {
 
 func (h *handler) search(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query().Get("q")
+	scope := r.URL.Query().Get("scope")
 	limit := 20
 	if v, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && v > 0 && v <= 50 {
 		limit = v
 	}
-	items, total, err := h.s.SearchWithTotal(q, limit)
+	items, total, err := h.s.SearchWithScope(q, scope, limit)
 	if err != nil {
 		storeErr(w, err)
 		return

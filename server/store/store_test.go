@@ -1343,3 +1343,64 @@ func TestLegacyManifestWithoutRootsLoadsExtraTopDirs(t *testing.T) {
 		t.Fatalf("manifest version=%d roots=%v, want v2 without roots", after.Version, after.Roots)
 	}
 }
+
+func TestSearchScope(t *testing.T) {
+	s := newTestStore(t)
+	if _, err := s.CreateDir("root/inbox"); err != nil {
+		t.Fatal(err)
+	}
+	// 标题命中、正文不含关键词
+	if _, err := s.CreateNote("root/inbox", "正文只有普通内容\n", nil, "部署标题"); err != nil {
+		t.Fatal(err)
+	}
+	// 正文命中、标题不含关键词
+	if _, err := s.CreateNote("root/inbox", "正文包含部署细节说明\n", nil, "普通标题"); err != nil {
+		t.Fatal(err)
+	}
+	// 标题和正文都含（长词用 FTS 路径）
+	if _, err := s.CreateNote("root/inbox", "另一段正文也提部署细节\n", nil, "部署细节标题"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 短查询（LIKE 路径）
+	hits, total, err := s.SearchWithScope("部署", "title", 20)
+	if err != nil || total != 2 || len(hits) != 2 {
+		t.Fatalf("scope=title short: total=%d hits=%d err=%v", total, len(hits), err)
+	}
+	for _, h := range hits {
+		if h.Snippet != "" {
+			t.Fatalf("title scope snippet should be empty, got %q", h.Snippet)
+		}
+	}
+	hits, total, err = s.SearchWithScope("部署", "body", 20)
+	if err != nil || total != 2 || len(hits) != 2 {
+		t.Fatalf("scope=body short: total=%d hits=%d err=%v", total, len(hits), err)
+	}
+	for _, h := range hits {
+		if !strings.Contains(h.Snippet, "<mark>部署</mark>") {
+			t.Fatalf("body scope snippet missing mark: %q", h.Snippet)
+		}
+	}
+	_, total, err = s.SearchWithScope("部署", "all", 20)
+	if err != nil || total != 3 {
+		t.Fatalf("scope=all short: total=%d err=%v", total, err)
+	}
+
+	// 长查询（FTS 路径）
+	hits, total, err = s.SearchWithScope("部署细节", "title", 20)
+	if err != nil || total != 1 || len(hits) != 1 || hits[0].Title != "部署细节标题" {
+		t.Fatalf("scope=title fts: total=%d hits=%+v err=%v", total, hits, err)
+	}
+	if hits[0].Snippet != "" {
+		t.Fatalf("title scope fts snippet should be empty, got %q", hits[0].Snippet)
+	}
+	hits, total, err = s.SearchWithScope("部署细节", "body", 20)
+	if err != nil || total != 2 || len(hits) != 2 {
+		t.Fatalf("scope=body fts: total=%d hits=%d err=%v", total, len(hits), err)
+	}
+	for _, h := range hits {
+		if !strings.Contains(h.Snippet, "<mark>部署细节</mark>") {
+			t.Fatalf("body scope fts snippet missing mark: %q", h.Snippet)
+		}
+	}
+}

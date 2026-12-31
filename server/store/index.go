@@ -288,12 +288,20 @@ func (s *Store) Search(q string, limit int) ([]SearchHit, error) {
 }
 
 // SearchWithTotal 与 Search 相同，但额外返回命中总数（不受 limit 限制）。
-// 两种路径的 Snippet 都是「已转义 HTML、只保留 <mark> 标记」的安全片段：
-// 长查询走 FTS5 snippet()，短查询走 likeSnippet()；正文无命中（仅标题/标签命中）时为空字符串。
 func (s *Store) SearchWithTotal(q string, limit int) ([]SearchHit, int, error) {
+	return s.SearchWithScope(q, "all", limit)
+}
+
+// SearchWithScope 支持范围筛选：scope 为 "title"（仅标题）、"body"（仅正文）或 "all"（默认）。
+// 两种路径的 Snippet 都是「已转义 HTML、只保留 <mark> 标记」的安全片段：
+// 长查询走 FTS5 snippet()，短查询走 likeSnippet()；标题命中（仅标题范围或正文无命中）时为空字符串。
+func (s *Store) SearchWithScope(q, scope string, limit int) ([]SearchHit, int, error) {
 	q = strings.TrimSpace(q)
 	if q == "" {
 		return []SearchHit{}, 0, nil
+	}
+	if scope != "title" && scope != "body" {
+		scope = "all"
 	}
 	if limit <= 0 || limit > 50 {
 		limit = 20
@@ -302,14 +310,25 @@ func (s *Store) SearchWithTotal(q string, limit int) ([]SearchHit, int, error) {
 
 	if utf8.RuneCountInString(q) >= 3 {
 		phrase := `"` + strings.ReplaceAll(q, `"`, `""`) + `"`
+		match := phrase
+		switch scope {
+		case "title":
+			match = `title : ` + phrase
+		case "body":
+			match = `body : ` + phrase
+		}
+		snippetExpr := "snippet(notes_fts, 2, char(1), char(2), '…', 12)"
+		if scope == "title" {
+			snippetExpr = "''"
+		}
 		total := 0
 		countErr := s.idx.db.QueryRow(`
 			SELECT count(*) FROM notes_fts JOIN note_cache c ON c.id = notes_fts.id
-			WHERE notes_fts MATCH ?`, phrase).Scan(&total)
+			WHERE notes_fts MATCH ?`, match).Scan(&total)
 		rows, err := s.idx.db.Query(`
-			SELECT c.id, c.title, c.updated, snippet(notes_fts, 2, char(1), char(2), '…', 12)
+			SELECT c.id, c.title, c.updated, `+snippetExpr+`
 			FROM notes_fts JOIN note_cache c ON c.id = notes_fts.id
-			WHERE notes_fts MATCH ? ORDER BY notes_fts.rank LIMIT ?`, phrase, limit)
+			WHERE notes_fts MATCH ? ORDER BY notes_fts.rank LIMIT ?`, match, limit)
 		if err == nil {
 			defer rows.Close()
 			for rows.Next() {
@@ -336,12 +355,24 @@ func (s *Store) SearchWithTotal(q string, limit int) ([]SearchHit, int, error) {
 	}
 
 	like := "%" + escapeLike(q) + "%"
+	var where string
+	var args []any
+	switch scope {
+	case "title":
+		where = `title LIKE ? ESCAPE '\'`
+		args = []any{like}
+	case "body":
+		where = `body LIKE ? ESCAPE '\'`
+		args = []any{like}
+	default:
+		where = `title LIKE ? ESCAPE '\' OR body LIKE ? ESCAPE '\' OR tags LIKE ? ESCAPE '\'`
+		args = []any{like, like, like}
+	}
 	total := 0
-	countErr := s.idx.db.QueryRow(`SELECT count(*) FROM note_cache
-		WHERE title LIKE ? ESCAPE '\' OR body LIKE ? ESCAPE '\' OR tags LIKE ? ESCAPE '\'`, like, like, like).Scan(&total)
-	rows, err := s.idx.db.Query(`SELECT id, title, updated, body FROM note_cache
-		WHERE title LIKE ? ESCAPE '\' OR body LIKE ? ESCAPE '\' OR tags LIKE ? ESCAPE '\'
-		ORDER BY updated DESC LIMIT ?`, like, like, like, limit)
+	countErr := s.idx.db.QueryRow(`SELECT count(*) FROM note_cache WHERE `+where, args...).Scan(&total)
+	queryArgs := append(append([]any{}, args...), limit)
+	rows, err := s.idx.db.Query(`SELECT id, title, updated, body FROM note_cache WHERE `+where+`
+		ORDER BY updated DESC LIMIT ?`, queryArgs...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -352,12 +383,16 @@ func (s *Store) SearchWithTotal(q string, limit int) ([]SearchHit, int, error) {
 			continue
 		}
 		t, _ := time.Parse(time.RFC3339, updated)
+		snippet := ""
+		if scope != "title" {
+			snippet = likeSnippet(body, q)
+		}
 		out = append(out, SearchHit{
 			ID:      id,
 			Title:   title,
 			Dir:     s.folderOf(id),
 			Updated: t,
-			Snippet: likeSnippet(body, q),
+			Snippet: snippet,
 		})
 	}
 	if countErr != nil || total < len(out) {
