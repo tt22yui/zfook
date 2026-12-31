@@ -81,7 +81,6 @@ func (s *Store) migrateRootSchema() error {
 		nf[nk] = &folderEntry{
 			Dirs:  prefixDirList(e.Dirs),
 			Notes: append([]string{}, e.Notes...),
-			Color: e.Color,
 		}
 	}
 

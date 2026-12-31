@@ -411,7 +411,6 @@ type TreeNode struct {
 	Path  string      `json:"path"`
 	Name  string      `json:"name"`
 	Count int         `json:"total"`
-	Color string      `json:"color,omitempty"`
 	Dirs  []*TreeNode `json:"dirs"`
 	Notes []NoteMeta  `json:"notes"`
 }
@@ -466,7 +465,7 @@ func (s *Store) BuildTree(tag, q string) *TreeNode {
 		if !ok {
 			return nil
 		}
-		node := &TreeNode{Path: path, Name: baseOf(path), Color: e.Color, Dirs: []*TreeNode{}, Notes: []NoteMeta{}}
+		node := &TreeNode{Path: path, Name: baseOf(path), Dirs: []*TreeNode{}, Notes: []NoteMeta{}}
 		for _, id := range e.Notes {
 			if m, ok := byID[id]; ok {
 				node.Notes = append(node.Notes, m)

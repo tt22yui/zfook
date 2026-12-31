@@ -114,9 +114,6 @@ func TestRootMigrationIdempotentAndBackup(t *testing.T) {
 	if !strSliceEqual(mf.Folders[RootDir].Dirs, []string{"root/inbox", "root/notes", "root/导入"}) {
 		t.Fatalf("top-level order = %v, want legacy Roots order", mf.Folders[RootDir].Dirs)
 	}
-	if mf.Folders["root/inbox/技术"].Color != "#c8a25a" {
-		t.Fatalf("color lost after migration: %+v", mf.Folders["root/inbox/技术"])
-	}
 	root := s.BuildTree("", "")
 	if root.Count != 2 || len(root.Notes) != 0 {
 		t.Fatalf("root notes should be empty after migration: %+v", root)

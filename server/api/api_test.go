@@ -688,54 +688,6 @@ func TestStoreErrHidesInternalDetail(t *testing.T) {
 	}
 }
 
-func TestDirColorAPI(t *testing.T) {
-	srv, _ := newTestServer(t)
-	// 建目录
-	code, out := doJSON(t, "POST", srv.URL+"/api/dirs", map[string]any{"path": "root/notes/工作/子"})
-	if code != 201 {
-		t.Fatalf("create dir = %d %v", code, out)
-	}
-	// PATCH 正常：格式归一
-	code, out = doJSON(t, "PATCH", srv.URL+"/api/dirs/root/notes/工作", map[string]any{"color": "#ABC"})
-	if code != 200 || out["ok"] != true || out["color"] != "#aabbcc" {
-		t.Fatalf("patch color = %d %v", code, out)
-	}
-	// 递归应用到子树
-	code, out = doJSON(t, "PATCH", srv.URL+"/api/dirs/root/notes/工作", map[string]any{"color": "#6FA9A4", "recursive": true})
-	if code != 200 || out["color"] != "#6fa9a4" {
-		t.Fatalf("patch recursive = %d %v", code, out)
-	}
-	code, out = doJSON(t, "GET", srv.URL+"/api/tree", nil)
-	if code != 200 {
-		t.Fatalf("tree = %d %v", code, out)
-	}
-	raw, _ := json.Marshal(out)
-	if !strings.Contains(string(raw), `"color":"#6fa9a4"`) {
-		t.Fatalf("tree missing color: %s", raw)
-	}
-	// root 之下的普通目录也可设色
-	doJSON(t, "POST", srv.URL+"/api/dirs", map[string]any{"path": "root/inbox"})
-	code, out = doJSON(t, "PATCH", srv.URL+"/api/dirs/root/inbox", map[string]any{"color": "#c8a25a"})
-	if code != 200 || out["color"] != "#c8a25a" {
-		t.Fatalf("root color = %d %v", code, out)
-	}
-	// 非法颜色 400 invalid_color
-	code, out = doJSON(t, "PATCH", srv.URL+"/api/dirs/root/notes/工作", map[string]any{"color": "nope"})
-	if code != 400 || errCode(out) != "invalid_color" {
-		t.Fatalf("invalid color = %d %v", code, out)
-	}
-	// 清除
-	code, out = doJSON(t, "PATCH", srv.URL+"/api/dirs/root/notes/工作", map[string]any{"color": "", "recursive": true})
-	if code != 200 || out["color"] != "" {
-		t.Fatalf("clear color = %d %v", code, out)
-	}
-	// 不存在的目录 404
-	code, out = doJSON(t, "PATCH", srv.URL+"/api/dirs/root/notes/不存在", map[string]any{"color": "#123456"})
-	if code != 404 {
-		t.Fatalf("missing dir color = %d %v", code, out)
-	}
-}
-
 func TestSearchAPITotalAndSnippet(t *testing.T) {
 	srv, _ := newTestServer(t)
 	if code, out := doJSON(t, "POST", srv.URL+"/api/notes", map[string]any{
