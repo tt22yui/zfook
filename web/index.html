@@ -5,6 +5,63 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="dark light">
   <title>泽波笔记 · zfook</title>
+  <script>
+    /* 首屏主题预设：在样式生效前按本地偏好定好明暗，避免启动画面先闪一下错误主题（boot() 完成后还会按服务端偏好校正） */
+    try {
+      var zfPrefs = JSON.parse(localStorage.getItem('zfook.ui.v1') || 'null');
+      var zfTheme = zfPrefs && zfPrefs.theme;
+      if (zfTheme === 'light' || (zfTheme === 'auto' && window.matchMedia && !window.matchMedia('(prefers-color-scheme: dark)').matches)) {
+        document.documentElement.setAttribute('data-theme', 'light');
+      }
+    } catch (e) {}
+  </script>
+  <!-- 启动画面（方案 A · 墨落）：内联样式，JS 未到达也能立即呈现；boot() 结束后由内联脚本淡出移除 -->
+  <style id="zf-splash-style">
+    #zfSplash{
+      --zfs-bg:#0C0D0F;--zfs-panel:#111316;--zfs-fg:#E9E7E3;--zfs-mute:#6B7079;
+      --zfs-line:#23262B;--zfs-line-soft:#1B1E22;--zfs-accent:#D9B26A;--zfs-accent-soft:rgba(217,178,106,.13);
+      position:fixed;inset:0;z-index:2147483000;display:none;align-items:center;justify-content:center;
+      background:var(--zfs-bg);color:var(--zfs-fg);cursor:default;
+      -webkit-user-select:none;user-select:none;
+      font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","HarmonyOS Sans SC","Microsoft YaHei","Noto Sans SC",sans-serif;
+    }
+    html[data-theme="light"] #zfSplash{
+      --zfs-bg:#FBFAF7;--zfs-panel:#F4F2ED;--zfs-fg:#17181A;--zfs-mute:#8A8E95;
+      --zfs-line:#E1DCD1;--zfs-line-soft:#EBE7DE;--zfs-accent:#8F6326;--zfs-accent-soft:rgba(143,99,38,.09);
+    }
+    #zfSplash.is-on{display:flex}
+    #zfSplash.is-out{opacity:0;transform:scale(1.012);transition:opacity 320ms ease,transform 420ms cubic-bezier(.2,.8,.2,1)}
+    #zfSplash.is-out.is-skip{transition:opacity 180ms ease}
+    #zfSplash .zfs-inner{display:flex;flex-direction:column;align-items:center;justify-content:center}
+    #zfSplash .zfs-logo{width:70px;height:70px;filter:drop-shadow(0 14px 30px rgba(0,0,0,.28))}
+    #zfSplash .zfs-logo .zfs-lg-bg{fill:var(--zfs-panel);stroke:var(--zfs-line)}
+    #zfSplash .zfs-logo path{fill:var(--zfs-accent);transform-box:fill-box;transform-origin:center}
+    #zfSplash .zfs-lg-a{--o:.42;animation:zfsStroke .46s cubic-bezier(.2,.8,.2,1) .06s both}
+    #zfSplash .zfs-lg-b{--o:.95;animation:zfsStroke .46s cubic-bezier(.2,.8,.2,1) .18s both}
+    @keyframes zfsStroke{from{opacity:0;transform:translateY(15px)}to{opacity:var(--o);transform:none}}
+    #zfSplash .zfs-word{display:flex;gap:.3em;margin-top:20px;padding-left:.3em;font-size:23px;font-weight:650;line-height:1.2}
+    #zfSplash .zfs-word span{display:inline-block;opacity:0;transform:translateY(7px);filter:blur(3px);animation:zfsLetter .5s cubic-bezier(.2,.8,.2,1) both}
+    #zfSplash .zfs-word span:nth-child(1){animation-delay:.28s}
+    #zfSplash .zfs-word span:nth-child(2){animation-delay:.33s}
+    #zfSplash .zfs-word span:nth-child(3){animation-delay:.38s}
+    #zfSplash .zfs-word span:nth-child(4){animation-delay:.43s}
+    #zfSplash .zfs-word span:nth-child(5){animation-delay:.48s}
+    @keyframes zfsLetter{to{opacity:1;transform:none;filter:blur(0)}}
+    #zfSplash .zfs-sub{margin-top:6px;font-size:11px;line-height:1.6;letter-spacing:.44em;padding-left:.44em;color:var(--zfs-mute);opacity:0;animation:zfsFade .5s ease .56s both}
+    @keyframes zfsFade{to{opacity:1}}
+    #zfSplash .zfs-line{margin-top:28px;width:108px;height:2px;border-radius:2px;background:var(--zfs-line-soft);overflow:hidden}
+    #zfSplash .zfs-line i{display:block;height:100%;width:0;border-radius:2px;background:linear-gradient(90deg,var(--zfs-accent-soft),var(--zfs-accent));animation:zfsLine 1s cubic-bezier(.35,.1,.3,1) .58s both}
+    @keyframes zfsLine{to{width:100%}}
+    @media (prefers-reduced-motion: reduce){
+      #zfSplash.is-out,#zfSplash.is-out.is-skip{transform:none;transition:opacity 140ms ease}
+      #zfSplash .zfs-lg-a,#zfSplash .zfs-lg-b,#zfSplash .zfs-word span,#zfSplash .zfs-sub,#zfSplash .zfs-line i{animation:none!important}
+      #zfSplash .zfs-lg-a{opacity:.42}
+      #zfSplash .zfs-lg-b{opacity:.95}
+      #zfSplash .zfs-word span{opacity:1;transform:none;filter:none}
+      #zfSplash .zfs-sub{opacity:1}
+      #zfSplash .zfs-line i{width:100%}
+    }
+  </style>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 44 44'%3E%3Crect width='44' height='44' rx='9' fill='%23111316'/%3E%3Cpath d='M6 30 20 4h7L13 30z' fill='%23D9B26A' opacity='.35'/%3E%3Cpath d='M16 40 30 14h7L23 40z' fill='%23D9B26A' opacity='.85'/%3E%3C/svg%3E">
   <link rel="icon" type="image/png" sizes="64x64" href="./favicon.png">
   <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png">
@@ -51,6 +108,93 @@
   </svg>
 </head>
 <body>
+  <!-- 启动画面（方案 A · 墨落）：boot 超过 200ms 仍未就绪才展示；就绪后淡出移除，点击或按键可立即跳过 -->
+  <div id="zfSplash" role="status" aria-label="泽波笔记正在启动">
+    <div class="zfs-inner" aria-hidden="true">
+      <svg class="zfs-logo" viewBox="0 0 44 44" aria-hidden="true">
+        <rect class="zfs-lg-bg" width="44" height="44" rx="9"></rect>
+        <path class="zfs-lg-a" d="M6 30 20 4h7L13 30z"></path>
+        <path class="zfs-lg-b" d="M16 40 30 14h7L23 40z"></path>
+      </svg>
+      <div class="zfs-word"><span>z</span><span>f</span><span>o</span><span>o</span><span>k</span></div>
+      <div class="zfs-sub">泽波笔记</div>
+      <div class="zfs-line"><i></i></div>
+    </div>
+  </div>
+  <script>
+    (function () {
+      var el = document.getElementById('zfSplash');
+      if (!el || /[?&]nosplash=1(?:&|$)/.test(location.search)) {
+        if (el && el.parentNode) el.parentNode.removeChild(el);
+        window.__zfSplashDone = function () {};
+        return;
+      }
+      var SHOW_AFTER = 200; // boot 超过该时长仍未就绪才展示，避免一闪而过
+      var MIN_SHOW = 1000; // 展示后最短停留，让入场的斜线与字标基本落位
+      var FADE_MS = 320; // 就绪淡出时长
+      var SKIP_MS = 180; // 点击 / 按键跳过时的淡出时长
+      var done = false, revealed = false, fading = false, removed = false, shownAt = 0;
+      var showTimer = 0, finishTimer = 0;
+      function onKey(e) {
+        if (!revealed || removed || e.repeat) return;
+        e.preventDefault();
+        e.stopPropagation();
+        skip();
+      }
+      function remove() {
+        if (removed) return;
+        removed = true;
+        window.removeEventListener('keydown', onKey, true);
+        if (el.parentNode) el.parentNode.removeChild(el);
+      }
+      function fade(ms, fast) {
+        if (fading || removed) return;
+        fading = true;
+        clearTimeout(finishTimer);
+        if (fast) el.classList.add('is-skip');
+        el.classList.add('is-out');
+        setTimeout(remove, ms);
+      }
+      function skip() {
+        if (!revealed || fading || removed) return;
+        fade(SKIP_MS, true);
+      }
+      function reveal() {
+        if (done || revealed || removed) return;
+        revealed = true;
+        shownAt = Date.now();
+        el.classList.add('is-on');
+      }
+      el.addEventListener('pointerdown', function (e) {
+        if (!revealed || fading) return;
+        e.preventDefault();
+        e.stopPropagation();
+        skip();
+      });
+      el.addEventListener('click', function (e) {
+        if (!revealed) return;
+        e.preventDefault();
+        e.stopPropagation();
+      });
+      window.addEventListener('keydown', onKey, true);
+      // 由 main.ts 在 boot() 结束（成功或失败）后调用
+      window.__zfSplashDone = function () {
+        if (done) return;
+        done = true;
+        clearTimeout(showTimer);
+        if (!revealed) {
+          remove();
+          return;
+        }
+        if (fading) return;
+        var wait = Math.max(0, shownAt + MIN_SHOW - Date.now());
+        finishTimer = setTimeout(function () {
+          fade(FADE_MS, false);
+        }, wait);
+      };
+      showTimer = setTimeout(reveal, SHOW_AFTER);
+    })();
+  </script>
   <div id="app"></div>
   <script type="module" src="/src/main.ts"></script>
 </body>

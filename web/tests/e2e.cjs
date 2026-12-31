@@ -333,6 +333,11 @@ async function main() {
   await page.waitForTimeout(300);
 
   console.log('\n[1] 启动');
+  // 启动画面（方案 A · 墨落）：boot 完成后淡出并移除；等待它收尾并断言没有残留遮挡（正常 ≤ 1.6s）
+  await page
+    .waitForFunction(() => !document.getElementById('zfSplash'), null, { timeout: 5000 })
+    .catch(() => {});
+  check('启动画面已收尾移除', await page.evaluate(() => !document.getElementById('zfSplash')));
   check('Vditor IR 已挂载', await page.evaluate(() => !!document.querySelector('#edVditor.vditor .vditor-ir pre.vditor-reset')));
   check(
     '目录树顶层是 inbox / notes',
