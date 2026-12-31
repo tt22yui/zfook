@@ -2,6 +2,7 @@ package pdf
 
 import (
 	"bytes"
+	"image/png"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/go-pdf/fpdf"
 	"github.com/yuin/goldmark/ast"
+	"golang.org/x/image/webp"
 )
 
 // maxImageBytes 单张图片的体积上限（超过就渲染成占位文字，避免把 PDF 撑爆）。
@@ -137,8 +139,8 @@ func (r *renderer) loadAttachment(dest string) (tp string, data []byte, ok bool)
 		return "", nil, false
 	}
 	tp = imageTypeOf(name)
-	if tp == "" {
-		return "", nil, false // webp 等 fpdf 不支持的格式
+	if tp == "" && !strings.EqualFold(filepath.Ext(name), ".webp") {
+		return "", nil, false
 	}
 	clean := filepath.Clean(filepath.FromSlash(name))
 	if clean == "." || filepath.IsAbs(clean) || strings.HasPrefix(clean, "..") {
@@ -161,8 +163,37 @@ func (r *renderer) loadAttachment(dest string) (tp string, data []byte, ok bool)
 	// 扩展名与实际内容不符时以内容为准（内容也认不出来就交给下面的可用性检查）
 	if sniff := sniffImageType(data); sniff != "" {
 		tp = sniff
+		return tp, data, true
+	}
+	// WebP：fpdf 不能直接注册，先解码再转成 PNG（保证含 WebP 图片的笔记导出 PDF 时也能带上图）
+	if isWebP(data) {
+		if pngData, ok := transcodeWebP(data); ok {
+			return "PNG", pngData, true
+		}
+		return "", nil, false
+	}
+	if tp == "" {
+		return "", nil, false
 	}
 	return tp, data, true
+}
+
+// isWebP 按文件头判断是否是 WebP（RIFF....WEBP）。
+func isWebP(data []byte) bool {
+	return len(data) >= 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WEBP"
+}
+
+// transcodeWebP 把 WebP 解码后无损转成 PNG，交给 fpdf 注册。
+func transcodeWebP(data []byte) ([]byte, bool) {
+	img, err := webp.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, false
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		return nil, false
+	}
+	return buf.Bytes(), true
 }
 
 // imageTypeOf 按扩展名判断图片类型；不支持的格式返回空串。
