@@ -257,6 +257,41 @@ func TestHTMLToMarkdown(t *testing.T) {
 	}
 }
 
+// TestOneNoteTaskListAndTableCellLayout 覆盖 one2html 2.0.1 更贴近真实输出的结构：
+// 复选框标签包在带 style 的 span 里、ul.tagged-list 嵌套、div 上的待办标签，
+// 以及表格单元格里多个大纲块 / 缩进 / 换行 / 待办项。
+func TestOneNoteTaskListAndTableCellLayout(t *testing.T) {
+	page := `<!DOCTYPE html><html><head><title>待办与表格</title></head><body>
+<div class="title"><div class="container-outline"><div class="outline-element"><span>待办与表格</span></div></div></div>
+<div class="container-outline">
+<ul class="tagged-list">
+<li class="outline-element" style="margin-left: 0px;"><span style="color: rgb(0, 0, 0);"><span class="note-tag-icon icon-0 -checkbox -normal" role="checkbox" aria-checked="false" aria-disabled="true"><span class="text">☐</span></span>买牛奶</span></li>
+<li class="outline-element" style="margin-left: 0px;"><span><span class="note-tag-icon icon-1 -checkbox -normal" role="checkbox" aria-checked="true" aria-disabled="true"><span class="text">☑</span></span>写周报</span><ul class="tagged-list"><li class="outline-element" style="margin-left: 72px;"><span><span class="note-tag-icon icon-2 -checkbox -normal" role="checkbox" aria-checked="false"><span class="text">☐</span></span>子任务</span></li></ul></li>
+</ul>
+<div class="outline-element" style="margin-left: 0px;"><span class="note-tag-icon icon-3 -checkbox -normal" role="checkbox" aria-checked="false"><span class="text">☐</span></span>直接挂在 div 上的待办</div>
+</div>
+<div class="outline-element"><table cellspacing="0" cellpadding="0"><tr>
+<td><div class="outline-element" style="margin-left: 0px;"><p>第一行</p></div><div class="outline-element" style="margin-left: 72px;"><p>缩进行</p></div></td>
+<td><div class="outline-element" style="margin-left: 0px;"><p>行一<br>行二</p></div></td>
+<td><ul class="tagged-list"><li class="outline-element" style="margin-left: 0px;"><span class="note-tag-icon icon-4 -checkbox -normal" role="checkbox" aria-checked="true"><span class="text">☑</span></span>完成项</li></ul><div class="outline-element" style="margin-left: 72px;"><p>补充</p></div></td>
+</tr></table></div>
+</body></html>`
+	doc := mustParse(t, page)
+	md, _ := convertHTMLPage(doc, "笔记本/节", nil)
+	wants := []string{
+		"- [ ] 买牛奶",
+		"- [x] 写周报",
+		"  - [ ] 子任务",
+		"- [ ] 直接挂在 div 上的待办",
+		"| 第一行<br>&nbsp;&nbsp;&nbsp;&nbsp;缩进行 | 行一<br>行二 | - [x] 完成项<br>&nbsp;&nbsp;&nbsp;&nbsp;补充 |",
+	}
+	for _, w := range wants {
+		if !strings.Contains(md, w) {
+			t.Errorf("md missing %q\n---\n%s", w, md)
+		}
+	}
+}
+
 func TestCommitConflictRenameSkipAndKeepTimes(t *testing.T) {
 	st := openStore(t)
 	// 预置一篇同名笔记（在「inbox/周报」下）

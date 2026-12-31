@@ -4,6 +4,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"golang.org/x/net/html"
@@ -151,6 +152,11 @@ func (c *mdConverter) blockNodes(n *html.Node) []string {
 		if hasClass(n, "container-outline") {
 			return c.blocks(n)
 		}
+		// 待办项：one2html 的带标签项通常包在 ul.tagged-list > li 里，
+		// 但兼容直接落在 div / p 上的复选框标签（输出 - [ ] / - [x]）
+		if cb := inlineCheckbox(n); cb != nil {
+			return c.taskBlock(n, cb)
+		}
 		if hasClass(n, "outline-element") {
 			if hasBlockChild(n) {
 				return c.blocks(n)
@@ -174,6 +180,9 @@ func (c *mdConverter) blockNodes(n *html.Node) []string {
 		}
 		return []string{t}
 	case "p":
+		if cb := inlineCheckbox(n); cb != nil {
+			return c.taskBlock(n, cb)
+		}
 		t := cleanBlock(c.renderInlineChildren(n))
 		if t == "" {
 			return nil
@@ -411,6 +420,89 @@ func (c *mdConverter) renderInline(n *html.Node) string {
 	}
 }
 
+/* ---------------- 任务列表（复选框） ---------------- */
+
+// inlineCheckbox 在当前元素的「行内范围」里找复选框标签（span.note-tag-icon.-checkbox）：
+// 遇到块级后代就停下，避免把包含多个区块的父容器误判成一整条待办。
+func inlineCheckbox(n *html.Node) *html.Node {
+	for ch := n.FirstChild; ch != nil; ch = ch.NextSibling {
+		if !isElem(ch) {
+			continue
+		}
+		if isBlockTag(ch.Data) || ch.Data == "li" {
+			continue
+		}
+		if ch.Data == "span" && hasClass(ch, "note-tag-icon") && classContains(ch, "-checkbox") {
+			return ch
+		}
+		if r := inlineCheckbox(ch); r != nil {
+			return r
+		}
+	}
+	return nil
+}
+
+// findCheckbox 递归找复选框标签；skipLists=true 时不进入嵌套的 ul / ol（嵌套列表的标签归子项）。
+func findCheckbox(n *html.Node, skipLists bool) *html.Node {
+	for ch := n.FirstChild; ch != nil; ch = ch.NextSibling {
+		if !isElem(ch) {
+			continue
+		}
+		if skipLists && (ch.Data == "ul" || ch.Data == "ol") {
+			continue
+		}
+		if ch.Data == "span" && hasClass(ch, "note-tag-icon") && classContains(ch, "-checkbox") {
+			return ch
+		}
+		if r := findCheckbox(ch, skipLists); r != nil {
+			return r
+		}
+	}
+	return nil
+}
+
+func checkboxChecked(cb *html.Node) bool {
+	return cb != nil && attrVal(cb, "aria-checked") == "true"
+}
+
+func checkboxMarker(cb *html.Node) string {
+	if checkboxChecked(cb) {
+		return "- [x] "
+	}
+	return "- [ ] "
+}
+
+// taskBlock 把一个带复选框的块（div / p）渲染成任务列表项；块内其它块级子元素缩进 2 格续行。
+func (c *mdConverter) taskBlock(n *html.Node, cb *html.Node) []string {
+	marker := checkboxMarker(cb)
+	var inline strings.Builder
+	var childBlocks []*html.Node
+	for ch := n.FirstChild; ch != nil; ch = ch.NextSibling {
+		if isElem(ch) && (isBlockTag(ch.Data) || ch.Data == "li") {
+			childBlocks = append(childBlocks, ch)
+			continue
+		}
+		inline.WriteString(c.inlineSkip(ch, cb))
+	}
+	text := strings.TrimSpace(strings.ReplaceAll(inline.String(), "\u00a0", " "))
+	lines := make([]string, 0, 4)
+	if text != "" {
+		lines = append(lines, marker+text)
+	} else {
+		lines = append(lines, strings.TrimRight(marker, " "))
+	}
+	for _, b := range childBlocks {
+		for _, s := range c.blockNodes(b) {
+			for _, ln := range strings.Split(s, "\n") {
+				if strings.TrimSpace(ln) == "" {
+					continue
+				}
+				lines = append(lines, "  "+strings.TrimRight(ln, " \t"))
+			}
+		}
+	}
+	return []string{strings.Join(lines, "\n")}
+}
 func (c *mdConverter) renderSpan(n *html.Node) string {
 	if hasClass(n, "note-tag-icon") {
 		// 复选框等标记：emoji 模式输出 ☑ / ☐ / 其它标记 emoji 文本
@@ -573,37 +665,30 @@ func (c *mdConverter) renderList(n *html.Node, indent string, ordered bool) stri
 		if !isElem(li) || li.Data != "li" {
 			continue
 		}
-		// 找复选框标记（任务列表）
-		var cb *html.Node
-		hasCb := false
-		var walk func(*html.Node) *html.Node
-		walk = func(x *html.Node) *html.Node {
-			for ch := x.FirstChild; ch != nil; ch = ch.NextSibling {
-				if !isElem(ch) {
-					continue
-				}
-				if ch.Data == "span" && hasClass(ch, "note-tag-icon") && classContains(ch, "-checkbox") {
-					return ch
-				}
-				if ch.Data == "ul" || ch.Data == "ol" {
-					continue // 嵌套列表里的标记归子项
-				}
-				if r := walk(ch); r != nil {
-					return r
-				}
-			}
-			return nil
+		// 找复选框标记（任务列表）：先看行内范围，再看 li（跳过嵌套列表）
+		cb := inlineCheckbox(li)
+		if cb == nil {
+			cb = findCheckbox(li, true)
 		}
-		cb = walk(li)
-		hasCb = cb != nil
-		checked := hasCb && attrVal(cb, "aria-checked") == "true"
+		hasCb := cb != nil
 
-		// 收集 li 的直接内容（排除嵌套列表），并跳过复选框节点所在子树
+		// 收集 li 的直接内容（排除嵌套列表），并跳过复选框节点所在子树；
+		// 若 li 里还嵌着 p / div 等块（one2html 的富文本段落），按硬换行分段保留
 		var inline strings.Builder
 		var nested []*html.Node
 		for ch := li.FirstChild; ch != nil; ch = ch.NextSibling {
 			if isElem(ch) && (ch.Data == "ul" || ch.Data == "ol") {
 				nested = append(nested, ch)
+				continue
+			}
+			if isElem(ch) && (isBlockTag(ch.Data) || ch.Data == "li") {
+				seg := strings.TrimSpace(strings.ReplaceAll(c.inlineSkip(ch, cb), "\u00a0", " "))
+				if seg != "" {
+					if inline.Len() > 0 {
+						inline.WriteString("  \n")
+					}
+					inline.WriteString(seg)
+				}
 				continue
 			}
 			inline.WriteString(c.inlineSkip(ch, cb))
@@ -617,11 +702,7 @@ func (c *mdConverter) renderList(n *html.Node, indent string, ordered bool) stri
 			marker = itoa(idx) + ". "
 		}
 		if hasCb {
-			if checked {
-				marker = "- [x] "
-			} else {
-				marker = "- [ ] "
-			}
+			marker = checkboxMarker(cb)
 		}
 		if text != "" || len(nested) == 0 {
 			if text != "" {
@@ -686,6 +767,100 @@ func itoa(n int) string {
 
 /* ---------------- 表格 ---------------- */
 
+// indentNbsp 按元素的 style margin-left 计算缩进（转成 &nbsp; 个数）。
+// one2html 用 margin-left 表达 OneNote 大纲缩进，默认一级 0.75in ≈ 72px。
+func indentNbsp(n *html.Node) string {
+	ml := cssProp(attrVal(n, "style"), "margin-left")
+	if ml == "" {
+		return ""
+	}
+	px := 0.0
+	switch {
+	case strings.HasSuffix(ml, "px"):
+		if v, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(ml, "px")), 64); err == nil {
+			px = v
+		}
+	case strings.HasSuffix(ml, "pt"):
+		if v, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(ml, "pt")), 64); err == nil {
+			px = v * 4 / 3
+		}
+	case strings.HasSuffix(ml, "in"):
+		if v, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(ml, "in")), 64); err == nil {
+			px = v * 96
+		}
+	}
+	if px <= 0 {
+		return ""
+	}
+	// 每 36px 记 1 个单位，每个单位 2 个 &nbsp;；任何正缩进至少保留 1 级
+	units := int((px + 18) / 36)
+	if units < 1 {
+		units = 1
+	}
+	return strings.Repeat("&nbsp;", units*2)
+}
+
+// renderTableCell 把 td / th 的内容渲染成表格单元里的单行 Markdown：
+// - 单元格内多个大纲块 / 段落 / 列表项之间用 <br> 保留换行；
+// - margin-left 与嵌套列表的层级转成 &nbsp; 保留缩进（此前被 strings.Fields 压平丢失）。
+func (c *mdConverter) renderTableCell(td *html.Node) string {
+	var lines []string
+	var buf strings.Builder
+	flush := func() {
+		s := strings.TrimSpace(strings.ReplaceAll(buf.String(), "\u00a0", " "))
+		buf.Reset()
+		if s != "" {
+			lines = append(lines, s)
+		}
+	}
+	appendBlock := func(block *html.Node) {
+		prefix := indentNbsp(block)
+		for _, b := range c.blockNodes(block) {
+			for _, ln := range strings.Split(b, "\n") {
+				ln = strings.TrimRight(ln, " \t")
+				if strings.TrimSpace(ln) == "" {
+					continue
+				}
+				trimmed := strings.TrimLeft(ln, " ")
+				lead := len(ln) - len(trimmed)
+				lines = append(lines, prefix+strings.Repeat("&nbsp;", lead)+strings.TrimSpace(trimmed))
+			}
+		}
+	}
+	for ch := td.FirstChild; ch != nil; ch = ch.NextSibling {
+		if !isElem(ch) {
+			if strings.TrimSpace(strings.ReplaceAll(textContent(ch), "\u00a0", " ")) != "" {
+				buf.WriteString(c.renderInline(ch))
+			}
+			continue
+		}
+		if ch.Data == "br" {
+			flush()
+			continue
+		}
+		if isBlockTag(ch.Data) || ch.Data == "li" {
+			flush()
+			appendBlock(ch)
+			continue
+		}
+		buf.WriteString(c.renderInline(ch))
+	}
+	flush()
+
+	out := make([]string, 0, len(lines))
+	for _, ln := range lines {
+		for _, part := range strings.Split(ln, "  \n") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			part = strings.ReplaceAll(part, "|", "\\|")
+			out = append(out, part)
+		}
+	}
+	return strings.Join(out, "<br>")
+}
+
 func (c *mdConverter) renderTable(n *html.Node) string {
 	var rows [][]string
 	var collectTr func(*html.Node)
@@ -700,17 +875,7 @@ func (c *mdConverter) renderTable(n *html.Node) string {
 					if !isElem(td) || (td.Data != "td" && td.Data != "th") {
 						continue
 					}
-					cell := c.renderInlineChildren(td)
-					cell = strings.ReplaceAll(cell, "\u00a0", " ")
-					// 多段内容用 <br> 连接
-					parts := strings.Split(cell, "  \n")
-					for i := range parts {
-						parts[i] = strings.TrimSpace(parts[i])
-					}
-					s := strings.TrimSpace(strings.Join(parts, "<br>"))
-					s = strings.Join(strings.Fields(s), " ")
-					s = strings.ReplaceAll(s, "|", "\\|")
-					cells = append(cells, s)
+					cells = append(cells, c.renderTableCell(td))
 				}
 				if len(cells) > 0 {
 					rows = append(rows, cells)
