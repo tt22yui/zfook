@@ -2,7 +2,6 @@ package store
 
 import (
 	"errors"
-	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -21,7 +20,7 @@ var (
 // maxUploadBytes 单张图片的体积上限。
 const maxUploadBytes = 20 << 20
 
-// SaveUpload 把图片存进 attachments/YYYY/MM/<random>.<ext>，返回可在浏览器访问的 URL。
+// SaveUpload 把图片存进 attachments/YYYY/MM/<雪花ID>.<ext>，返回可在浏览器访问的 URL。
 func (s *Store) SaveUpload(origName string, data []byte) (string, error) {
 	if len(data) == 0 {
 		return "", ErrEmptyUpload
@@ -45,7 +44,8 @@ func (s *Store) SaveUpload(origName string, data []byte) (string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
-	name := fmt.Sprintf("%s-%s%s", now.Format("150405"), randomBase36(6), ext)
+	// 附件名用雪花算法生成（与笔记 ID 同一套 base36 单调递增 ID），避免时间戳+随机串碰撞
+	name := s.sf.next() + ext
 	p := filepath.Join(dir, name)
 	if err := writeAtomic(p, data); err != nil {
 		return "", err

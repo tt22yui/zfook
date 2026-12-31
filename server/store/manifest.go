@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -604,19 +605,57 @@ func (s *Store) DeleteDir(dir string) (int, error) {
 		}
 	}
 
-	// 先把回收站文件都写好（写失败则回滚已写的，原笔记与目录树保持不动），再移除原笔记文件
-	written := make([]string, 0, len(pending))
-	for _, p := range pending {
-		if err := writeAtomic(s.trashPath(p.id), p.content); err != nil {
-			for _, id := range written {
-				_ = os.Remove(s.trashPath(id))
-			}
-			return 0, err
+	// 先把回收站文件都写好（写失败则回滚已写的，原笔记与目录树保持不动），再移除原笔记文件。
+	// 大目录可能一次删掉几百上千篇：并发写回收站文件（跳过单文件 fsync，整体失败回滚），
+	// 避免串行 fsync 拖到前端请求超时（表现为「删半天最后报错」）。
+	if len(pending) > 0 {
+		written := make([]bool, len(pending))
+		workers := len(pending)
+		if workers > 8 {
+			workers = 8
 		}
-		written = append(written, p.id)
+		jobs := make(chan int)
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		var firstErr error
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := range jobs {
+					p := pending[i]
+					if werr := writeAtomicFast(s.trashPath(p.id), p.content); werr != nil {
+						mu.Lock()
+						if firstErr == nil {
+							firstErr = werr
+						}
+						mu.Unlock()
+						continue
+					}
+					mu.Lock()
+					written[i] = true
+					mu.Unlock()
+				}
+			}()
+		}
+		for i := range pending {
+			jobs <- i
+		}
+		close(jobs)
+		wg.Wait()
+		if firstErr != nil {
+			for i, ok := range written {
+				if ok {
+					_ = os.Remove(s.trashPath(pending[i].id))
+				}
+			}
+			return 0, firstErr
+		}
 	}
+	// 原笔记文件删除（失败重试；个别文件仍失败时不影响其它已成功移动的笔记，
+	// 但此时回收站副本已写好，回滚成本高，按原逻辑返回错误由上层刷新树兜底）
 	for _, p := range pending {
-		if err := os.Remove(s.notePath(p.id)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := removeWithRetry(s.notePath(p.id)); err != nil {
 			return 0, err
 		}
 	}

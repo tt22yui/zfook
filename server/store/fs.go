@@ -136,16 +136,29 @@ func (s *Store) startJanitor() {
 		done := make(chan struct{})
 		s.janitorStop = stop
 		s.janitorDone = done
+		// 未引用附件清理单独一个 24h 定时器（与 6h 回收站清理互不影响）
+		cleanEvery := attachmentCleanupInterval
+		if cleanEvery <= 0 {
+			cleanEvery = 24 * time.Hour
+		}
 		go func() {
 			defer close(done)
 			t := time.NewTicker(every)
 			defer t.Stop()
+			ct := time.NewTicker(cleanEvery)
+			defer ct.Stop()
 			for {
 				select {
 				case <-stop:
 					return
 				case <-t.C:
 					s.purgeOnce()
+				case <-ct.C:
+					if res, err := s.CleanupUnreferencedAttachments(); err != nil {
+						log.Printf("zfook: 清理未引用图片失败: %v", err)
+					} else if res.Removed > 0 {
+						log.Printf("zfook: 已清理 %d 张未引用图片，释放 %d 字节", res.Removed, res.Freed)
+					}
 				}
 			}
 		}()
@@ -287,6 +300,50 @@ func writeAtomic(path string, data []byte) error {
 // 导出给导入任务写 job.json 之类的非笔记文件复用同一套原子写逻辑。
 func WriteFileAtomic(path string, data []byte) error {
 	return writeAtomic(path, data)
+}
+
+// writeAtomicFast 与 writeAtomic 同样走「临时文件 → rename」的原子替换，但跳过 fsync。
+// 批量把笔记移入回收站时原文件仍在磁盘上，失败可整体回滚，不需要逐个刷盘；
+// 把 N 次 fsync 减少为 0 次（后续 manifest 保存仍会 fsync），大目录删除不再卡住请求。
+func writeAtomicFast(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+// removeWithRetry 删除文件，失败时短暂重试（Windows 上杀毒 / 索引服务偶发占用文件，
+// 表现为「删到一半突然报错」）。文件本就不存在视为成功。
+func removeWithRetry(path string) error {
+	var last error
+	for i := 0; i < 4; i++ {
+		err := os.Remove(path)
+		if err == nil || errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		last = err
+		time.Sleep(time.Duration(15*(i+1)) * time.Millisecond)
+	}
+	return last
 }
 
 // fileModTime 取文件真实的修改时间（拿不到时退回 fallback）。

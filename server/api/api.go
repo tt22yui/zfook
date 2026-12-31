@@ -55,6 +55,7 @@ func New(s *store.Store, dist fs.FS) http.Handler {
 		r.Get("/ui", h.getUI)
 		r.Put("/ui", h.putUI)
 		r.Post("/upload", h.upload)
+		r.Post("/attachments/cleanup", h.cleanupAttachments)
 		r.Post("/reindex", h.reindex)
 		r.Post("/export/pdf", h.exportPDF)
 		r.Post("/import/jobs", h.importCreateJob)
@@ -581,6 +582,22 @@ func (h *handler) upload(w http.ResponseWriter, r *http.Request) {
 			"errFiles": []string{},
 			"succMap":  map[string]string{name: url},
 		},
+	})
+}
+
+// cleanupAttachments 手动清理未被任何笔记（含回收站）引用的图片附件。
+// 只删除上传时间超过保护期（24h）的文件，避免误删刚上传、正文尚未落盘的图片。
+func (h *handler) cleanupAttachments(w http.ResponseWriter, r *http.Request) {
+	res, err := h.s.CleanupUnreferencedAttachments()
+	if err != nil {
+		storeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"removed": res.Removed,
+		"freed":   res.Freed,
+		"skipped": res.Skipped,
 	})
 }
 
