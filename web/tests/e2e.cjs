@@ -1825,13 +1825,17 @@ async function main() {
   await page.reload({ waitUntil: 'networkidle' });
   await page.waitForTimeout(400);
 
-  console.log('\n[11c] 搜索面板：分栏预览 + 关键词高亮 + 短查询片段 + XSS 安全');
+  console.log('\n[11c] 搜索面板（方案 A · 命令面板）：720px 单栏 + 方块图标与日期 + 范围筛选 + 回车始终可用 + XSS 安全');
   {
     const seed = await page.evaluate(async () => {
       const mk = async (content, title) =>
         (
           await (
-            await fetch('/api/notes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dir: 'root/notes', content, tags: [], title }) })
+            await fetch('/api/notes', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ dir: 'root/notes', content, tags: [], title }),
+            })
           ).json()
         ).id;
       const a = await mk('部署流程梳理\n\n上线前确认部署清单，部署完成后观察日志。\n', '部署流程梳理');
@@ -1844,36 +1848,79 @@ async function main() {
     await page.waitForTimeout(500);
     await page.keyboard.press('Control+k');
     await page.waitForTimeout(350);
-    const split0 = await page.evaluate(() => {
+
+    // 面板形态：720px 单栏、顶部约 9vh、圆角 14px、无右侧预览
+    const panel = await page.evaluate(() => {
       const pal = document.querySelector('#palette.open .palette');
-      const left = document.querySelector('.palette-left');
-      const prev = document.querySelector('.palette-preview');
       const rect = pal?.getBoundingClientRect();
+      const input = document.querySelector('#paletteInput');
+      const scopes = [...document.querySelectorAll('.palette-scope .palette-chip')];
       return {
         open: !!document.querySelector('#palette.open'),
-        previewVisible: !!prev && prev.getBoundingClientRect().width > 50 && getComputedStyle(prev).display !== 'none',
-        leftW: left ? Math.round(left.getBoundingClientRect().width) : 0,
+        hasSplit: !!document.querySelector('.palette-preview') || !!document.querySelector('.palette-left'),
         palW: rect ? Math.round(rect.width) : 0,
+        palTop: rect ? Math.round(rect.top) : -1,
+        expectTop: Math.round(window.innerHeight * 0.09),
+        radius: pal ? getComputedStyle(pal).borderRadius : '',
+        scopeLabels: scopes.map((e) => e.innerText.trim()),
+        scopeActive: scopes.filter((e) => e.getAttribute('aria-pressed') === 'true').map((e) => e.dataset.scope),
+        meta: document.querySelector('#paletteMeta')?.innerText.replace(/\s+/g, ' ') || '',
+        clearShown: !!document.querySelector('#paletteClear'),
+        inputFont: input ? getComputedStyle(input).fontSize : '',
       };
     });
-    check('搜索面板为分栏（左列表 + 右预览）', split0.open && split0.previewVisible && split0.leftW >= 280 && split0.palW >= 600, split0);
-    await waitUntil(
-      async () =>
-        await page.evaluate(() => {
-          const t = document.querySelector('#previewTitle')?.innerText || '';
-          const b = document.querySelector('#previewBody')?.innerText || '';
-          return t.length > 0 && b.length > 0;
-        }),
-      4000
+    check(
+      '方案 A 面板：720px 单栏无预览、顶部约 9vh、圆角 14px、输入 16px',
+      panel.open &&
+        !panel.hasSplit &&
+        panel.palW >= 600 &&
+        panel.palW <= 720 &&
+        Math.abs(panel.palTop - panel.expectTop) <= 2 &&
+        panel.radius === '14px' &&
+        panel.inputFont === '16px',
+      panel
     );
-    const rec0 = await page.evaluate(() => ({
-      title: document.querySelector('#previewTitle')?.innerText || '',
-      counts: document.querySelectorAll('.palette-item[data-type="note"]').length,
-      hasNewDir: [...document.querySelectorAll('.palette-item')].some((e) => e.innerText.includes('新建目录')),
-      hasNewNote: [...document.querySelectorAll('.palette-item')].some((e) => e.innerText.includes('新建笔记')),
-    }));
-    check('空查询：最近 6 篇 + 原有命令，并默认预览第一篇', rec0.counts > 0 && rec0.counts <= 6 && rec0.hasNewDir && rec0.hasNewNote && rec0.title.length > 0, rec0);
+    check(
+      '范围筛选：全部 / 标题 / 正文，默认全部；空态 meta 提示「输入关键词开始搜索」',
+      panel.scopeLabels.join('|') === '全部|标题|正文' &&
+        panel.scopeActive.join('|') === 'all' &&
+        panel.meta.includes('输入关键词开始搜索') &&
+        !panel.clearShown,
+      panel
+    );
 
+    // 空态：最近打开（≤ 6 篇）+ 原有命令；列表项为 36px 方块图标 + 副标题
+    await waitUntil(async () => (await page.locator('.palette-item').count()) > 0, 4000);
+    const rec0 = await page.evaluate(() => {
+      const notes = [...document.querySelectorAll('.palette-item[data-type="note"]')];
+      const first = notes[0];
+      const ic = first?.querySelector('.palette-item__ic');
+      const icRect = ic?.getBoundingClientRect();
+      return {
+        counts: notes.length,
+        hasNewDir: [...document.querySelectorAll('.palette-item')].some((e) => e.innerText.includes('新建目录')),
+        hasNewNote: [...document.querySelectorAll('.palette-item')].some((e) => e.innerText.includes('新建笔记')),
+        groups: [...document.querySelectorAll('.palette-group')].map((e) => e.textContent.trim()),
+        icW: icRect ? Math.round(icRect.width) : 0,
+        icH: icRect ? Math.round(icRect.height) : 0,
+        sub: first?.querySelector('.palette-item__s')?.innerText || '',
+      };
+    });
+    check(
+      '空查询：最近打开（≤ 6 篇）+ 原有命令，分组「最近打开 / 命令」，列表项带 36px 方块图标与目录日期副标题',
+      rec0.counts > 0 &&
+        rec0.counts <= 6 &&
+        rec0.hasNewDir &&
+        rec0.hasNewNote &&
+        rec0.groups.includes('最近打开') &&
+        rec0.groups.includes('命令') &&
+        rec0.icW === 36 &&
+        rec0.icH === 36 &&
+        rec0.sub.length > 0,
+      rec0
+    );
+
+    // 2 字短查询：片段高亮、meta 文案、右侧 MM-DD 日期列、清空按钮出现
     await page.locator('#paletteInput').click();
     await page.keyboard.type('部署');
     await page.waitForTimeout(750);
@@ -1886,29 +1933,78 @@ async function main() {
         marks: [...document.querySelectorAll('.palette-item mark')].map((m) => m.textContent),
         snipHasMark: snips.some((h) => h.includes('<mark>部署</mark>')),
         snipText: items.map((e) => e.querySelector('.palette-item__snip')?.innerText || '').join(' | ').slice(0, 160),
+        dates: items.map((e) => e.querySelector('.palette-item__dt')?.innerText || ''),
+        clearShown: !!document.querySelector('#paletteClear'),
       };
     });
     check(
-      '2 字短查询有结果，列表片段出现 <mark> 高亮与计数',
-      shortRes.count >= 3 && shortRes.marks.includes('部署') && shortRes.snipHasMark && shortRes.meta.includes('找到') && shortRes.meta.includes('显示前'),
+      '2 字短查询有结果：片段 <mark> 高亮、右侧 MM-DD 日期列、meta 显示找到数与可用回车',
+      shortRes.count >= 3 &&
+        shortRes.marks.includes('部署') &&
+        shortRes.snipHasMark &&
+        shortRes.meta.includes('找到') &&
+        shortRes.meta.includes('Enter') &&
+        shortRes.dates.every((d) => /^\d{2}-\d{2}$/.test(d)) &&
+        shortRes.clearShown,
       shortRes
     );
-    await waitUntil(async () => await page.evaluate(() => document.querySelectorAll('#previewBody mark.search-hl').length > 0), 4000);
-    const prevShort = await page.evaluate(() => ({
-      title: document.querySelector('#previewTitle')?.innerText || '',
-      bodyMarks: document.querySelectorAll('#previewBody mark.search-hl').length,
-      hits: document.querySelector('#previewHits')?.innerText || '',
-    }));
-    check('预览加载正文并高亮关键词，显示正文命中次数', prevShort.title.length > 0 && prevShort.bodyMarks > 0 && /正文命中 [1-9]\d* 处/.test(prevShort.hits), prevShort);
 
-    const title0 = await page.evaluate(() => document.querySelector('#previewTitle')?.innerText || '');
+    // ↑↓ 切换高亮项
+    const activeBefore = await page.evaluate(() => document.querySelector('.palette-item[data-active="true"]')?.getAttribute('data-i') || '');
     await page.locator('#paletteInput').press('ArrowDown');
-    await page.waitForTimeout(600);
-    const afterDown = await page.evaluate(() => ({
-      title: document.querySelector('#previewTitle')?.innerText || '',
-      active: document.querySelector('.palette-item[data-active="true"]')?.getAttribute('data-note-id') || '',
+    await page.waitForTimeout(150);
+    const activeAfter = await page.evaluate(() => document.querySelector('.palette-item[data-active="true"]')?.getAttribute('data-i') || '');
+    check('↑↓ 切换高亮项', activeBefore === '0' && activeAfter === '1', { activeBefore, activeAfter });
+
+    // 范围筛选：正文命中词「负责人」切到标题无命中、切到正文命中
+    await page.locator('#paletteInput').press('Control+a');
+    await page.keyboard.type('负责人');
+    await page.waitForTimeout(750);
+    const allHit = await page.evaluate(() => document.querySelectorAll('.palette-item[data-type="note"]').length);
+    await page.click('.palette-scope .palette-chip[data-scope="title"]');
+    await page.waitForTimeout(750);
+    const titleMode = await page.evaluate(() => ({
+      notes: document.querySelectorAll('.palette-item[data-type="note"]').length,
+      meta: document.querySelector('#paletteMeta')?.innerText.replace(/\s+/g, ' ') || '',
+      empty: !!document.querySelector('#paletteList .palette-empty[data-empty="no-hits"]'),
+      sugg: document.querySelectorAll('#paletteList .palette-sugg .palette-chip').length,
+      pressed: document.querySelector('.palette-scope .palette-chip[data-scope="title"]')?.getAttribute('aria-pressed'),
     }));
-    check('↑↓ 切换选中项时右侧预览标题随之变化', afterDown.title !== title0 && afterDown.active.length > 0, { title0, afterDown });
+    check(
+      '范围「标题」：仅正文命中的词无结果，显示无命中空态与建议词',
+      allHit >= 1 && titleMode.notes === 0 && titleMode.meta.includes('没有找到与') && titleMode.empty && titleMode.sugg >= 1 && titleMode.pressed === 'true',
+      { allHit, titleMode }
+    );
+    await page.click('.palette-scope .palette-chip[data-scope="body"]');
+    await page.waitForTimeout(750);
+    const bodyMode = await page.evaluate(() => ({
+      notes: document.querySelectorAll('.palette-item[data-type="note"]').length,
+      snips: [...document.querySelectorAll('.palette-item__snip')].map((e) => e.innerText).join(' | '),
+      meta: document.querySelector('#paletteMeta')?.innerText.replace(/\s+/g, ' ') || '',
+    }));
+    check(
+      '范围「正文」：仅正文命中的词有结果，摘要显示片段',
+      bodyMode.notes >= 1 && bodyMode.snips.includes('负责人') && bodyMode.meta.includes('找到'),
+      bodyMode
+    );
+    await page.click('.palette-scope .palette-chip[data-scope="all"]');
+    await page.waitForTimeout(750);
+
+    // 清空按钮：清空查询、回到空态并保焦
+    await page.click('#paletteClear');
+    await page.waitForTimeout(600);
+    const cleared = await page.evaluate(() => ({
+      q: document.querySelector('#paletteInput')?.value ?? '',
+      meta: document.querySelector('#paletteMeta')?.innerText.replace(/\s+/g, ' ') || '',
+      hasNewNote: [...document.querySelectorAll('.palette-item')].some((e) => e.innerText.includes('新建笔记')),
+      scopes: [...document.querySelectorAll('.palette-scope .palette-chip')].map((e) => e.getAttribute('aria-pressed')).join('|'),
+      focused: document.activeElement?.id || '',
+    }));
+    check(
+      '清空按钮：清空查询回到空态、保持范围与焦点',
+      cleared.q === '' && cleared.meta.includes('输入关键词开始搜索') && cleared.hasNewNote && cleared.scopes === 'true|false|false' && cleared.focused === 'paletteInput',
+      cleared
+    );
 
     // 3 字以上长查询（FTS）
     await page.locator('#paletteInput').press('Control+a');
@@ -1959,29 +2055,23 @@ async function main() {
       entityA
     );
 
-    // XSS 安全：正文含 <img onerror> 不执行、不产生 img 标签，且仍安全高亮
+    // XSS 安全：列表内不产生 img 标签、不执行 onerror，标题与片段仍安全高亮
     await page.locator('#paletteInput').press('Control+a');
     await page.keyboard.type('部署XSS测试');
     await page.waitForTimeout(750);
-    await waitUntil(
-      async () =>
-        await page.evaluate(() => (document.querySelector('#previewBody')?.innerText || '').includes('XSS')),
-      4000
-    );
     const xssRes = await page.evaluate(() => {
-      const body = document.querySelector('#previewBody');
+      const list = document.querySelector('#paletteList');
       return {
         count: document.querySelectorAll('.palette-item[data-type="note"]').length,
-        imgs: document.querySelectorAll('#previewBody img').length,
+        imgs: list ? list.querySelectorAll('img').length : -1,
         xss: window.__xss || 0,
-        html: body ? body.innerHTML : '',
-        bodyMarks: document.querySelectorAll('#previewBody mark.search-hl').length,
-        text: body ? body.innerText.slice(0, 120) : '',
+        html: list ? list.innerHTML : '',
+        marks: list ? list.querySelectorAll('.palette-item mark').length : 0,
       };
     });
     check(
-      'XSS 安全：正文 <img onerror> 被转义为文本、不执行、不产生 img 标签',
-      xssRes.count >= 1 && xssRes.imgs === 0 && xssRes.xss === 0 && !xssRes.html.includes('<img') && xssRes.html.includes('&lt;img') && xssRes.bodyMarks > 0,
+      'XSS 安全：<img onerror> 不执行、不产生 img 标签，列表仍安全高亮',
+      xssRes.count >= 1 && xssRes.imgs === 0 && xssRes.xss === 0 && !xssRes.html.includes('<img src=x') && xssRes.marks > 0,
       { ...xssRes, html: xssRes.html.slice(0, 160) }
     );
 
@@ -2005,20 +2095,58 @@ async function main() {
     }));
     check('重新打开搜索面板：查询清空、回到空态最近笔记与命令', reopen.open && reopen.q === '' && reopen.cmds, reopen);
 
-    // 无命中：清空预览并显示空态占位（不残留上一篇正文）
+    // 无命中：空态 + 建议词 + meta（无旧版预览残留）
     await page.locator('#paletteInput').click();
     await page.keyboard.type('完全不存在zzz');
     await page.waitForTimeout(700);
-    const noHit = await page.evaluate(() => ({
-      notes: document.querySelectorAll('.palette-item[data-type="note"]').length,
-      hasTitle: !!document.querySelector('#previewTitle'),
-      hasBody: !!document.querySelector('#previewBody'),
-      emptyText: document.querySelector('.palette-preview .pv-empty')?.textContent || '',
+    const noHit = await page.evaluate(() => {
+      const list = document.querySelector('#paletteList');
+      const empty = list?.querySelector('.palette-empty[data-empty="no-hits"]');
+      const meta = document.querySelector('#paletteMeta')?.innerText.replace(/\s+/g, ' ') || '';
+      return {
+        notes: document.querySelectorAll('.palette-item[data-type="note"]').length,
+        empty: !!empty,
+        emptyText: empty?.innerText || '',
+        sugg: empty ? empty.querySelectorAll('.palette-sugg .palette-chip').length : 0,
+        meta,
+        hasPreview: !!document.querySelector('#previewBody, .palette-preview'),
+      };
+    });
+    check(
+      '无命中：列表清空并显示无命中文案、建议词与 meta 提示（无旧版预览残留）',
+      noHit.notes === 0 &&
+        noHit.empty &&
+        noHit.emptyText.includes('没有找到「完全不存在zzz」') &&
+        noHit.sugg >= 1 &&
+        noHit.meta.includes('没有找到与') &&
+        !noHit.hasPreview,
+      noHit
+    );
+
+    // 点击建议词：回填并立即重搜
+    const suggText = await page.evaluate(() => document.querySelector('#paletteList .palette-sugg .palette-chip')?.innerText.trim() || '');
+    await page.click('#paletteList .palette-sugg .palette-chip');
+    await page.waitForTimeout(700);
+    const suggApplied = await page.evaluate(() => ({
+      q: document.querySelector('#paletteInput')?.value ?? '',
+      spinner: !!document.querySelector('.palette-spinner'),
+    }));
+    check('点击建议词：回填查询并立即重新搜索', suggText.length > 0 && suggApplied.q === suggText && !suggApplied.spinner, { suggText, suggApplied });
+
+    // 防抖窗口内输入无命中词并立即回车：不误开别的笔记，只提示
+    await page.locator('#paletteInput').press('Control+a');
+    await page.keyboard.type('完全不存在zzz');
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(700);
+    const wantNoHit = await page.evaluate(() => ({
+      open: !!document.querySelector('#palette.open'),
+      toast: document.querySelector('#toast')?.innerText || '',
+      title: document.querySelector('#noteTitle')?.value || '',
     }));
     check(
-      '查询无命中时清空预览并显示空态占位（不残留上一篇正文）',
-      noHit.notes === 0 && !noHit.hasTitle && !noHit.hasBody && noHit.emptyText.length > 0,
-      noHit
+      '防抖窗口内回车且无命中：面板保持打开、toast 提示，不误开其它笔记',
+      wantNoHit.open && wantNoHit.toast.includes('没有找到匹配的笔记') && !wantNoHit.title.includes('完全不存在zzz'),
+      wantNoHit
     );
 
     // 防抖窗口内立即回车：打开新查询命中首项，而不是旧列表 / 空态首项
@@ -2041,20 +2169,20 @@ async function main() {
     await page.keyboard.press('Control+k');
     await page.waitForTimeout(350);
 
-    // 窄屏退化单栏、隐藏预览、无横向溢出
+    // 窄屏：单栏自适应宽度、无横向溢出
     await page.setViewportSize({ width: 390, height: 780 });
     await page.waitForTimeout(350);
     const mobPal = await page.evaluate(() => {
-      const prev = document.querySelector('.palette-preview');
       const pal = document.querySelector('#palette .palette');
+      const rect = pal?.getBoundingClientRect();
       return {
         open: !!document.querySelector('#palette.open'),
-        prevHidden: !prev || getComputedStyle(prev).display === 'none' || prev.getBoundingClientRect().width === 0,
         overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
-        palW: Math.round(pal?.getBoundingClientRect().width || 0),
+        palW: rect ? Math.round(rect.width) : 0,
+        palLeft: rect ? Math.round(rect.left) : -1,
       };
     });
-    check('窄屏（≤880px）搜索面板退化单栏：隐藏右侧预览、无横向溢出', mobPal.open && mobPal.prevHidden && !mobPal.overflow && mobPal.palW <= 390, mobPal);
+    check('窄屏（390px）搜索面板自适应宽度、无横向溢出', mobPal.open && !mobPal.overflow && mobPal.palW <= 390 && mobPal.palLeft >= 0, mobPal);
     await page.keyboard.press('Escape');
     await page.waitForTimeout(150);
     await page.setViewportSize({ width: 1440, height: 900 });
